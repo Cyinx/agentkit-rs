@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify tag matches workspace version
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              sys.exit(f"Release tag {tag!r} must start with 'v'")
+          tag_version = tag[1:]
+
+          with open("Cargo.toml", "rb") as f:
+              manifest = tomllib.load(f)
+
+          ws_version = manifest["workspace"]["package"]["version"]
+          if ws_version != tag_version:
+              sys.exit(
+                  f"Tag version {tag_version!r} != [workspace.package].version {ws_version!r}"
+              )
+
+          ws_deps = manifest["workspace"]["dependencies"]
+          for crate in (
+              "agentkit-runtime-core",
+              "agentkit-runtime-store",
+              "agentkit-runtime-host",
+          ):
+              dep_version = ws_deps[crate]["version"]
+              if dep_version != tag_version:
+                  sys.exit(
+                      f"[workspace.dependencies].{crate}.version {dep_version!r} "
+                      f"!= tag version {tag_version!r}"
+                  )
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          for pkg in meta["packages"]:
+              if pkg.get("publish") == []:
+                  continue
+              if pkg["version"] != tag_version:
+                  sys.exit(
+                      f"Crate {pkg['name']} version {pkg['version']!r} "
+                      f"!= tag version {tag_version!r}"
+                  )
+
+          print(f"Verified tag {tag} matches all publishable crate versions ({tag_version}).")
+          PY
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests & Examples
+        run: |
+          cargo test --workspace --locked
+          cargo run -p agentkit-runtime --example basic_turn --locked
+          cargo run -p agentkit-runtime --example human_approval --locked
+          cargo run -p agentkit-runtime --example sqlite_crash_recovery --locked
+
+      - name: Feature Matrix & Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo test -p agentkit-runtime-store --no-default-features --locked
+          cargo check -p agentkit-runtime --no-default-features --locked
+          cargo check -p agentkit-runtime --no-default-features --features store --locked
+          cargo check -p agentkit-runtime --no-default-features --features host --locked
+          cargo check -p agentkit-runtime-host --locked
+          cargo doc --workspace --no-deps --all-features --locked
+
+      - name: Package Workspace
+        run: cargo package --workspace --exclude agentkit-runtime-workspace-audit --locked
+
+  publish:
+    name: Publish to crates.io
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish workspace crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace --exclude agentkit-runtime-workspace-audit --locked
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create release for tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping."
+            exit 0
+          fi
+
+          args=(
+            release create "${GITHUB_REF_NAME}"
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${GITHUB_REF_NAME}"
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh "${args[@]}"

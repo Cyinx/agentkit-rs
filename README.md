@@ -140,15 +140,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [Contributing Guide](CONTRIBUTING.md) — Test matrix, purity audits, and development rules.
 - [Changelog](CHANGELOG.md) — Release history.
 
-## Publishing Order (Maintainers)
+## Releasing & Publishing (Maintainers)
 
-When releasing a new version to crates.io, publish in dependency order:
+Releases are published automatically to crates.io via [`.github/workflows/release.yml`](.github/workflows/release.yml) using [crates.io Trusted Publishing (OIDC)](https://crates.io/docs/trusted-publishing) whenever a `v*` tag is pushed:
+
+1. Bump `[workspace.package].version` and the internal `[workspace.dependencies]` versions (`agentkit-runtime-core`, `agentkit-runtime-store`, `agentkit-runtime-host`) in root `Cargo.toml`.
+2. Update `CHANGELOG.md` and refresh `Cargo.lock` (`cargo check --workspace`).
+3. Commit to `main`, create an annotated tag matching `v<version>`, and push both:
 
 ```bash
-cargo publish -p agentkit-runtime-core --locked
-cargo publish -p agentkit-runtime-store --locked
-cargo publish -p agentkit-runtime-host --locked
-cargo publish -p agentkit-runtime --locked
+git tag -a v0.1.1 -m "v0.1.1"
+git push origin main v0.1.1
+```
+
+If publishing manually with a local Cargo token instead:
+
+```bash
+cargo publish --workspace --exclude agentkit-runtime-workspace-audit --locked
 ```
 
 ## MSRV & License
