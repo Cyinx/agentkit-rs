@@ -1,0 +1,134 @@
+[
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 1,
+    "operation_kind": "run_model",
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "attempt": 1,
+    "payload": {
+      "result_kind": "run_model",
+      "emitted_partial_output": false,
+      "outcome": {
+        "ok": {
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "done"
+              }
+            ]
+          },
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 45,
+            "cache_read_tokens": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 2,
+    "operation_kind": "run_model",
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "attempt": 1,
+    "payload": {
+      "result_kind": "run_model",
+      "emitted_partial_output": true,
+      "outcome": {
+        "err": {
+          "code": "model_rate_limited",
+          "message": "429 too many requests",
+          "kind": {
+            "category": "model",
+            "failure_kind": "rate_limited"
+          },
+          "side_effect_status": "none",
+          "retry_after_ms": 1500
+        }
+      }
+    }
+  },
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 3,
+    "operation_kind": "run_tool",
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "call_id": "call_1",
+    "payload": {
+      "result_kind": "run_tool",
+      "outcome": {
+        "ok": {
+          "exit_code": 0,
+          "stdout": "ok"
+        }
+      }
+    }
+  },
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 4,
+    "operation_kind": "run_tool",
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "call_id": "call_2",
+    "payload": {
+      "result_kind": "run_tool",
+      "outcome": {
+        "err": {
+          "code": "tool_denied",
+          "message": "denied by sandbox",
+          "kind": {
+            "category": "tool",
+            "failure_kind": "denied"
+          },
+          "side_effect_status": "none"
+        }
+      }
+    }
+  },
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 5,
+    "operation_kind": "persist_commit_batch",
+    "thread_id": "root",
+    "payload": {
+      "result_kind": "persist_commit_batch",
+      "checkpoint_id": 1,
+      "outcome": {
+        "ok": null
+      }
+    }
+  },
+  {
+    "runtime_incarnation": 1,
+    "operation_id": 6,
+    "operation_kind": "persist_commit_batch",
+    "thread_id": "root",
+    "payload": {
+      "result_kind": "persist_commit_batch",
+      "checkpoint_id": 2,
+      "outcome": {
+        "err": {
+          "code": "stale_owner_epoch",
+          "message": "lease superseded",
+          "kind": {
+            "category": "storage",
+            "failure_kind": "stale_owner_epoch"
+          },
+          "side_effect_status": "unknown"
+        }
+      }
+    }
+  }
+]

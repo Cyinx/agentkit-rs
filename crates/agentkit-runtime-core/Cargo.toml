@@ -1,0 +1,16 @@
+[package]
+name = "agentkit-runtime-core"
+description = "Deterministic, pure Sans-I/O Rust agent runtime core state machine"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

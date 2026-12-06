@@ -1,0 +1,219 @@
+[
+  {
+    "kind": "run_model",
+    "runtime_incarnation": 1,
+    "operation_id": 1,
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "attempt": 1,
+    "system_prompt": {
+      "content": "Be concise.",
+      "version": 1,
+      "content_hash": "345c446bc2cb15376251f9c24f8831797ef7a5f32d3b7d3184d409e33b49b760"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "hello"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "ask_user",
+        "read_only": true,
+        "sequential": true,
+        "interrupts_run": true,
+        "schema_version": "1.0",
+        "metadata": {
+          "category": "interaction"
+        }
+      }
+    ],
+    "deadline": 5000
+  },
+  {
+    "kind": "authorize_tool",
+    "runtime_incarnation": 1,
+    "operation_id": 2,
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "call_id": "call_1",
+    "tool_name": "shell",
+    "raw_arguments": {
+      "cmd": "cargo test"
+    }
+  },
+  {
+    "kind": "request_approval",
+    "runtime_incarnation": 1,
+    "operation_id": 3,
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "call_id": "call_1",
+    "tool_name": "shell",
+    "canonical_arguments": {
+      "cmd": "cargo test"
+    },
+    "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "schema_version": "1.0",
+    "target_scope": "workspace:/repo",
+    "policy_version": "policy-v1",
+    "approval_deadline": 60000,
+    "metadata": {
+      "risk": "medium"
+    }
+  },
+  {
+    "kind": "run_tool",
+    "runtime_incarnation": 1,
+    "operation_id": 4,
+    "thread_id": "root",
+    "run_id": 1,
+    "step_id": 1,
+    "call_id": "call_1",
+    "tool_name": "shell",
+    "canonical_arguments": {
+      "cmd": "cargo test"
+    },
+    "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "read_only": false,
+    "target_scope": "workspace:/repo",
+    "policy_version": "policy-v1",
+    "metadata": {
+      "risk": "medium"
+    }
+  },
+  {
+    "kind": "compact_context",
+    "runtime_incarnation": 1,
+    "operation_id": 5,
+    "thread_id": "root",
+    "source_leaf_id": 12,
+    "context_hash": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "reason": "manual",
+    "system_prompt": {
+      "content": "Be concise.",
+      "version": 1,
+      "content_hash": "345c446bc2cb15376251f9c24f8831797ef7a5f32d3b7d3184d409e33b49b760"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "earlier message"
+          }
+        ]
+      }
+    ],
+    "first_kept_entry_id": 10,
+    "deadline": 15000
+  },
+  {
+    "kind": "persist_commit_batch",
+    "runtime_incarnation": 1,
+    "operation_id": 6,
+    "thread_id": "root",
+    "batch": {
+      "checkpoint_id": 1,
+      "dirty_cuts": [
+        {
+          "thread_id": "root",
+          "new_watermark": 1,
+          "leaf_id": 1,
+          "entries": [
+            {
+              "entry_id": 1,
+              "logical_time": 100,
+              "run_id": 1,
+              "step_id": 1,
+              "kind": {
+                "kind": "message",
+                "message": {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "hello"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "snapshot": {
+        "schema_version": 1,
+        "session_id": "session-1",
+        "runtime_incarnation": 1,
+        "last_logical_time": 100,
+        "counters": {
+          "next_operation_id": 7,
+          "next_run_id": 2,
+          "next_step_id": 2,
+          "next_entry_id": 2,
+          "next_thread_seq": 1,
+          "next_checkpoint_id": 2
+        },
+        "known_thread_ids": [
+          "root"
+        ],
+        "threads": [
+          {
+            "thread_id": "root",
+            "persistence_mode": "durable",
+            "status": "running",
+            "leaf_id": 1,
+            "loaded": true
+          }
+        ],
+        "owner_fenced": false
+      }
+    }
+  },
+  {
+    "kind": "load_thread",
+    "runtime_incarnation": 1,
+    "operation_id": 7,
+    "thread_id": "root/child-1"
+  },
+  {
+    "kind": "create_thread",
+    "runtime_incarnation": 1,
+    "operation_id": 8,
+    "thread_id": "root/child-1",
+    "parent_thread_id": "root"
+  },
+  {
+    "kind": "fork_thread",
+    "runtime_incarnation": 1,
+    "operation_id": 9,
+    "thread_id": "root/child-2",
+    "source_thread_id": "root"
+  },
+  {
+    "kind": "delete_thread",
+    "runtime_incarnation": 1,
+    "operation_id": 10,
+    "thread_id": "root/child-2"
+  },
+  {
+    "kind": "cancel",
+    "runtime_incarnation": 1,
+    "operation_id": 11,
+    "thread_id": "root",
+    "target_operation_id": 1,
+    "target_operation_kind": "run_model",
+    "reason": "timeout"
+  }
+]

@@ -1,0 +1,11 @@
+[package]
+name = "agentkit-runtime-preserve-order-regression"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+agentkit-runtime-core = { path = "../../crates/agentkit-runtime-core" }
+serde_json = { version = "1", features = ["preserve_order"] }

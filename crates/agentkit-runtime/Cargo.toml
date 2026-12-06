@@ -1,0 +1,38 @@
+[package]
+name = "agentkit-runtime"
+description = "Deterministic, Sans-I/O Rust agent runtime with atomic SQLite persistence and single-writer Tokio host"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["host", "sqlite"]
+store = ["dep:agentkit-runtime-store"]
+sqlite = ["store", "agentkit-runtime-store/sqlite"]
+host = ["store", "dep:agentkit-runtime-host"]
+
+[dependencies]
+agentkit-runtime-core.workspace = true
+agentkit-runtime-store = { workspace = true, optional = true }
+agentkit-runtime-host = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[[example]]
+name = "basic_turn"
+required-features = ["host"]
+
+[[example]]
+name = "human_approval"
+required-features = ["host"]
+
+[[example]]
+name = "sqlite_crash_recovery"
+required-features = ["host", "sqlite"]

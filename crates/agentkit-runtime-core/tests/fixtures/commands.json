@@ -1,0 +1,88 @@
+[
+  {
+    "kind": "prompt",
+    "command_id": "cmd-prompt-1",
+    "thread_id": "root",
+    "content": [
+      {
+        "type": "text",
+        "text": "Inspect repository"
+      }
+    ],
+    "metadata": {
+      "client_trace": "trace-42",
+      "nullable_hint": null
+    }
+  },
+  {
+    "kind": "steer",
+    "command_id": "cmd-steer-1",
+    "thread_id": "root",
+    "content": [
+      {
+        "type": "text",
+        "text": "Skip linting and run unit tests first"
+      }
+    ]
+  },
+  {
+    "kind": "follow_up",
+    "command_id": "cmd-followup-1",
+    "thread_id": "root",
+    "content": [
+      {
+        "type": "text",
+        "text": "Then summarize failures"
+      }
+    ]
+  },
+  {
+    "kind": "abort",
+    "command_id": "cmd-abort-1",
+    "thread_id": "root",
+    "reason": "user_cancelled"
+  },
+  {
+    "kind": "set_system_prompt",
+    "command_id": "cmd-sys-1",
+    "thread_id": "root",
+    "content": "Be concise and deterministic."
+  },
+  {
+    "kind": "resolve_approval",
+    "command_id": "cmd-approve-1",
+    "thread_id": "root",
+    "runtime_incarnation": 1,
+    "operation_id": 9,
+    "call_id": "call_shell_1",
+    "args_hash": "e262fafe72126167816c77f69193c8ff334d4fd2504855680617c91ac5b05148",
+    "policy_version": "policy-v1",
+    "decision": "approve",
+    "reason": "looks safe"
+  },
+  {
+    "kind": "close_thread",
+    "command_id": "cmd-close-1",
+    "thread_id": "root/child-1"
+  },
+  {
+    "kind": "converge_closing_threads",
+    "command_id": "cmd-converge-closing-1"
+  },
+  {
+    "kind": "compact",
+    "command_id": "cmd-compact-1",
+    "thread_id": "root"
+  },
+  {
+    "kind": "wait",
+    "command_id": "cmd-wait-1",
+    "thread_id": "root",
+    "targets": [
+      "root/child-2",
+      "root/child-1"
+    ],
+    "mode": "all",
+    "timeout_ms": 5000
+  }
+]

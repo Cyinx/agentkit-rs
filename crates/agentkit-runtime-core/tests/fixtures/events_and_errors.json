@@ -1,0 +1,322 @@
+{
+  "events": [
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 100,
+      "durability": "durable",
+      "thread_id": "root",
+      "payload": {
+        "event_type": "thread_attached",
+        "persistence_mode": "durable"
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 100,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-sys-1",
+      "payload": {
+        "event_type": "system_prompt_updated",
+        "version": 1,
+        "content_hash": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "entry_id": 1
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 110,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-1",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "run_started",
+        "prompt_entry_id": 2
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 110,
+      "durability": "transient",
+      "thread_id": "root",
+      "command_id": "cmd-1",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "step_started"
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 120,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-1",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "message_appended",
+        "entry_id": 3,
+        "role": "assistant"
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 130,
+      "durability": "transient",
+      "thread_id": "root",
+      "command_id": "cmd-1",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "model_retry_scheduled",
+        "failed_operation_id": 1,
+        "failed_attempt": 1,
+        "next_attempt": 2,
+        "retry_at": 630,
+        "failure_kind": "rate_limited"
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 140,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-1",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "run_settled",
+        "outcome": {
+          "status": "input_required",
+          "final_entry_id": 3
+        }
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 150,
+      "durability": "durable",
+      "thread_id": "root",
+      "payload": {
+        "event_type": "commit_persisted",
+        "checkpoint_id": 1,
+        "persisted_watermark": 3
+      }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 160,
+      "durability": "durable",
+      "thread_id": "root",
+      "payload": {
+        "event_type": "owner_fenced",
+        "message": "stale owner epoch"
+      }
+    },
+    {
+      "runtime_incarnation": 2,
+      "logical_time": 170,
+      "durability": "diagnostic",
+      "thread_id": "root",
+      "run_id": 1,
+      "step_id": 1,
+      "payload": {
+        "event_type": "ignored_operation_result",
+        "operation_id": 1,
+        "operation_kind": "run_model",
+        "result_incarnation": 1,
+        "reason": "stale_incarnation"
+      }
+    }
+  ],
+  "run_outcomes": [
+    {
+      "status": "settled",
+      "final_entry_id": 3
+    },
+    {
+      "status": "input_required",
+      "final_entry_id": 4
+    },
+    {
+      "status": "aborted",
+      "reason": "user_abort",
+      "side_effect_status": "none"
+    },
+    {
+      "status": "failed",
+      "error": {
+        "code": "model_context_overflow",
+        "message": "prompt too large",
+        "kind": {
+          "category": "model",
+          "failure_kind": "context_overflow"
+        },
+        "side_effect_status": "none"
+      }
+    },
+    {
+      "status": "interrupted",
+      "reason": "crash_recovery",
+      "side_effect_status": "unknown"
+    }
+  ],
+  "core_errors": [
+    {
+      "code": "invalid_config",
+      "message": "bad config"
+    },
+    {
+      "code": "non_monotonic_time",
+      "previous": 500,
+      "provided": 499
+    },
+    {
+      "code": "owner_fenced"
+    },
+    {
+      "code": "thread_not_found",
+      "thread_id": "missing"
+    },
+    {
+      "code": "duplicate_thread_id",
+      "thread_id": "root"
+    },
+    {
+      "code": "invalid_thread_id",
+      "reason": "empty"
+    },
+    {
+      "code": "busy",
+      "thread_id": "root",
+      "status": "running"
+    },
+    {
+      "code": "thread_closed",
+      "thread_id": "root",
+      "status": "closed"
+    },
+    {
+      "code": "invalid_state_for_command",
+      "thread_id": "root",
+      "status": "idle",
+      "command": "steer"
+    },
+    {
+      "code": "wrong_kind",
+      "operation_id": 1,
+      "expected": "run_model",
+      "actual": "run_tool"
+    },
+    {
+      "code": "unknown_operation_id",
+      "operation_id": 99
+    },
+    {
+      "code": "mismatched_thread_id",
+      "operation_id": 1,
+      "expected": "root",
+      "actual": "other"
+    },
+    {
+      "code": "mismatched_run_id",
+      "operation_id": 1,
+      "expected": 1,
+      "actual": 2
+    },
+    {
+      "code": "mismatched_step_id",
+      "operation_id": 1,
+      "expected": 1,
+      "actual": 2
+    },
+    {
+      "code": "mismatched_call_id",
+      "operation_id": 1,
+      "expected": "call_1",
+      "actual": "call_2"
+    },
+    {
+      "code": "mismatched_attempt",
+      "operation_id": 1,
+      "expected": 1,
+      "actual": 2
+    },
+    {
+      "code": "mismatched_source_leaf_id",
+      "operation_id": 5,
+      "expected": 12,
+      "actual": 9
+    },
+    {
+      "code": "mismatched_context_hash",
+      "operation_id": 5,
+      "expected": "aaaa",
+      "actual": "bbbb"
+    },
+    {
+      "code": "future_runtime_incarnation",
+      "current": 1,
+      "provided": 5
+    },
+    {
+      "code": "stale_runtime_incarnation",
+      "current": 2,
+      "provided": 1
+    },
+    {
+      "code": "approval_not_found",
+      "thread_id": "root",
+      "operation_id": 42
+    },
+    {
+      "code": "mismatched_args_hash",
+      "operation_id": 9,
+      "expected": "aaaa",
+      "actual": "bbbb"
+    },
+    {
+      "code": "mismatched_policy_version",
+      "operation_id": 9,
+      "expected": "pol-v2",
+      "actual": "pol-v1"
+    },
+    {
+      "code": "approval_expired",
+      "thread_id": "root",
+      "operation_id": 9,
+      "deadline": 5000,
+      "logical_time": 5000
+    },
+    {
+      "code": "approval_already_resolved",
+      "thread_id": "root",
+      "operation_id": 9
+    },
+    {
+      "code": "unsupported_schema_version",
+      "expected": 1,
+      "actual": 2
+    },
+    {
+      "code": "corrupted_snapshot",
+      "message": "cycle detected"
+    },
+    {
+      "code": "canonicalization_failed",
+      "message": "non-finite float"
+    },
+    {
+      "code": "empty_wait_targets",
+      "thread_id": "root"
+    },
+    {
+      "code": "non_descendant_wait_target",
+      "thread_id": "root/child-1",
+      "target_thread_id": "root"
+    }
+  ]
+}
