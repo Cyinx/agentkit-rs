@@ -662,21 +662,19 @@ impl Runtime {
                     .ok()
                     .flatten()
                     .is_some();
-                    if can_plan {
-                        if let Some(mut suspended_run) = thread.active_run.take() {
-                            suspended_run.holds_slot = false;
-                            suspended_run.run_timeout.pause(now);
-                            suspended_run.needs_model_dispatch = false;
-                            if self.start_compaction(
-                                thread_id.clone(),
-                                CompactionReason::Overflow,
-                                None,
-                                Some(suspended_run),
-                                now,
-                                output,
-                            ) {
-                                return;
-                            }
+                    if can_plan && let Some(mut suspended_run) = thread.active_run.take() {
+                        suspended_run.holds_slot = false;
+                        suspended_run.run_timeout.pause(now);
+                        suspended_run.needs_model_dispatch = false;
+                        if self.start_compaction(
+                            thread_id.clone(),
+                            CompactionReason::Overflow,
+                            None,
+                            Some(suspended_run),
+                            now,
+                            output,
+                        ) {
+                            return;
                         }
                     }
                 }

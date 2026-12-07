@@ -269,11 +269,11 @@ fn agentkit_runtime_core_cargo_toml_and_transitive_deps_are_pure() {
         );
     }
 
-    // Verify workspace metadata: Apache-2.0, Rust 1.85+, Edition 2024, LICENSE file present.
+    // Verify workspace metadata: Apache-2.0, Rust 1.88+, Edition 2024, LICENSE file present.
     let root_manifest =
         fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read root Cargo.toml");
     assert!(root_manifest.contains("edition = \"2024\""));
-    assert!(root_manifest.contains("rust-version = \"1.85\""));
+    assert!(root_manifest.contains("rust-version = \"1.88\""));
     assert!(root_manifest.contains("license = \"Apache-2.0\""));
     assert!(
         workspace_root().join("LICENSE").exists(),

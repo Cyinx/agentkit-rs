@@ -44,5 +44,5 @@ cargo package --workspace --exclude agentkit-runtime-workspace-audit --allow-dir
 
 ## MSRV & Licensing
 
-- **MSRV**: Rust 1.85 (Edition 2024). Do not introduce language features or dependency minimums exceeding 1.85 without bumping `rust-version` intentionally.
+- **MSRV**: Rust 1.88 (Edition 2024). Do not introduce language features or dependency minimums exceeding 1.88 without bumping `rust-version` intentionally.
 - **License**: All contributions are licensed under [Apache-2.0](LICENSE).

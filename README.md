@@ -1,7 +1,7 @@
 # `agentkit-runtime`
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](Cargo.toml)
+[![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-orange.svg)](Cargo.toml)
 
 A **deterministic, Sans-I/O, single-writer Rust agent runtime** with first-class human approval (`WaitingApproval`), Write-Ahead atomic SQLite (WAL) persistence, multi-agent collaboration, mid-run steering, context compaction, and honest crash recovery.
 
@@ -161,5 +161,5 @@ cargo publish --workspace --exclude agentkit-runtime-workspace-audit --locked
 
 ## MSRV & License
 
-- **MSRV**: Rust **1.85** (Edition 2024)
+- **MSRV**: Rust **1.88** (Edition 2024)
 - **License**: [Apache-2.0](LICENSE)

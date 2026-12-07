@@ -795,10 +795,10 @@ impl Runtime {
                         step_id: None,
                         payload: RuntimeEventPayload::ThreadClosed,
                     });
-                } else if restore_policy == RestorePolicy::ExpireApprovals {
-                    if let Some(thread) = self.threads.get_mut(tid) {
-                        thread.status = ThreadStatus::Errored;
-                    }
+                } else if restore_policy == RestorePolicy::ExpireApprovals
+                    && let Some(thread) = self.threads.get_mut(tid)
+                {
+                    thread.status = ThreadStatus::Errored;
                 }
             }
             ThreadStatus::Closed => {
