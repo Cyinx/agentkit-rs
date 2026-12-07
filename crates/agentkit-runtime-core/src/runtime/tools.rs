@@ -526,11 +526,13 @@ impl Runtime {
     pub(super) fn grant_available_slots(&mut self, now: LogicalTime) -> bool {
         let (mut active_main, mut active_sub) = self.active_slot_counts();
         let mut granted_any = false;
+        let mut popped_any = false;
 
         while active_main < self.config.max_active_main_runs {
             let Some(tid) = self.main_slot_queue.pop_front() else {
                 break;
             };
+            popped_any = true;
             if let Some(thread) = self.threads.get_mut(&tid)
                 && thread.parent_thread_id.is_none()
                 && thread.status == ThreadStatus::Running
@@ -548,6 +550,7 @@ impl Runtime {
             let Some(tid) = self.sub_slot_queue.pop_front() else {
                 break;
             };
+            popped_any = true;
             if let Some(thread) = self.threads.get_mut(&tid)
                 && thread.parent_thread_id.is_some()
                 && thread.status == ThreadStatus::Running
@@ -561,7 +564,7 @@ impl Runtime {
             }
         }
 
-        if granted_any {
+        if popped_any || granted_any {
             self.unobserved_mutation = true;
         }
         granted_any

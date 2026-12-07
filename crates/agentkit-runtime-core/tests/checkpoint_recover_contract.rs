@@ -7,8 +7,8 @@ use agentkit_runtime_core::{
     AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, CompactCommand,
     CompactContextOperation, CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock,
     CoreCheckpoint, CoreError, EntryId, LogicalTime, MessageRole, ModelFailureKind, ModelResponse,
-    Operation, OperationError, OperationResult, PromptCommand, RestorePolicy, RunOutcome, RunPhase,
-    Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation,
+    Operation, OperationError, OperationResult, PromptCommand, RecoveryPolicy, RunOutcome,
+    RunPhase, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation,
     SCHEMA_VERSION, SessionId, SideEffectStatus, StepOutput, ThreadId, ThreadStatus, ThreadView,
     ToolAuthorizationDecision, ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec,
     TranscriptEntry, TranscriptEntryKind, jcs_canonicalize,
@@ -150,13 +150,13 @@ fn crash_recover(
         checkpoint,
         active,
         ms(at),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover")
 }
 
 /// Prompt -> final assistant text, repeated `turns` times ("turn" / "reply").
-fn settled_turns(rt: &mut Runtime, thread: &ThreadId, turns: usize, mut at: u64) -> u64 {
+fn settled_runs(rt: &mut Runtime, thread: &ThreadId, turns: usize, mut at: u64) -> u64 {
     for idx in 1..=turns {
         rt.ingest_command(prompt(&format!("p{idx}"), thread, "turn"))
             .unwrap();
@@ -240,7 +240,7 @@ fn checkpoint_is_o1_without_transcript_bodies_and_recovers_from_active_entries()
     // afterwards only moves the id counter forward.
     rt.attach_thread(AttachThreadSpec::new(short.clone()))
         .unwrap();
-    let at = settled_turns(&mut rt, &short, 3, 0);
+    let at = settled_runs(&mut rt, &short, 3, 0);
     compact(&mut rt, &short, "compact-short", "short summary", at);
     rt.attach_thread(AttachThreadSpec {
         initial_entries: history_entries(60, 100),
@@ -423,7 +423,7 @@ fn checkpoint_is_o1_without_transcript_bodies_and_recovers_from_active_entries()
         checkpoint.clone(),
         truncated,
         ms(9_000),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .unwrap_err();
     assert!(
@@ -441,7 +441,7 @@ fn checkpoint_is_o1_without_transcript_bodies_and_recovers_from_active_entries()
         checkpoint.clone(),
         with_prefix,
         ms(9_000),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .unwrap_err();
     assert_eq!(err.code(), "corrupted_checkpoint");
@@ -453,7 +453,7 @@ fn checkpoint_is_o1_without_transcript_bodies_and_recovers_from_active_entries()
         checkpoint.clone(),
         missing,
         ms(9_000),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .unwrap_err();
     assert_eq!(err.code(), "corrupted_checkpoint");
@@ -466,7 +466,7 @@ fn checkpoint_is_o1_without_transcript_bodies_and_recovers_from_active_entries()
         checkpoint,
         extra,
         ms(9_000),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .unwrap_err();
     assert_eq!(err.code(), "corrupted_checkpoint");
@@ -739,7 +739,7 @@ fn recover_settles_the_run_suspended_by_an_interrupted_overflow_compaction() {
     let root = ThreadId::new("root");
     rt.attach_thread(AttachThreadSpec::new(root.clone()))
         .unwrap();
-    let at = settled_turns(&mut rt, &root, 3, 0);
+    let at = settled_runs(&mut rt, &root, 3, 0);
 
     // The model overflows on the fourth turn: the run is suspended behind an automatic
     // compaction instead of failing.
@@ -853,5 +853,31 @@ fn recover_settles_the_run_suspended_by_an_interrupted_overflow_compaction() {
         3 * 2 + 2,
         "three turns, the interrupted fourth prompt, and the new one: the queued fifth never
         // reached the transcript because recovery settled it before it started"
+    );
+}
+
+#[test]
+fn waiting_approval_without_active_run_is_rejected_by_checkpoint_validate() {
+    let cfg = config();
+    let mut rt = Runtime::new(cfg.clone(), ms(0)).unwrap();
+    let root = ThreadId::new("root");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+
+    let mut cp = rt.checkpoint();
+    cp.threads[0].status = ThreadStatus::WaitingApproval;
+    cp.threads[0].active_run = None;
+
+    let err = Runtime::recover(
+        cfg,
+        cp,
+        BTreeMap::new(),
+        ms(100),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::CorruptedCheckpoint { ref message } if message.contains("waiting_approval")),
+        "expected CorruptedCheckpoint for WaitingApproval without active_run, got {err:?}"
     );
 }

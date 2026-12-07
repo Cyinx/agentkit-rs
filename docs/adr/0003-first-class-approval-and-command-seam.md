@@ -15,5 +15,5 @@ Human tool approval in a remote or background agent can span minutes or hours wh
 ## Consequences
 
 - Entering `WaitingApproval` suspends `run_timeout` (only `approval_deadline` advances) and releases active run concurrency slots; resuming into a full pool waits cleanly in internal `RunPhase::AwaitingSlot`.
-- On restart/restore, a purely quiescent `WaitingApproval` with `now < approval_deadline` is preserved seamlessly for UI continuity (unless overridden by `RestorePolicy::ExpireApprovals`), while half-crashed mixed batches settle cleanly as `interrupted` with `side_effect_status = None`.
+- On restart/recovery, a purely quiescent `WaitingApproval` with `now < approval_deadline` is preserved seamlessly for UI continuity (unless overridden by `RecoveryPolicy::ExpireApprovals`), while half-crashed mixed batches settle cleanly as `interrupted` with `side_effect_status = None`.
 - `RequestApproval` has no corresponding `OperationResult`; `RuntimeCommand::ResolveApproval` is the sole state-transition entry for approving or denying a frozen `(call_id, args_hash, policy_version)` request.

@@ -54,7 +54,7 @@ fn assistant_says(op: &RunModelOperation, text: &str) -> OperationResult {
 }
 
 /// Prompt -> RunModel -> final assistant text, for one settled turn.
-fn settle_turn(rt: &mut Runtime, thread: &ThreadId, prompt_id: &str, reply: &str, at: u64) {
+fn settle_run(rt: &mut Runtime, thread: &ThreadId, prompt_id: &str, reply: &str, at: u64) {
     rt.ingest_command(prompt(prompt_id, thread, "turn"))
         .unwrap();
     let out = rt.step(ms(at)).unwrap();
@@ -226,8 +226,8 @@ fn queued_prompt_during_compaction_reports_admitted_in_command_outcomes() {
     let root = ThreadId::new("root");
     rt.attach_thread(AttachThreadSpec::new(root.clone()))
         .unwrap();
-    settle_turn(&mut rt, &root, "p1", "first reply", 10);
-    settle_turn(&mut rt, &root, "p2", "second reply", 30);
+    settle_run(&mut rt, &root, "p1", "first reply", 10);
+    settle_run(&mut rt, &root, "p2", "second reply", 30);
 
     // Manual compaction: the thread is Compacting with a CompactContext in flight.
     rt.ingest_command(RuntimeCommand::Compact(CompactCommand {

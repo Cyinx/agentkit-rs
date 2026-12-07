@@ -5,10 +5,11 @@ use agentkit_runtime_core::{
     CompactCommand, CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreError,
     EntryId, IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind, ModelResponse,
     Operation, OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
-    PromptCommand, RestorePolicy, RunModelOperation, RunOutcome, RunPhase, Runtime, RuntimeCommand,
-    RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId, SetSystemPromptCommand,
-    SideEffectStatus, SteerCommand, ThreadId, ThreadStatus, TokenUsage, ToolAuthorizationMode,
-    ToolCall, ToolCallId, ToolSpec, TranscriptEntryKind, compute_compaction_context_hash,
+    PromptCommand, RecoveryPolicy, RunModelOperation, RunOutcome, RunPhase, Runtime,
+    RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId,
+    SetSystemPromptCommand, SideEffectStatus, SteerCommand, ThreadId, ThreadStatus, TokenUsage,
+    ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec, TranscriptEntryKind,
+    compute_compaction_context_hash,
 };
 use serde_json::json;
 
@@ -761,7 +762,7 @@ fn stale_and_mismatched_compaction_results_are_rejected_or_ignored_without_branc
         snapshot,
         BTreeMap::from([(root.clone(), transcript)]),
         LogicalTime::from_millis(now),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("restore");
     now += 10;

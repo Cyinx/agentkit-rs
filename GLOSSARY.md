@@ -11,7 +11,7 @@ The deterministic, single-writer state machine that governs thread lifecycles, a
 _Avoid_: Agent, Executor, Engine
 
 **Host**:
-The owner that drives a Runtime's step loop, commits each state transition to the SessionStore before dispatching external work or releasing events, and delivers completion receipts.
+The outer owner that drives a Runtime's step loop, commits each state transition before dispatching external work or releasing events, and delivers completion receipts.
 _Avoid_: Runner, Supervisor, SessionDriver
 
 **Session**:
@@ -89,31 +89,21 @@ The complete delta of one Runtime step—command outcomes, new threads, new tran
 _Avoid_: StepResult, Diff, CommitBatch
 
 **CommandOutcome**:
-The Admitted or Rejected verdict a Runtime reports for exactly one RuntimeCommand evaluated in a step.
+The Admitted or Rejected result a Runtime reports for exactly one RuntimeCommand evaluated in a step.
 _Avoid_: Admission, Verdict
 
 **CoreCheckpoint**:
-The O(1) snapshot of every durable Runtime field, carrying per-thread window bounds instead of transcript bodies, from which a Runtime is recovered together with the active transcript windows.
+The O(1) serialized state of every durable Runtime field, carrying per-thread window bounds instead of transcript bodies, from which a Runtime is recovered together with the active transcript windows.
 _Avoid_: Snapshot, CommitBatch, CommitFrame
 
 **Recovery**:
 The act of rebuilding a Runtime from a CoreCheckpoint and the active transcript windows without replaying external work.
 _Avoid_: Restore, Replay, Resume
 
-### Persistence & Fencing
-
-**SessionStore**:
-The pluggable persistence seam that owns atomic per-Session commits, monotonic OwnerEpoch fencing, and paged history reads behind an injected adapter.
-_Avoid_: Database, Repository, PersistenceTool
-
-**CommitFrame**:
-The atomic per-step persistence unit written to the SessionStore, binding opaque Runtime checkpoint state, Session summary metadata, transcript deltas, journaled RuntimeEvents, and admitted command records in one transaction.
-_Avoid_: CommitBatch, Flush, SaveSnapshot
-
-**OwnerEpoch**:
-The monotonic service-layer lease generation identifying the sole writer authorized to commit changes to a Session in the SessionStore.
-_Avoid_: LogicalGeneration, RuntimeIncarnation, SessionGeneration
+### Fencing
 
 **RuntimeIncarnation**:
 The monotonic logical generation incremented on every Runtime recovery to fence all in-flight operations from prior process lives.
 _Avoid_: OwnerEpoch, OperationGeneration, RunGeneration
+
+> Service-layer persistence terms (`SessionStore`, `CommitFrame`, `OwnerEpoch`) live outside this pure-loop crate in `daemon-coding-agent/GLOSSARY.md`.

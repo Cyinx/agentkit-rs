@@ -303,7 +303,7 @@ impl Runtime {
             },
         ));
 
-        // Start the opening task (a Host-synthesized Prompt, never a client command).
+        // Start the opening task (a Runtime-synthesized Prompt, never a client command).
         let spawned_run = if let Some(task_text) = args.task {
             let cmd = PromptCommand::text(
                 CommandId::new(format!("spawn:{parent_id}:{}", action.call_id)),

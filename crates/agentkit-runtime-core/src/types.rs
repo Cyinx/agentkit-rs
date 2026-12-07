@@ -11,7 +11,7 @@ use crate::ids::{
     EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId, ThreadId,
     ToolCallId,
 };
-use crate::protocol::{ApprovalRejectionAction, ApprovalResolutionOutcome, RunOutcome};
+use crate::protocol::RunOutcome;
 
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 
@@ -365,41 +365,6 @@ pub enum TranscriptEntryKind {
     },
     Message {
         message: CanonicalMessage,
-    },
-    ToolStarted {
-        call_index: usize,
-        call_id: ToolCallId,
-        tool_name: String,
-        canonical_arguments: Value,
-        args_hash: String,
-        read_only: bool,
-    },
-    ApprovalRequested {
-        operation_id: OperationId,
-        call_index: usize,
-        call_id: ToolCallId,
-        tool_name: String,
-        canonical_arguments: Value,
-        args_hash: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        schema_version: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_scope: Option<String>,
-        policy_version: String,
-        approval_deadline: LogicalTime,
-        #[serde(default)]
-        on_reject: ApprovalRejectionAction,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        metadata: BTreeMap<String, Value>,
-    },
-    ApprovalResolved {
-        operation_id: OperationId,
-        call_index: usize,
-        call_id: ToolCallId,
-        tool_name: String,
-        outcome: ApprovalResolutionOutcome,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
     },
     Compaction {
         source_leaf_id: EntryId,

@@ -45,7 +45,7 @@ Every interaction with `Runtime` uses four directional pure-data concepts:
 
 Two commands decide their own fate inside their handlers instead of the generic re-validation:
 
-- `Prompt`: a `Prompt` buffered while the thread is `Compacting` queues and is admitted when the compaction settles.
+- `Prompt`: a `Prompt` buffered while the thread is `Compacting` queues and reports `CommandOutcome::Admitted` in the step that evaluates it (it skips generic re-validation so it stays admitted if a same-step compaction result already resumed the thread into `Running`, and starts once compaction succeeds or settles with compaction's terminal outcome on failure/timeout/abort).
 - `ResolveApproval`: a resolution whose approval no longer exists is `Rejected` by the handler, which also emits an `ApprovalResolutionRejected` diagnostic.
 
 ### Protocol Errors vs. Async Races
@@ -92,7 +92,7 @@ The loop has no write-ahead barrier. An approval exists durably only once the `H
 | `Compacting` | Queued; `Admitted` is reported in the step that evaluates it, and it starts when the compaction succeeds (or settles with the compaction's terminal outcome on failure/timeout/abort) | Rejected | Rejected |
 | `Closed` | Rejected | Rejected | Rejected |
 
-Only one of `Prompt` / `Wait` / `Compact` may be buffered per thread per step; a second one is rejected with `ThreadBusy` (status `Compacting` when a `Compact` is queued, otherwise `Running`). All threads share this one lifecycle; there is no per-thread persistence mode.
+Only one of `Prompt` / `Wait` / `Compact` may be buffered per thread per step (except multiple `Prompt`s may queue in FIFO order while the thread is `Compacting`); a conflicting command is rejected with `ThreadBusy` (`WaitingAgents` for `Wait`, `Compacting` for `Compact` or when a `Compact` is already buffered, otherwise `Running`). All threads share this one lifecycle; there is no per-thread persistence mode.
 
 ---
 
@@ -114,7 +114,7 @@ Only one of `Prompt` / `Wait` / `Compact` may be buffered per thread per step; a
   - Structural checkpoint and window violations return `CoreError::CorruptedCheckpoint`: entry ids must be strictly increasing and below `counters.next_entry_id`, and each window must start at its `active_from_entry_id` and end exactly at its `leaf_id`. A schema version other than `2` returns `UnsupportedSchemaVersion`, and malformed thread ids return `InvalidThreadId`.
   - `RuntimeIncarnation` is incremented and every monotonic counter is preserved. Slot queues start empty; the next `step()` re-grants slots.
   - **Zero external replay**: `RunModel`, `AuthorizeTool`, and `RunTool` are never re-emitted. An unfinished `RunTool` settles as `interrupted` with `SideEffectStatus::Unknown`; `RunModel` and `AuthorizeTool` settle with `SideEffectStatus::None`. Every synthesized entry is reported in `new_entries`.
-  - A purely quiescent `WaitingApproval` whose deadline is still ahead is preserved under `RestorePolicy::PreserveValidApprovals` and re-issues `Operation::RequestApproval` under fresh `OperationId`s. Otherwise the approval expires: `RestorePolicy::ExpireApprovals` or `now >= approval_deadline` settles the run as `Interrupted` and the thread as `Errored`.
+  - A purely quiescent `WaitingApproval` whose deadline is still ahead is preserved under `RecoveryPolicy::PreserveValidApprovals` and re-issues `Operation::RequestApproval` under fresh `OperationId`s. Otherwise the approval expires: `RecoveryPolicy::ExpireApprovals` or `now >= approval_deadline` settles the run as `Interrupted` and the thread as `Errored`.
   - Any other thread with an in-flight run settles to `Errored`, as does a thread whose compaction was interrupted (`CompactionFailed`). A `WaitingAgents` waiter never resumes: it receives a `WaitCompleted` result marked `Recovered`.
   - Threads that were `Idle`, `WaitingInput`, `Errored`, or `Closed` keep their status.
   - The returned `state_changed` is always `true`. The caller commits the recovery `StepOutput` before dispatching its `Operation`s or releasing its `events`.

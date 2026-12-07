@@ -948,7 +948,6 @@ pub enum ApprovalResolutionOutcome {
 #[serde(tag = "event_type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RuntimeEventPayload {
-    ThreadAttached,
     SystemPromptUpdated {
         version: u64,
         content_hash: String,
@@ -1115,7 +1114,7 @@ pub struct RuntimeEvent {
     pub payload: RuntimeEventPayload,
 }
 
-/// Terminal admission verdict for exactly one command drained by `Runtime::step`.
+/// Final outcome for exactly one command drained by `Runtime::step`.
 ///
 /// Every command accepted by `Runtime::ingest_command` produces exactly one outcome, in the
 /// deterministic order in which `step()` evaluated it. `Rejected` means the command changed

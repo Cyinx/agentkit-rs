@@ -7,7 +7,7 @@ use agentkit_runtime_core::{
     AttachThreadSpec, CanonicalMessage, CloseThreadCommand, CommandId, CommandOutcome,
     CompactCommand, CompactContextOperation, CompactionSummary, ContentBlock, CoreError, EntryId,
     FollowUpCommand, LogicalTime, MessageRole, ModelResponse, Operation, OperationKind,
-    OperationResult, PromptCommand, RestorePolicy, RunModelOperation, RunOutcome, RunPhase,
+    OperationResult, PromptCommand, RecoveryPolicy, RunModelOperation, RunOutcome, RunPhase,
     RunToolOperation, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeEventPayload,
     SessionId, SpawnMode, SteerCommand, StepOutput, ThreadHeader, ThreadId, ThreadStatus,
     ThreadView, ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec, TranscriptEntry,
@@ -210,7 +210,7 @@ impl Driver {
 }
 
 /// Prompt -> final assistant text, repeated `turns` times ("turn" / "reply").
-fn settled_turns(d: &mut Driver, thread: &ThreadId, turns: usize) {
+fn settled_runs(d: &mut Driver, thread: &ThreadId, turns: usize) {
     for idx in 1..=turns {
         d.command(prompt(&format!("p{idx}"), thread, "turn"));
         let m = run_model_for(&d.step(), thread);
@@ -255,7 +255,7 @@ fn compaction_trims_pre_barrier_entries_and_updates_active_from_entry_id() {
     let root = ThreadId::new("root");
     d.rt.attach_thread(AttachThreadSpec::new(root.clone()))
         .unwrap();
-    settled_turns(&mut d, &root, 3);
+    settled_runs(&mut d, &root, 3);
 
     // [1 User, 2 Assistant, 3 User, 4 Assistant, 5 User, 6 Assistant]
     assert_eq!(entry_ids(&d.view(&root)), vec![1, 2, 3, 4, 5, 6]);
@@ -366,7 +366,7 @@ fn compaction_with_nothing_kept_leaves_only_the_barrier_in_memory() {
     let root = ThreadId::new("root");
     d.rt.attach_thread(AttachThreadSpec::new(root.clone()))
         .unwrap();
-    settled_turns(&mut d, &root, 1);
+    settled_runs(&mut d, &root, 1);
     assert_eq!(entry_ids(&d.view(&root)), vec![1, 2]);
 
     let compact = start_compaction(&mut d, &root, "compact-all");
@@ -390,7 +390,7 @@ fn compaction_with_nothing_kept_leaves_only_the_barrier_in_memory() {
         checkpoint,
         windows,
         ms(d.at + 10),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("a barrier-only window must recover");
     assert!(out.state_changed);
@@ -415,7 +415,7 @@ fn compacted_parent_with_tool_group() -> (Driver, ThreadId, RunModelOperation) {
     let root = ThreadId::new("root");
     d.rt.attach_thread(AttachThreadSpec::new(root.clone()))
         .unwrap();
-    settled_turns(&mut d, &root, 3);
+    settled_runs(&mut d, &root, 3);
     let compact = start_compaction(&mut d, &root, "compact-1");
     d.result(compaction_result(&compact, "summary of turns 1-2"));
     d.step();
@@ -1026,4 +1026,68 @@ fn events_carry_the_thread_of_the_spawned_child_not_only_the_parent() {
     // Correlated with the parent prompt that started the run, never with a child command.
     assert_eq!(spawned[0].command_id, Some(CommandId::new("p4")));
     assert!(out.command_outcomes.is_empty());
+}
+
+#[test]
+fn compaction_then_fork_round_trips_through_recover() {
+    let (mut d, root, m5) = compacted_parent_with_tool_group();
+    d.result(model_result(
+        &m5,
+        tool_calls_response(vec![tool_call(
+            "c_fork",
+            "spawn_agent",
+            json!({"mode": "fork", "task": "continue from compacted seed"}),
+        )]),
+    ));
+    let out = d.step();
+    let child = out.new_threads[0].thread_id.clone();
+
+    // Parent has compacted window starting at EntryId(5); forked child holds the copied seed
+    // starting at EntryId(5) with `active_from_entry_id == None` (the seed IS its full history).
+    let cp = d.rt.checkpoint();
+    let root_cp = cp.threads.iter().find(|t| t.thread_id == root).unwrap();
+    let child_cp = cp.threads.iter().find(|t| t.thread_id == child).unwrap();
+    assert_eq!(root_cp.active_from_entry_id, Some(EntryId(5)));
+    assert_eq!(child_cp.active_from_entry_id, None);
+    assert_eq!(child_cp.forked_from, Some((root.clone(), EntryId(10))));
+
+    // Simulate a SessionStore supplying each thread's inclusive active window.
+    let mut windows = std::collections::BTreeMap::new();
+    windows.insert(root.clone(), d.view(&root).transcript);
+    windows.insert(child.clone(), d.view(&child).transcript);
+
+    let recover_at = ms(d.at + 500);
+    let (mut recovered, rec_out) = Runtime::recover(
+        graph_config(),
+        cp,
+        windows,
+        recover_at,
+        agentkit_runtime_core::RecoveryPolicy::PreserveValidApprovals,
+    )
+    .expect("compacted parent + forked child must round-trip cleanly through recover");
+    assert!(rec_out.state_changed);
+
+    // Both in-flight runs settle to Errored without replay; lineage and windows survive intact.
+    let rec_root = recovered.inspect_thread(&root).unwrap();
+    let rec_child = recovered.inspect_thread(&child).unwrap();
+    assert_eq!(rec_root.status, ThreadStatus::Errored);
+    assert_eq!(rec_child.status, ThreadStatus::Errored);
+    assert_eq!(rec_child.forked_from, Some((root.clone(), EntryId(10))));
+    assert_eq!(rec_child.active_from_entry_id, None);
+    assert_eq!(entry_ids(&rec_child), vec![5, 6, 7, 8, 9, 10, 12]);
+
+    // The recovered forked child can accept a new Prompt on top of its compacted seed.
+    recovered
+        .ingest_command(prompt("p-child-after-recover", &child, "resume work"))
+        .unwrap();
+    let next_out = recovered.step(ms(d.at + 510)).unwrap();
+    let m_child = run_model_for(&next_out, &child);
+    let projected = outline(&m_child.messages);
+    assert!(
+        projected
+            .iter()
+            .any(|(_, text)| text.contains("summary of turns 1-2")),
+        "recovered forked child must retain the compacted summary in model projection: {projected:?}"
+    );
+    assert_eq!(projected.last().unwrap().1, "resume work");
 }

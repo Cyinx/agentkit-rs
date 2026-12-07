@@ -101,7 +101,7 @@ fn assistant_tool_calls(calls: Vec<ToolCall>) -> ModelResponse {
     }
 }
 
-fn runtime_with_restored_status(status: ThreadStatus) -> (Runtime, ThreadId) {
+fn runtime_with_recovered_status(status: ThreadStatus) -> (Runtime, ThreadId) {
     let session_id = SessionId::new("sess-admission-matrix");
     let root = ThreadId::new("root");
     let mut config = RuntimeConfig::new(session_id);
@@ -487,7 +487,7 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
 
     // 3. Compacting state -> reject Steer & FollowUp (InvalidStateForCommand)
     let status = ThreadStatus::Compacting;
-    let (mut rt, root) = runtime_with_restored_status(status);
+    let (mut rt, root) = runtime_with_recovered_status(status);
     assert_eq!(
         rt.ingest_command(RuntimeCommand::Steer(
             agentkit_runtime_core::SteerCommand::text(
@@ -521,7 +521,7 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
 
     // 4. Closed -> reject Prompt, Steer, FollowUp with ThreadClosed
     let status = ThreadStatus::Closed;
-    let (mut rt, root) = runtime_with_restored_status(status);
+    let (mut rt, root) = runtime_with_recovered_status(status);
     assert_eq!(
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p-closed"),

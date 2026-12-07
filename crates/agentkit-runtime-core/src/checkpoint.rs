@@ -28,7 +28,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum RestorePolicy {
+pub enum RecoveryPolicy {
     /// Keep quiescent `WaitingApproval` pauses whose `approval_deadline` has not passed.
     #[default]
     PreserveValidApprovals,
@@ -493,6 +493,14 @@ impl CoreCheckpoint {
                     message: format!(
                         "thread `{}` last_run_id ({last_run_id}) must be < counters.next_run_id ({})",
                         t.thread_id, self.counters.next_run_id
+                    ),
+                });
+            }
+            if t.status == ThreadStatus::WaitingApproval && t.active_run.is_none() {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "thread `{}` has status `waiting_approval` without an active_run",
+                        t.thread_id
                     ),
                 });
             }

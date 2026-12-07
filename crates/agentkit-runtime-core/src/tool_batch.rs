@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::checkpoint::{
-    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, RestorePolicy, ToolBatchCheckpoint,
+    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, RecoveryPolicy, ToolBatchCheckpoint,
     ToolCallItemCheckpoint, ToolCallItemStateCheckpoint,
 };
 use crate::collab::{BuiltInCollabKind, classify_builtin_collab_tool};
@@ -92,15 +92,15 @@ impl FrozenApprovalSpec {
         }
     }
 
-    fn from_checkpoint(snap: FrozenApprovalCheckpoint) -> Self {
+    fn from_checkpoint(cp: FrozenApprovalCheckpoint) -> Self {
         Self {
-            canonical_arguments: snap.canonical_arguments,
-            args_hash: snap.args_hash,
-            target_scope: snap.target_scope,
-            policy_version: snap.policy_version,
-            approval_deadline: snap.approval_deadline,
-            on_reject: snap.on_reject,
-            metadata: snap.metadata,
+            canonical_arguments: cp.canonical_arguments,
+            args_hash: cp.args_hash,
+            target_scope: cp.target_scope,
+            policy_version: cp.policy_version,
+            approval_deadline: cp.approval_deadline,
+            on_reject: cp.on_reject,
+            metadata: cp.metadata,
         }
     }
 }
@@ -1393,12 +1393,12 @@ impl ToolBatch {
         }
     }
 
-    pub(crate) fn from_checkpoint(snap: ToolBatchCheckpoint) -> Self {
-        let mode = match snap.mode {
+    pub(crate) fn from_checkpoint(cp: ToolBatchCheckpoint) -> Self {
+        let mode = match cp.mode {
             BatchExecutionModeCheckpoint::Sequential => BatchExecutionMode::Sequential,
             BatchExecutionModeCheckpoint::Shared => BatchExecutionMode::Shared,
         };
-        let items = snap
+        let items = cp
             .items
             .into_iter()
             .map(|item| {
@@ -1488,8 +1488,8 @@ impl ToolBatch {
         Self {
             mode,
             items,
-            interrupted_by_tool: snap.interrupted_by_tool,
-            assistant_entry_id: snap.assistant_entry_id,
+            interrupted_by_tool: cp.interrupted_by_tool,
+            assistant_entry_id: cp.assistant_entry_id,
         }
     }
 
@@ -1549,16 +1549,16 @@ impl ToolBatch {
     }
 
     /// Recovers a purely quiescent `WaitingApproval` batch during `Runtime::recover`:
-    /// - Under `RestorePolicy::PreserveValidApprovals` with `now < approval_deadline`: preserves
+    /// - Under `RecoveryPolicy::PreserveValidApprovals` with `now < approval_deadline`: preserves
     ///   valid frozen approvals, re-emitting `Operation::RequestApproval` + `ApprovalRequested`
     ///   with a fresh monotonic `OperationId` under the new `RuntimeIncarnation`.
-    /// - Under `RestorePolicy::ExpireApprovals` or `now >= approval_deadline`: settles expired
+    /// - Under `RecoveryPolicy::ExpireApprovals` or `now >= approval_deadline`: settles expired
     ///   approvals as `approval_expired` (`side_effect_status = None`) without auto-replaying work.
     pub(crate) fn recover_quiescent_approvals(
         &mut self,
         ctx: BatchExecContext<'_>,
         now: LogicalTime,
-        restore_policy: RestorePolicy,
+        recovery_policy: RecoveryPolicy,
         counters: &mut IdCounters,
     ) -> QuiescentApprovalRecovery {
         let mut any_valid = false;
@@ -1569,7 +1569,7 @@ impl ToolBatch {
                 ToolCallItemState::AwaitingApproval { spec, .. } => spec,
                 _ => continue,
             };
-            let is_expired = restore_policy == RestorePolicy::ExpireApprovals
+            let is_expired = recovery_policy == RecoveryPolicy::ExpireApprovals
                 || now.is_due(spec.approval_deadline);
             if is_expired {
                 if spec.on_reject == ApprovalRejectionAction::AbortRun {
@@ -1633,8 +1633,8 @@ impl ToolBatch {
             }
             QuiescentApprovalRecovery::Preserved { dispatches, events }
         } else {
-            let expire_reason = if restore_policy == RestorePolicy::ExpireApprovals {
-                "approval expired by restore policy".to_string()
+            let expire_reason = if recovery_policy == RecoveryPolicy::ExpireApprovals {
+                "approval expired by recovery policy".to_string()
             } else {
                 "approval deadline expired during recover".to_string()
             };
@@ -1654,7 +1654,7 @@ impl ToolBatch {
                         };
                     }
                     ToolCallItemState::AwaitingApproval { operation_id, spec } => {
-                        let is_expired = restore_policy == RestorePolicy::ExpireApprovals
+                        let is_expired = recovery_policy == RecoveryPolicy::ExpireApprovals
                             || now.is_due(spec.approval_deadline);
                         let (resolution_outcome, code, reason) = if is_expired {
                             (

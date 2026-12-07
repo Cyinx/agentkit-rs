@@ -5,7 +5,7 @@
 use super::*;
 use crate::checkpoint::{
     ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CoreCheckpoint,
-    RestorePolicy, WaitSourceCheckpoint,
+    RecoveryPolicy, WaitSourceCheckpoint,
 };
 use crate::tool_batch::{BatchExecContext, QuiescentApprovalRecovery};
 
@@ -34,7 +34,7 @@ impl Runtime {
     /// is settled as `interrupted` with `SideEffectStatus::Unknown` because the tool may have
     /// had external effects before the crash; `RunModel` and `AuthorizeTool` settle with
     /// `SideEffectStatus::None`. Only a purely quiescent `WaitingApproval` pause survives, and
-    /// only under [`RestorePolicy::PreserveValidApprovals`] while its approval deadline is
+    /// only under [`RecoveryPolicy::PreserveValidApprovals`] while its approval deadline is
     /// still ahead; its approvals are re-requested under fresh `OperationId`s in the returned
     /// `StepOutput`.
     ///
@@ -45,7 +45,7 @@ impl Runtime {
         checkpoint: CoreCheckpoint,
         active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
         logical_time: LogicalTime,
-        policy: RestorePolicy,
+        policy: RecoveryPolicy,
     ) -> Result<(Self, StepOutput), CoreError> {
         validate_config(&config)?;
         checkpoint.validate()?;
@@ -167,7 +167,7 @@ impl Runtime {
         tid: &ThreadId,
         payload: RecoverPayload,
         now: LogicalTime,
-        policy: RestorePolicy,
+        policy: RecoveryPolicy,
         output: &mut StepOutput,
     ) {
         let RecoverPayload {
@@ -288,15 +288,15 @@ impl Runtime {
                             );
                             output.operations.push(dispatched.operation);
                         }
-                        let mut restored_run = ActiveRun::from_checkpoint(ActiveRunCheckpoint {
+                        let mut recovered_run = ActiveRun::from_checkpoint(ActiveRunCheckpoint {
                             tool_batch: None,
                             ..run_cp
                         });
-                        restored_run.phase = RunPhase::AwaitTools;
-                        restored_run.tool_batch = Some(batch);
+                        recovered_run.phase = RunPhase::AwaitTools;
+                        recovered_run.tool_batch = Some(batch);
                         if let Some(thread) = self.threads.get_mut(tid) {
                             thread.status = ThreadStatus::WaitingApproval;
-                            thread.active_run = Some(restored_run);
+                            thread.active_run = Some(recovered_run);
                         }
                     }
                     QuiescentApprovalRecovery::ExpiredAndSettled { events, reason } => {
@@ -389,13 +389,9 @@ impl Runtime {
                 self.settle_thread_queued_prompts(tid, outcome, now, output);
             }
             ThreadStatus::WaitingApproval => {
-                // A checkpoint without a run payload behind WaitingApproval has nothing to
-                // preserve; the policy alone decides whether the pause is kept or expired.
-                if policy == RestorePolicy::ExpireApprovals
-                    && let Some(thread) = self.threads.get_mut(tid)
-                {
-                    thread.status = ThreadStatus::Errored;
-                }
+                // `CoreCheckpoint::validate()` rejects `WaitingApproval` without `active_run`,
+                // so a valid checkpoint reaches this arm only when `active_run` was handled above.
+                unreachable!("validated WaitingApproval thread always carries active_run")
             }
             ThreadStatus::Closed => {
                 let outcome = RunOutcome::Interrupted {

@@ -4,7 +4,7 @@ use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, BlobRef, CanonicalMessage, CommandId, ContentBlock,
     CoreCheckpoint, CoreError, EntryId, IdCounters, LogicalTime, MessageRole, ModelFailureKind,
     ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationResult, PromptCommand,
-    RestorePolicy, RunId, Runtime, RuntimeCommand, RuntimeConfig, RuntimeIncarnation,
+    RecoveryPolicy, RunId, Runtime, RuntimeCommand, RuntimeConfig, RuntimeIncarnation,
     SCHEMA_VERSION, SessionId, SetSystemPromptCommand, SideEffectStatus, SystemPrompt,
     ThreadCheckpoint, ThreadId, ThreadStatus, TokenUsage, ToolSpec, TranscriptEntry,
     TranscriptEntryKind, jcs_canonicalize, jcs_sha256_hex,
@@ -56,7 +56,7 @@ fn recover_error(
         checkpoint,
         active_entries,
         LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect_err("recover must reject this input")
 }
@@ -297,7 +297,7 @@ fn corrupted_checkpoint_graph_and_window_invariants_return_corrupted_checkpoint_
         forked,
         child_entries,
         LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("consistent parent/child checkpoint must recover");
 
@@ -355,7 +355,7 @@ fn corrupted_checkpoint_graph_and_window_invariants_return_corrupted_checkpoint_
         valid_checkpoint(),
         valid_active_entries(),
         LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect_err("session mismatch must fail");
     assert_eq!(err.code(), "corrupted_checkpoint");
@@ -365,7 +365,7 @@ fn corrupted_checkpoint_graph_and_window_invariants_return_corrupted_checkpoint_
         valid_checkpoint(),
         valid_active_entries(),
         LogicalTime::from_millis(99), // checkpoint.last_logical_time is 100
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect_err("time going backwards must fail");
     assert_eq!(err.code(), "non_monotonic_time");
@@ -762,7 +762,7 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
         decoded_snap,
         transcripts,
         LogicalTime::from_millis(650),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .unwrap();
     record(&restored, &restore_out);
@@ -829,7 +829,7 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
 }
 
 #[test]
-fn deterministic_replay_produces_byte_identical_ids_jcs_hashes_step_outputs_and_snapshots() {
+fn deterministic_replay_produces_byte_identical_ids_jcs_hashes_step_outputs_and_checkpoints() {
     let baseline = execute_deterministic_replay_trace();
     assert_eq!(baseline.step_outputs_jcs.len(), 10);
     assert_eq!(baseline.final_incarnation, RuntimeIncarnation(2));

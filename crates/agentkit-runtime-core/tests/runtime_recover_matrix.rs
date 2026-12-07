@@ -4,8 +4,8 @@ use agentkit_runtime_core::{
     ApprovalDecision, ApprovalResolutionOutcome, AttachThreadSpec, CanonicalMessage,
     CloseThreadCommand, CommandId, CompactCommand, CompactionSummary, ContentBlock, CoreCheckpoint,
     DurabilityClass, EntryId, IgnoredResultReason, LogicalTime, MessageRole, ModelResponse,
-    Operation, OperationKind, OperationResult, PromptCommand, ResolveApprovalCommand,
-    RestorePolicy, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
+    Operation, OperationKind, OperationResult, PromptCommand, RecoveryPolicy,
+    ResolveApprovalCommand, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
     RuntimeEventPayload, RuntimeIncarnation, SessionId, SideEffectStatus, TOOL_SPAWN_AGENT,
     TOOL_WAIT_AGENTS, ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationMode,
     ToolCall, ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitCommand, WaitMode,
@@ -246,7 +246,7 @@ fn recover_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
         pre_checkpoint,
         active_entries,
         LogicalTime::from_millis(40),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover 1->2");
     assert_zero_external_replay_ops(&out2.operations);
@@ -295,7 +295,7 @@ fn recover_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
         checkpoint2,
         active_entries2,
         LogicalTime::from_millis(50),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover 2->3");
     assert_zero_external_replay_ops(&out3.operations);
@@ -469,7 +469,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         roundtrip_checkpoint(&rt.checkpoint()),
         collect_transcripts(&rt),
         LogicalTime::from_millis(20_000),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover quiescent WaitingApproval");
     assert_zero_external_replay_ops(&restore_out.operations);
@@ -640,17 +640,17 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
     let auth_notify = find_auths(&sr4.operations, &root).remove(0);
     assert_eq!(auth_notify.call_id, ToolCallId::new("call-notify"));
 
-    // --- Branch 1b: Exact deadline (now == approval_deadline) AND RestorePolicy::ExpireApprovals ---
+    // --- Branch 1b: Exact deadline (now == approval_deadline) AND RecoveryPolicy::ExpireApprovals ---
     for (label, restore_time, policy) in [
         (
             "exact_deadline",
             LogicalTime::from_millis(50_150),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         ),
         (
             "policy_expire_approvals",
             LogicalTime::from_millis(20_000),
-            RestorePolicy::ExpireApprovals,
+            RecoveryPolicy::ExpireApprovals,
         ),
     ] {
         let (exp_rt, exp_out) = Runtime::recover(
@@ -764,7 +764,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
             srt.checkpoint(),
             collect_transcripts(&srt),
             LogicalTime::from_millis(40),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover half-authorizing mixed batch");
         assert_zero_external_replay_ops(&out_auth.operations);
@@ -809,7 +809,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
             srt.checkpoint(),
             collect_transcripts(&srt),
             LogicalTime::from_millis(70),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover half-crashed shared batch");
         assert_zero_external_replay_ops(&out_mix.operations);
@@ -913,7 +913,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
             mrt.checkpoint(),
             collect_transcripts(&mrt),
             LogicalTime::from_millis(600),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover partial expiry");
         assert_zero_external_replay_ops(&out_part.operations);
@@ -1193,7 +1193,7 @@ fn multi_agent_and_interrupted_compaction_recovery_invariants() {
         rt.checkpoint(),
         collect_transcripts(&rt),
         LogicalTime::from_millis(500),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover multi-agent graph");
     assert_zero_external_replay_ops(&restore_out.operations);
@@ -1394,7 +1394,7 @@ fn multi_agent_and_interrupted_compaction_recovery_invariants() {
         wrt.checkpoint(),
         collect_transcripts(&wrt),
         LogicalTime::from_millis(30),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("recover wait cmd");
     assert_eq!(
@@ -1440,7 +1440,7 @@ enum CrashPoint {
 struct CrashPointCase {
     point: CrashPoint,
     name: &'static str,
-    restore_policy: RestorePolicy,
+    recovery_policy: RecoveryPolicy,
     expected_root_status: ThreadStatus,
     expected_side_effect: Option<SideEffectStatus>,
     expect_reemitted_approval: bool,
@@ -1452,7 +1452,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::IdleSettledTurn,
             name: "idle_settled_turn_preserved",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Idle,
             expected_side_effect: None,
             expect_reemitted_approval: false,
@@ -1460,7 +1460,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::AwaitingModel,
             name: "awaiting_model_interrupted_none",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
@@ -1468,7 +1468,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::AwaitingAuthorize,
             name: "awaiting_authorize_interrupted_none",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
@@ -1476,7 +1476,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::RunningTool,
             name: "running_tool_interrupted_unknown",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::Unknown),
             expect_reemitted_approval: false,
@@ -1484,7 +1484,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::QuiescentWaitingApproval,
             name: "quiescent_waiting_approval_preserved",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::WaitingApproval,
             expected_side_effect: None,
             expect_reemitted_approval: true,
@@ -1492,7 +1492,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::QuiescentWaitingApproval,
             name: "quiescent_waiting_approval_expire_policy",
-            restore_policy: RestorePolicy::ExpireApprovals,
+            recovery_policy: RecoveryPolicy::ExpireApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
@@ -1500,7 +1500,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::WaitingAgentsToolCall,
             name: "waiting_agents_tool_call_recovered",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
@@ -1508,7 +1508,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::Compacting,
             name: "compacting_fails_and_settles_queued_prompts",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: None,
             expect_reemitted_approval: false,
@@ -1516,7 +1516,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
         CrashPointCase {
             point: CrashPoint::ClosedWithQueuedPrompts,
             name: "closed_with_queued_prompts_settled_explicitly",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
+            recovery_policy: RecoveryPolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Closed,
             expected_side_effect: None,
             expect_reemitted_approval: false,
@@ -1976,7 +1976,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
             checkpoint,
             active_entries,
             LogicalTime::from_millis(200),
-            case.restore_policy,
+            case.recovery_policy,
         )
         .unwrap_or_else(|e| panic!("{}: recover failed: {e}", case.name));
 
@@ -2061,7 +2061,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
                 assert_eq!(tr[0].4.as_deref(), Some("interrupted"), "{}", case.name);
             }
             CrashPoint::QuiescentWaitingApproval => {
-                if case.restore_policy == RestorePolicy::PreserveValidApprovals {
+                if case.recovery_policy == RecoveryPolicy::PreserveValidApprovals {
                     let appr = &find_approvals(&restore_out.operations, &root)[0];
                     assert_eq!(
                         appr.runtime_incarnation,
@@ -2236,7 +2236,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
 }
 
 #[test]
-fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tests_restores_quiescently()
+fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tests_recovers_quiescently()
  {
     // Subcase A: Sequential batch [deploy (RequireApproval), spawn_agent (PendingCollab)].
     {
@@ -2307,7 +2307,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
             roundtrip_checkpoint(&rt.checkpoint()),
             collect_transcripts(&rt),
             LogicalTime::from_millis(100),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover");
         assert_zero_external_replay_ops(&out.operations);
@@ -2434,7 +2434,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
             roundtrip_checkpoint(&rt.checkpoint()),
             collect_transcripts(&rt),
             LogicalTime::from_millis(100),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover");
         assert_zero_external_replay_ops(&out.operations);
@@ -2543,7 +2543,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
             roundtrip_checkpoint(&rt.checkpoint()),
             collect_transcripts(&rt),
             LogicalTime::from_millis(100),
-            RestorePolicy::PreserveValidApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
         )
         .expect("recover");
         assert_zero_external_replay_ops(&out.operations);

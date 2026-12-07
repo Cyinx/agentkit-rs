@@ -4,7 +4,7 @@ use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, ContentBlock,
     CoreError, DurabilityClass, EntryId, IgnoredResultReason, LogicalTime, MessageRole,
     ModelFailureKind, ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationId,
-    OperationKind, OperationResult, OperationResultPayload, PromptCommand, RestorePolicy, RunId,
+    OperationKind, OperationResult, OperationResultPayload, PromptCommand, RecoveryPolicy, RunId,
     RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
     RuntimeIncarnation, SessionId, SetSystemPromptCommand, SideEffectStatus, StepId, SystemPrompt,
     ThreadId, ThreadStatus, ToolOperationResult,
@@ -690,7 +690,7 @@ fn operation_result_protocol_errors_return_core_error_while_async_races_are_idem
         snap,
         transcripts,
         LogicalTime::from_millis(50),
-        RestorePolicy::PreserveValidApprovals,
+        RecoveryPolicy::PreserveValidApprovals,
     )
     .expect("restore");
     assert_eq!(

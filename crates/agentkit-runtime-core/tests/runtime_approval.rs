@@ -2623,7 +2623,7 @@ fn shared_batch_partial_denial_keeps_waiting_approval_and_subsequent_expiry_queu
 }
 
 #[test]
-fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and_metadata_across_allow_approval_and_wal()
+fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and_metadata_across_allow_and_approval()
  {
     let mut config = RuntimeConfig::new(SessionId::new("run-tool-frozen-fields"));
     config.tools = vec![

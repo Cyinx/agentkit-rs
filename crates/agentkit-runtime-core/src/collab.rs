@@ -344,9 +344,7 @@ impl ActiveWait {
 
 /// Extracts the maximal prefix of `transcript` that contains ONLY complete atomic assistant+tool
 /// groups (never dangling an unpaired `ToolUse` call and never including the in-progress assistant
-/// message of `active_batch_assistant_entry_id`). Caller-supplied history may still carry
-/// `ToolStarted` / `ApprovalRequested` / `ApprovalResolved` metadata entries, which never advance
-/// the safe prefix by themselves.
+/// message of `active_batch_assistant_entry_id`).
 pub(crate) fn extract_safe_fork_seed(
     transcript: &[TranscriptEntry],
     active_batch_assistant_entry_id: Option<EntryId>,
@@ -404,12 +402,6 @@ pub(crate) fn extract_safe_fork_seed(
                     }
                 }
             },
-            TranscriptEntryKind::ToolStarted { .. }
-            | TranscriptEntryKind::ApprovalRequested { .. }
-            | TranscriptEntryKind::ApprovalResolved { .. } => {
-                // Metadata inside a tool batch does not advance the safe prefix by itself;
-                // it is captured once the matching closing ToolResult messages finish the group.
-            }
         }
     }
 

@@ -13,8 +13,8 @@ use agentkit_runtime_core::{
     DurabilityClass, EntryId, GraphView, IdCounters, IgnoredResultReason, LogicalTime, MessageRole,
     ModelFailureKind, ModelOperationResult, ModelResponse, ModelRetryPolicy, Operation,
     OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
-    PendingApprovalView, PromptCommand, RequestApprovalOperation, ResolveApprovalCommand,
-    RestorePolicy, RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand,
+    PendingApprovalView, PromptCommand, RecoveryPolicy, RequestApprovalOperation,
+    ResolveApprovalCommand, RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand,
     RuntimeConfig, RuntimeEvent, RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION,
     SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt,
     ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary,
@@ -225,7 +225,7 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
     let parsed: EventsAndErrorsFixture =
         serde_json::from_str(EVENTS_AND_ERRORS_GOLDEN).expect("deserialize events & errors");
 
-    assert_eq!(parsed.events.len(), 10);
+    assert_eq!(parsed.events.len(), 9);
     assert_eq!(parsed.run_outcomes.len(), 5);
     assert_eq!(parsed.core_errors.len(), 29);
 
@@ -469,8 +469,8 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             DurabilityClass::Diagnostic,
         ],
         "restore_policies": [
-            RestorePolicy::PreserveValidApprovals,
-            RestorePolicy::ExpireApprovals,
+            RecoveryPolicy::PreserveValidApprovals,
+            RecoveryPolicy::ExpireApprovals,
         ],
         "message_roles": [
             MessageRole::System,
@@ -978,80 +978,8 @@ fn approval_events_views_policies_and_strict_resolve_command_roundtrip_snake_cas
 }
 
 #[test]
-fn transcript_metadata_entries_and_thread_lifecycle_events_roundtrip_in_snake_case() {
-    let metadata_entries = vec![
-        TranscriptEntry {
-            entry_id: EntryId(1),
-            parent_entry_id: None,
-            logical_time: LogicalTime::from_millis(100),
-            run_id: Some(RunId(1)),
-            step_id: Some(StepId(1)),
-            kind: TranscriptEntryKind::ToolStarted {
-                call_index: 0,
-                call_id: ToolCallId::new("call_1"),
-                tool_name: "write_file".to_string(),
-                canonical_arguments: json!({"path": "/repo/a.rs"}),
-                args_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(),
-                read_only: false,
-            },
-        },
-        TranscriptEntry {
-            entry_id: EntryId(2),
-            parent_entry_id: Some(EntryId(1)),
-            logical_time: LogicalTime::from_millis(110),
-            run_id: Some(RunId(1)),
-            step_id: Some(StepId(1)),
-            kind: TranscriptEntryKind::ApprovalRequested {
-                operation_id: OperationId(9),
-                call_index: 0,
-                call_id: ToolCallId::new("call_2"),
-                tool_name: "shell".to_string(),
-                canonical_arguments: json!({"cmd": "cargo test"}),
-                args_hash: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-                    .to_string(),
-                schema_version: Some("1.0".to_string()),
-                target_scope: Some("shell:/repo".to_string()),
-                policy_version: "pol-v2".to_string(),
-                approval_deadline: LogicalTime::from_millis(60_110),
-                on_reject: ApprovalRejectionAction::ReturnToModel,
-                metadata: BTreeMap::from([("tier".to_string(), json!("elevated"))]),
-            },
-        },
-        TranscriptEntry {
-            entry_id: EntryId(3),
-            parent_entry_id: Some(EntryId(2)),
-            logical_time: LogicalTime::from_millis(120),
-            run_id: Some(RunId(1)),
-            step_id: Some(StepId(1)),
-            kind: TranscriptEntryKind::ApprovalResolved {
-                operation_id: OperationId(9),
-                call_index: 0,
-                call_id: ToolCallId::new("call_2"),
-                tool_name: "shell".to_string(),
-                outcome: ApprovalResolutionOutcome::Approved,
-                reason: Some("looks safe".to_string()),
-            },
-        },
-    ];
-    let entries_val = serde_json::to_value(&metadata_entries).unwrap();
-    assert_schema_keys_snake_case(&entries_val, "metadata_entries");
-    assert_eq!(
-        serde_json::from_value::<Vec<TranscriptEntry>>(entries_val).unwrap(),
-        metadata_entries
-    );
-
+fn thread_lifecycle_events_roundtrip_in_snake_case() {
     let events = vec![
-        RuntimeEvent {
-            runtime_incarnation: RuntimeIncarnation(1),
-            logical_time: LogicalTime::from_millis(200),
-            durability: DurabilityClass::Durable,
-            thread_id: ThreadId::new("root"),
-            command_id: None,
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::ThreadAttached,
-        },
         RuntimeEvent {
             runtime_incarnation: RuntimeIncarnation(1),
             logical_time: LogicalTime::from_millis(210),

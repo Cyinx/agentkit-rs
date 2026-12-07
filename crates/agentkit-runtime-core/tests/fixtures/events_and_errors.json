@@ -5,15 +5,6 @@
       "logical_time": 100,
       "durability": "durable",
       "thread_id": "root",
-      "payload": {
-        "event_type": "thread_attached"
-      }
-    },
-    {
-      "runtime_incarnation": 1,
-      "logical_time": 100,
-      "durability": "durable",
-      "thread_id": "root",
       "command_id": "cmd-sys-1",
       "payload": {
         "event_type": "system_prompt_updated",

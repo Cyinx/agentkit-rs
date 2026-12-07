@@ -39,7 +39,7 @@ pub mod types;
 
 pub use checkpoint::{
     ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CoreCheckpoint,
-    RestorePolicy, RunTimeoutCheckpoint, SCHEMA_VERSION, ThreadCheckpoint,
+    RecoveryPolicy, RunTimeoutCheckpoint, SCHEMA_VERSION, ThreadCheckpoint,
 };
 pub use collab::{
     ChildNotice, CloseAgentArgs, DEFAULT_MAX_CHILDREN_PER_PARENT, DEFAULT_MAX_DEPTH,
