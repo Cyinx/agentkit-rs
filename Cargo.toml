@@ -10,7 +10,7 @@ members = [
 exclude = ["tests/preserve-order-regression"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -19,9 +19,9 @@ keywords = ["agent", "ai", "llm", "runtime", "sans-io"]
 categories = ["asynchronous", "development-tools"]
 
 [workspace.dependencies]
-agentkit-runtime-core = { path = "crates/agentkit-runtime-core", version = "0.1.0" }
-agentkit-runtime-store = { path = "crates/agentkit-runtime-store", version = "0.1.0", default-features = false }
-agentkit-runtime-host = { path = "crates/agentkit-runtime-host", version = "0.1.0" }
+agentkit-runtime-core = { path = "crates/agentkit-runtime-core", version = "0.1.1" }
+agentkit-runtime-store = { path = "crates/agentkit-runtime-store", version = "0.1.1", default-features = false }
+agentkit-runtime-host = { path = "crates/agentkit-runtime-host", version = "0.1.1" }
 
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

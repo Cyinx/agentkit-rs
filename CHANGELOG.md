@@ -4,11 +4,16 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- Automated GitHub Actions release workflow (`.github/workflows/release.yml`) triggered by `v*` tags using crates.io Trusted Publishing (OIDC) and GitHub Release generation.
 
 ### Changed
 
 - Updated declared MSRV (`rust-version`) from `1.85` to `1.88` to match Edition 2024 `let_chains` usage verified in CI.
+- Adopted Rust 1.88 `slice::as_chunks` in internal SHA-256 hashing and collapsed nested `if` blocks to `let_chains` to satisfy MSRV-aware Clippy lints.
 
 ## [0.1.0] - 2026-12-06
 
