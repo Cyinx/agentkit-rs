@@ -145,7 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Releases are published automatically to crates.io via [`.github/workflows/release.yml`](.github/workflows/release.yml) using [crates.io Trusted Publishing (OIDC)](https://crates.io/docs/trusted-publishing) whenever a `v*` tag is pushed:
 
 1. Bump `[workspace.package].version` and the internal `[workspace.dependencies]` versions (`agentkit-runtime-core`, `agentkit-runtime-store`, `agentkit-runtime-host`) in root `Cargo.toml`.
-2. Update `CHANGELOG.md` and refresh `Cargo.lock` (`cargo check --workspace`).
+2. Update `CHANGELOG.md` and refresh both lockfiles: `cargo check --workspace --offline` and `cargo check --manifest-path tests/preserve-order-regression/Cargo.toml --target-dir target/preserve-order-regression --offline`.
 3. Commit to `main`, create an annotated tag matching `v<version>`, and push both:
 
 ```bash
