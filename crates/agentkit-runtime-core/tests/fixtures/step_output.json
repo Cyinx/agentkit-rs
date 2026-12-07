@@ -1,0 +1,144 @@
+{
+  "state_changed": true,
+  "command_outcomes": [
+    {
+      "status": "admitted",
+      "command_id": "cmd-spawn",
+      "thread_id": "root"
+    },
+    {
+      "status": "rejected",
+      "command_id": "cmd-late-prompt",
+      "error": {
+        "code": "busy",
+        "thread_id": "root",
+        "status": "waiting_agents"
+      }
+    }
+  ],
+  "new_threads": [
+    {
+      "thread_id": "root/child-1",
+      "parent_thread_id": "root",
+      "forked_from": [
+        "root",
+        8
+      ],
+      "depth": 1,
+      "created_at": 12000
+    }
+  ],
+  "new_entries": [
+    {
+      "thread_id": "root/child-1",
+      "entry": {
+        "entry_id": 8,
+        "parent_entry_id": 7,
+        "logical_time": 1100,
+        "run_id": 5,
+        "step_id": 9,
+        "kind": {
+          "kind": "message",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "delegating"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "operations": [
+    {
+      "kind": "request_approval",
+      "runtime_incarnation": 3,
+      "operation_id": 31,
+      "thread_id": "root/child-1",
+      "run_id": 6,
+      "step_id": 11,
+      "call_id": "call-appr-1",
+      "tool_name": "shell",
+      "canonical_arguments": {
+        "cmd": "rm -rf tmp"
+      },
+      "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "schema_version": "1.0",
+      "target_scope": "shell:/workspace",
+      "policy_version": "pol-v2",
+      "approval_deadline": 60000,
+      "metadata": {
+        "tier": "high"
+      }
+    },
+    {
+      "kind": "cancel",
+      "runtime_incarnation": 3,
+      "operation_id": 32,
+      "thread_id": "root",
+      "target_operation_id": 20,
+      "target_operation_kind": "run_model",
+      "reason": "run aborted"
+    }
+  ],
+  "events": [
+    {
+      "runtime_incarnation": 3,
+      "logical_time": 12000,
+      "durability": "durable",
+      "thread_id": "root/child-1",
+      "command_id": "cmd-spawn",
+      "payload": {
+        "event_type": "thread_spawned",
+        "parent_thread_id": "root",
+        "child_thread_id": "root/child-1",
+        "mode": "fork"
+      }
+    },
+    {
+      "runtime_incarnation": 3,
+      "logical_time": 12000,
+      "durability": "durable",
+      "thread_id": "root/child-1",
+      "command_id": "cmd-spawn",
+      "run_id": 6,
+      "step_id": 11,
+      "payload": {
+        "event_type": "message_appended",
+        "entry_id": 8,
+        "role": "assistant"
+      }
+    },
+    {
+      "runtime_incarnation": 3,
+      "logical_time": 12000,
+      "durability": "transient",
+      "thread_id": "root",
+      "command_id": "cmd-spawn",
+      "run_id": 5,
+      "step_id": 9,
+      "payload": {
+        "event_type": "step_started"
+      }
+    },
+    {
+      "runtime_incarnation": 3,
+      "logical_time": 12000,
+      "durability": "diagnostic",
+      "thread_id": "root",
+      "run_id": 5,
+      "step_id": 9,
+      "payload": {
+        "event_type": "ignored_operation_result",
+        "operation_id": 20,
+        "operation_kind": "run_model",
+        "result_incarnation": 2,
+        "reason": "stale_incarnation"
+      }
+    }
+  ],
+  "next_wakeup": 60000
+}

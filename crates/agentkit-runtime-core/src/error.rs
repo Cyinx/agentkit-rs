@@ -79,27 +79,12 @@ impl ToolFailureKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum StorageFailureKind {
-    Transient,
-    PersistenceFailed,
-    StaleOwnerEpoch,
-    StaleWatermark,
-    EntryGap,
-    NotFound,
-    Corrupted,
-    WorkerPanic,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "category", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OperationErrorKind {
     Model { failure_kind: ModelFailureKind },
     Tool { failure_kind: ToolFailureKind },
-    Storage { failure_kind: StorageFailureKind },
     CompactionFailed,
     WorkerPanic,
     Cancelled,
@@ -154,34 +139,6 @@ impl OperationError {
         }
     }
 
-    pub fn storage(failure_kind: StorageFailureKind, message: impl Into<String>) -> Self {
-        let code = match failure_kind {
-            StorageFailureKind::Transient => "storage_transient",
-            StorageFailureKind::PersistenceFailed => "persistence_failed",
-            StorageFailureKind::StaleOwnerEpoch => "stale_owner_epoch",
-            StorageFailureKind::StaleWatermark => "stale_watermark",
-            StorageFailureKind::EntryGap => "entry_gap",
-            StorageFailureKind::NotFound => "storage_not_found",
-            StorageFailureKind::Corrupted => "storage_corrupted",
-            StorageFailureKind::WorkerPanic => "storage_worker_panic",
-        };
-        Self {
-            code: code.to_string(),
-            message: message.into(),
-            kind: OperationErrorKind::Storage { failure_kind },
-            side_effect_status: SideEffectStatus::Unknown,
-            retry_after_ms: None,
-        }
-    }
-
-    pub fn persistence_failed(
-        message: impl Into<String>,
-        side_effect_status: SideEffectStatus,
-    ) -> Self {
-        Self::storage(StorageFailureKind::PersistenceFailed, message)
-            .with_side_effect_status(side_effect_status)
-    }
-
     pub fn compaction_failed(message: impl Into<String>) -> Self {
         Self {
             code: "compaction_failed".to_string(),
@@ -203,13 +160,6 @@ impl OperationError {
             },
             OperationKind::RunTool | OperationKind::AuthorizeTool => OperationErrorKind::Tool {
                 failure_kind: ToolFailureKind::WorkerPanic,
-            },
-            OperationKind::PersistCommitBatch
-            | OperationKind::LoadThread
-            | OperationKind::CreateThread
-            | OperationKind::ForkThread
-            | OperationKind::DeleteThread => OperationErrorKind::Storage {
-                failure_kind: StorageFailureKind::WorkerPanic,
             },
             _ => OperationErrorKind::WorkerPanic,
         };
@@ -257,9 +207,6 @@ pub enum CoreError {
         provided: LogicalTime,
     },
 
-    #[error("runtime is fenced due to stale owner epoch")]
-    OwnerFenced,
-
     #[error("thread not found: {thread_id}")]
     ThreadNotFound { thread_id: ThreadId },
 
@@ -276,7 +223,7 @@ pub enum CoreError {
         status: ThreadStatus,
     },
 
-    #[error("thread {thread_id} is closed or closing ({status:?})")]
+    #[error("thread {thread_id} is closed ({status:?})")]
     ThreadClosed {
         thread_id: ThreadId,
         status: ThreadStatus,
@@ -400,8 +347,8 @@ pub enum CoreError {
     #[error("unsupported schema version: expected {expected}, got {actual}")]
     UnsupportedSchemaVersion { expected: u32, actual: u32 },
 
-    #[error("corrupted snapshot: {message}")]
-    CorruptedSnapshot { message: String },
+    #[error("corrupted checkpoint: {message}")]
+    CorruptedCheckpoint { message: String },
 
     #[error("canonical JSON (RFC 8785) encoding failed: {message}")]
     CanonicalizationFailed { message: String },
@@ -421,7 +368,6 @@ impl CoreError {
         match self {
             Self::InvalidConfig { .. } => "invalid_config",
             Self::NonMonotonicTime { .. } => "non_monotonic_time",
-            Self::OwnerFenced => "owner_fenced",
             Self::ThreadNotFound { .. } => "thread_not_found",
             Self::DuplicateThreadId { .. } => "duplicate_thread_id",
             Self::InvalidThreadId { .. } => "invalid_thread_id",
@@ -445,7 +391,7 @@ impl CoreError {
             Self::ApprovalExpired { .. } => "approval_expired",
             Self::ApprovalAlreadyResolved { .. } => "approval_already_resolved",
             Self::UnsupportedSchemaVersion { .. } => "unsupported_schema_version",
-            Self::CorruptedSnapshot { .. } => "corrupted_snapshot",
+            Self::CorruptedCheckpoint { .. } => "corrupted_checkpoint",
             Self::CanonicalizationFailed { .. } => "canonicalization_failed",
             Self::EmptyWaitTargets { .. } => "empty_wait_targets",
             Self::NonDescendantWaitTarget { .. } => "non_descendant_wait_target",

@@ -1,12 +1,17 @@
-//! Serializable snapshot DTOs and schema-versioned validation for `Runtime` checkpointing
+//! Serializable checkpoint DTOs and schema-versioned validation for `Runtime` checkpointing
 //! and crash recovery.
+//!
+//! [`CoreCheckpoint`] never inlines [`crate::TranscriptEntry`] bodies: each
+//! [`ThreadCheckpoint`] records only the identity of its active window
+//! (`active_from_entry_id`, `leaf_id`), so serializing a checkpoint stays `O(1)` in transcript
+//! length. [`crate::Runtime::recover`] receives the window entries separately.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::collab::{ChildNotice, SpawnMode, WaitMode};
+use crate::collab::{ChildNotice, WaitMode};
 use crate::compaction::CompactionReason;
 use crate::error::{CoreError, SideEffectStatus};
 use crate::ids::{
@@ -14,18 +19,20 @@ use crate::ids::{
     StepId, ThreadId, ToolCallId,
 };
 use crate::protocol::{ApprovalRejectionAction, PromptCommand, RunOutcome};
-use crate::types::{
-    ContentBlock, PersistenceMode, RunPhase, SystemPrompt, ThreadStatus, validate_thread_id,
-};
+use crate::types::{ContentBlock, RunPhase, SystemPrompt, ThreadStatus, validate_thread_id};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
+/// Policy deciding what happens to still-valid pending approvals during
+/// [`crate::Runtime::recover`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RestorePolicy {
+    /// Keep quiescent `WaitingApproval` pauses whose `approval_deadline` has not passed.
     #[default]
     PreserveValidApprovals,
+    /// Settle every pending approval as `approval_expired` instead of preserving it.
     ExpireApprovals,
 }
 
@@ -35,14 +42,14 @@ fn is_false(v: &bool) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BatchExecutionModeSnapshot {
+pub enum BatchExecutionModeCheckpoint {
     Sequential,
     Shared,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct FrozenApprovalSnapshot {
+pub struct FrozenApprovalCheckpoint {
     pub canonical_arguments: Value,
     pub args_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,35 +64,19 @@ pub struct FrozenApprovalSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum ToolCallItemStateSnapshot {
+pub enum ToolCallItemStateCheckpoint {
     Pending,
     Authorizing {
         operation_id: OperationId,
     },
     PendingApprovalRequest {
-        spec: FrozenApprovalSnapshot,
-    },
-    AwaitingWalForApproval {
-        operation_id: OperationId,
-        required_watermark: EntryId,
-        spec: FrozenApprovalSnapshot,
+        spec: FrozenApprovalCheckpoint,
     },
     AwaitingApproval {
         operation_id: OperationId,
-        spec: FrozenApprovalSnapshot,
+        spec: FrozenApprovalCheckpoint,
     },
     ReadyToRun {
-        canonical_arguments: Value,
-        args_hash: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_scope: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy_version: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        metadata: BTreeMap<String, Value>,
-    },
-    AwaitingWalForRunTool {
-        required_watermark: EntryId,
         canonical_arguments: Value,
         args_hash: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,17 +99,6 @@ pub enum ToolCallItemStateSnapshot {
         canonical_arguments: Value,
         args_hash: String,
     },
-    AwaitingWalForFork {
-        required_watermark: EntryId,
-        canonical_arguments: Value,
-        args_hash: String,
-        #[serde(default, skip_serializing_if = "is_false")]
-        already_approved: bool,
-    },
-    PendingChildCreate {
-        operation_id: OperationId,
-        child_thread_id: ThreadId,
-    },
     WaitingAgents,
     Completed {
         content: Value,
@@ -133,7 +113,7 @@ pub enum ToolCallItemStateSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct ToolCallItemSnapshot {
+pub struct ToolCallItemCheckpoint {
     pub call_index: usize,
     pub call_id: ToolCallId,
     pub tool_name: String,
@@ -142,14 +122,14 @@ pub struct ToolCallItemSnapshot {
     pub interrupts_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
-    pub state: ToolCallItemStateSnapshot,
+    pub state: ToolCallItemStateCheckpoint,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct ToolBatchSnapshot {
-    pub mode: BatchExecutionModeSnapshot,
-    pub items: Vec<ToolCallItemSnapshot>,
+pub struct ToolBatchCheckpoint {
+    pub mode: BatchExecutionModeCheckpoint,
+    pub items: Vec<ToolCallItemCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_by_tool: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,14 +138,30 @@ pub struct ToolBatchSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct QueuedUserInputSnapshot {
+pub struct QueuedUserInputCheckpoint {
     pub command_id: CommandId,
     pub content: Vec<ContentBlock>,
 }
 
+/// Checkpoint form of a run's wall-clock timeout. It mirrors the live state exactly, so a
+/// checkpoint is a pure function of the `Runtime` state: an active timeout is recorded as its
+/// absolute deadline, never as a duration measured at checkpoint time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RunTimeoutCheckpoint {
+    #[default]
+    None,
+    Active {
+        deadline: LogicalTime,
+    },
+    Paused {
+        remaining_ms: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct ActiveRunSnapshot {
+pub struct ActiveRunCheckpoint {
     pub run_id: RunId,
     pub step_id: StepId,
     pub trigger_command_id: CommandId,
@@ -175,19 +171,19 @@ pub struct ActiveRunSnapshot {
     pub overflow_compactions: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_in_flight_model: bool,
+    #[serde(default)]
+    pub run_timeout: RunTimeoutCheckpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_timeout_remaining_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_batch: Option<ToolBatchSnapshot>,
+    pub tool_batch: Option<ToolBatchCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_steers: Vec<QueuedUserInputSnapshot>,
+    pub pending_steers: Vec<QueuedUserInputCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_follow_ups: Vec<QueuedUserInputSnapshot>,
+    pub pending_follow_ups: Vec<QueuedUserInputCheckpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source_kind", rename_all = "snake_case")]
-pub enum WaitSourceSnapshot {
+pub enum WaitSourceCheckpoint {
     ToolCall {
         call_index: usize,
         call_id: ToolCallId,
@@ -202,8 +198,8 @@ pub enum WaitSourceSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct ActiveWaitSnapshot {
-    pub source: WaitSourceSnapshot,
+pub struct ActiveWaitCheckpoint {
+    pub source: WaitSourceCheckpoint,
     pub targets: Vec<ThreadId>,
     pub mode: WaitMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,7 +208,7 @@ pub struct ActiveWaitSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct ActiveCompactionSnapshot {
+pub struct ActiveCompactionCheckpoint {
     pub operation_id: OperationId,
     pub source_leaf_id: EntryId,
     pub context_hash: String,
@@ -220,39 +216,35 @@ pub struct ActiveCompactionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_command_id: Option<CommandId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suspended_run: Option<ActiveRunSnapshot>,
+    pub suspended_run: Option<ActiveRunCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<PromptCommand>,
     pub return_status_on_idle: ThreadStatus,
 }
 
+/// Per-`Thread` slice of a [`CoreCheckpoint`]: identity, lifecycle, and in-flight work, with
+/// transcript bodies replaced by the `active_from_entry_id` .. `leaf_id` window bounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct PendingCreateSnapshot {
-    pub parent_thread_id: ThreadId,
-    pub parent_run_id: RunId,
-    pub parent_step_id: StepId,
-    pub parent_call_id: ToolCallId,
-    pub spawn_mode: SpawnMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_prompt: Option<PromptCommand>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ThreadSnapshot {
+pub struct ThreadCheckpoint {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<ThreadId>,
-    pub persistence_mode: PersistenceMode,
-    pub status: ThreadStatus,
+    /// `(parent_thread_id, fork_leaf_id)` for a `spawn_agent(Fork)` child; see
+    /// [`ThreadHeader::forked_from`](crate::ThreadHeader).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<SystemPrompt>,
+    pub forked_from: Option<(ThreadId, EntryId)>,
+    pub depth: u32,
+    pub created_at: LogicalTime,
+    /// First entry of the active context window; `None` means the window starts at the first
+    /// entry (or the transcript is empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_from_entry_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
-    pub loaded: bool,
+    pub pinned_system_prompt: Option<SystemPrompt>,
+    pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "is_false")]
     pub suppress_parent_notify: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,32 +256,27 @@ pub struct ThreadSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<PromptCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_run: Option<ActiveRunSnapshot>,
+    pub active_run: Option<ActiveRunCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_wait: Option<ActiveWaitSnapshot>,
+    pub active_wait: Option<ActiveWaitCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_compaction: Option<ActiveCompactionSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_create: Option<PendingCreateSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_load_prompt: Option<PromptCommand>,
+    pub active_compaction: Option<ActiveCompactionCheckpoint>,
 }
 
-impl ThreadSnapshot {
-    pub fn new(
-        thread_id: ThreadId,
-        persistence_mode: PersistenceMode,
-        status: ThreadStatus,
-    ) -> Self {
+impl ThreadCheckpoint {
+    /// Builds an empty, idle root-thread checkpoint; fill the remaining fields for richer
+    /// fixtures.
+    pub fn new(thread_id: ThreadId, status: ThreadStatus) -> Self {
         Self {
             thread_id,
             parent_thread_id: None,
-            persistence_mode,
-            status,
-            system_prompt: None,
+            forked_from: None,
+            depth: 0,
+            created_at: LogicalTime::from_millis(0),
+            active_from_entry_id: None,
             leaf_id: None,
-            persisted_watermark: None,
-            loaded: true,
+            pinned_system_prompt: None,
+            status,
             suppress_parent_notify: false,
             last_run_id: None,
             last_run_outcome: None,
@@ -298,61 +285,66 @@ impl ThreadSnapshot {
             active_run: None,
             active_wait: None,
             active_compaction: None,
-            pending_create: None,
-            pending_load_prompt: None,
         }
     }
 }
 
+/// `O(1)`-in-transcript-length checkpoint of every durable `Runtime` field, produced by
+/// [`crate::Runtime::checkpoint`] and consumed by [`crate::Runtime::recover`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct RuntimeSnapshot {
+pub struct CoreCheckpoint {
     pub schema_version: u32,
     pub session_id: SessionId,
     pub runtime_incarnation: RuntimeIncarnation,
     pub last_logical_time: LogicalTime,
     pub counters: IdCounters,
     pub known_thread_ids: BTreeSet<ThreadId>,
-    pub threads: Vec<ThreadSnapshot>,
-    pub owner_fenced: bool,
+    /// FIFO of main runs waiting for a main slot. Informational: [`crate::Runtime::recover`]
+    /// starts from empty queues and re-grants slots in the next step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_orphan_deletions: Vec<ThreadId>,
+    pub main_slot_queue: Vec<ThreadId>,
+    /// FIFO of sub runs waiting for a sub slot; informational like `main_slot_queue`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_slot_queue: Vec<ThreadId>,
+    pub threads: Vec<ThreadCheckpoint>,
 }
 
-impl RuntimeSnapshot {
-    /// Parses a JSON string into a validated `RuntimeSnapshot`, checking `schema_version`
-    /// before attempting v1 field deserialization so newer schema versions always surface
-    /// `CoreError::UnsupportedSchemaVersion` rather than degrading or returning generic parse errors.
+impl CoreCheckpoint {
+    /// Parses a JSON string into a validated `CoreCheckpoint`, checking `schema_version`
+    /// before attempting field deserialization so newer schema versions always surface
+    /// `CoreError::UnsupportedSchemaVersion` rather than degrading or returning generic parse
+    /// errors.
     pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
         let value: Value =
-            serde_json::from_str(raw).map_err(|err| CoreError::CorruptedSnapshot {
-                message: format!("invalid snapshot JSON: {err}"),
+            serde_json::from_str(raw).map_err(|err| CoreError::CorruptedCheckpoint {
+                message: format!("invalid checkpoint JSON: {err}"),
             })?;
         Self::from_json_value(value)
     }
 
-    /// Parses a `serde_json::Value` into a validated `RuntimeSnapshot` with explicit
+    /// Parses a `serde_json::Value` into a validated `CoreCheckpoint` with explicit
     /// `schema_version` gating and structural graph validation.
     pub fn from_json_value(value: Value) -> Result<Self, CoreError> {
         let Some(obj) = value.as_object() else {
-            return Err(CoreError::CorruptedSnapshot {
-                message: "snapshot JSON must be an object".to_string(),
+            return Err(CoreError::CorruptedCheckpoint {
+                message: "checkpoint JSON must be an object".to_string(),
             });
         };
         let Some(version_val) = obj.get("schema_version") else {
-            return Err(CoreError::CorruptedSnapshot {
-                message: "snapshot missing required `schema_version` field".to_string(),
+            return Err(CoreError::CorruptedCheckpoint {
+                message: "checkpoint missing required `schema_version` field".to_string(),
             });
         };
         let Some(version_u64) = version_val.as_u64() else {
-            return Err(CoreError::CorruptedSnapshot {
+            return Err(CoreError::CorruptedCheckpoint {
                 message: format!(
-                    "snapshot `schema_version` must be an unsigned integer, got `{version_val}`"
+                    "checkpoint `schema_version` must be an unsigned integer, got `{version_val}`"
                 ),
             });
         };
-        let actual = u32::try_from(version_u64).map_err(|_| CoreError::CorruptedSnapshot {
-            message: format!("snapshot `schema_version` out of u32 range: {version_u64}"),
+        let actual = u32::try_from(version_u64).map_err(|_| CoreError::CorruptedCheckpoint {
+            message: format!("checkpoint `schema_version` out of u32 range: {version_u64}"),
         })?;
         if actual != SCHEMA_VERSION {
             return Err(CoreError::UnsupportedSchemaVersion {
@@ -361,16 +353,16 @@ impl RuntimeSnapshot {
             });
         }
 
-        let snapshot: Self =
-            serde_json::from_value(value).map_err(|err| CoreError::CorruptedSnapshot {
-                message: format!("malformed v{SCHEMA_VERSION} snapshot payload: {err}"),
+        let checkpoint: Self =
+            serde_json::from_value(value).map_err(|err| CoreError::CorruptedCheckpoint {
+                message: format!("malformed v{SCHEMA_VERSION} checkpoint payload: {err}"),
             })?;
-        snapshot.validate()?;
-        Ok(snapshot)
+        checkpoint.validate()?;
+        Ok(checkpoint)
     }
 
-    /// Validates snapshot schema version, monotonic counters, thread IDs, watermarks,
-    /// and parent-child graph acyclicity.
+    /// Validates checkpoint schema version, monotonic counters, thread IDs, window bounds,
+    /// and the parent-child graph (existence plus acyclicity).
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::UnsupportedSchemaVersion {
@@ -379,13 +371,13 @@ impl RuntimeSnapshot {
             });
         }
         if self.session_id.as_str().trim().is_empty() {
-            return Err(CoreError::CorruptedSnapshot {
-                message: "snapshot session_id must not be empty".to_string(),
+            return Err(CoreError::CorruptedCheckpoint {
+                message: "checkpoint session_id must not be empty".to_string(),
             });
         }
         if self.runtime_incarnation == RuntimeIncarnation(0) {
-            return Err(CoreError::CorruptedSnapshot {
-                message: "snapshot runtime_incarnation must be >= 1".to_string(),
+            return Err(CoreError::CorruptedCheckpoint {
+                message: "checkpoint runtime_incarnation must be >= 1".to_string(),
             });
         }
 
@@ -395,20 +387,31 @@ impl RuntimeSnapshot {
             || c.next_step_id == 0
             || c.next_entry_id == 0
             || c.next_thread_seq == 0
-            || c.next_checkpoint_id == 0
         {
-            return Err(CoreError::CorruptedSnapshot {
-                message: "snapshot monotonic ID counters must all be >= 1".to_string(),
+            return Err(CoreError::CorruptedCheckpoint {
+                message: "checkpoint monotonic ID counters must all be >= 1".to_string(),
             });
         }
 
         for known_id in &self.known_thread_ids {
             validate_thread_id(known_id)?;
         }
-        for orphan_id in &self.pending_orphan_deletions {
-            validate_thread_id(orphan_id)?;
+        for queued_id in self
+            .main_slot_queue
+            .iter()
+            .chain(self.sub_slot_queue.iter())
+        {
+            validate_thread_id(queued_id)?;
+            if !self.known_thread_ids.contains(queued_id) {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "slot queue references thread `{queued_id}` missing from known_thread_ids"
+                    ),
+                });
+            }
         }
 
+        let mut depth_map: BTreeMap<&ThreadId, u32> = BTreeMap::new();
         let mut parent_map: BTreeMap<&ThreadId, Option<&ThreadId>> = BTreeMap::new();
         for t in &self.threads {
             validate_thread_id(&t.thread_id)?;
@@ -418,7 +421,7 @@ impl RuntimeSnapshot {
                 });
             }
             if !self.known_thread_ids.contains(&t.thread_id) {
-                return Err(CoreError::CorruptedSnapshot {
+                return Err(CoreError::CorruptedCheckpoint {
                     message: format!(
                         "thread `{}` is present in `threads` but missing from `known_thread_ids`",
                         t.thread_id
@@ -428,7 +431,7 @@ impl RuntimeSnapshot {
             if let Some(parent) = &t.parent_thread_id {
                 validate_thread_id(parent)?;
                 if parent == &t.thread_id {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "thread `{}` cannot reference itself as parent_thread_id",
                             t.thread_id
@@ -436,19 +439,37 @@ impl RuntimeSnapshot {
                     });
                 }
             }
-            match (t.persisted_watermark, t.leaf_id) {
-                (Some(_), None) => {
-                    return Err(CoreError::CorruptedSnapshot {
+            if let Some((fork_parent, fork_leaf)) = &t.forked_from {
+                if Some(fork_parent) != t.parent_thread_id.as_ref() {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
-                            "thread `{}` has persisted_watermark without leaf_id",
+                            "thread `{}` forked_from parent `{fork_parent}` must equal parent_thread_id",
                             t.thread_id
                         ),
                     });
                 }
-                (Some(wm), Some(leaf)) if wm > leaf => {
-                    return Err(CoreError::CorruptedSnapshot {
+                if fork_leaf.0 >= self.counters.next_entry_id {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
-                            "thread `{}` persisted_watermark ({wm}) exceeds leaf_id ({leaf})",
+                            "thread `{}` forked_from leaf ({fork_leaf}) must be < counters.next_entry_id ({})",
+                            t.thread_id, self.counters.next_entry_id
+                        ),
+                    });
+                }
+            }
+            match (t.active_from_entry_id, t.leaf_id) {
+                (Some(_), None) => {
+                    return Err(CoreError::CorruptedCheckpoint {
+                        message: format!(
+                            "thread `{}` has active_from_entry_id without leaf_id",
+                            t.thread_id
+                        ),
+                    });
+                }
+                (Some(from), Some(leaf)) if from > leaf => {
+                    return Err(CoreError::CorruptedCheckpoint {
+                        message: format!(
+                            "thread `{}` active_from_entry_id ({from}) exceeds leaf_id ({leaf})",
                             t.thread_id
                         ),
                     });
@@ -458,7 +479,7 @@ impl RuntimeSnapshot {
             if let Some(leaf) = t.leaf_id
                 && leaf.0 >= self.counters.next_entry_id
             {
-                return Err(CoreError::CorruptedSnapshot {
+                return Err(CoreError::CorruptedCheckpoint {
                     message: format!(
                         "thread `{}` leaf_id ({leaf}) must be < counters.next_entry_id ({})",
                         t.thread_id, self.counters.next_entry_id
@@ -468,7 +489,7 @@ impl RuntimeSnapshot {
             if let Some(last_run_id) = t.last_run_id
                 && last_run_id.0 >= self.counters.next_run_id
             {
-                return Err(CoreError::CorruptedSnapshot {
+                return Err(CoreError::CorruptedCheckpoint {
                     message: format!(
                         "thread `{}` last_run_id ({last_run_id}) must be < counters.next_run_id ({})",
                         t.thread_id, self.counters.next_run_id
@@ -476,11 +497,11 @@ impl RuntimeSnapshot {
                 });
             }
             if let Some(run) = &t.active_run {
-                validate_active_run_snapshot(&t.thread_id, run, &self.counters)?;
+                validate_active_run_checkpoint(&t.thread_id, run, &self.counters)?;
             }
             if let Some(comp) = &t.active_compaction {
                 if comp.operation_id.0 >= self.counters.next_operation_id {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "thread `{}` active_compaction operation_id ({}) must be < counters.next_operation_id ({})",
                             t.thread_id, comp.operation_id, self.counters.next_operation_id
@@ -488,7 +509,7 @@ impl RuntimeSnapshot {
                     });
                 }
                 if comp.source_leaf_id.0 >= self.counters.next_entry_id {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "thread `{}` active_compaction source_leaf_id ({}) must be < counters.next_entry_id ({})",
                             t.thread_id, comp.source_leaf_id, self.counters.next_entry_id
@@ -496,12 +517,12 @@ impl RuntimeSnapshot {
                     });
                 }
                 if let Some(suspended) = &comp.suspended_run {
-                    validate_active_run_snapshot(&t.thread_id, suspended, &self.counters)?;
+                    validate_active_run_checkpoint(&t.thread_id, suspended, &self.counters)?;
                 }
             }
             if let Some(wait) = &t.active_wait {
                 if wait.targets.is_empty() {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "thread `{}` active_wait targets must not be empty",
                             t.thread_id
@@ -512,52 +533,46 @@ impl RuntimeSnapshot {
                     validate_thread_id(target)?;
                 }
             }
-            if let Some(pc) = &t.pending_create {
-                validate_thread_id(&pc.parent_thread_id)?;
-                if pc.parent_run_id.0 >= self.counters.next_run_id {
-                    return Err(CoreError::CorruptedSnapshot {
-                        message: format!(
-                            "thread `{}` pending_create parent_run_id ({}) must be < counters.next_run_id ({})",
-                            t.thread_id, pc.parent_run_id, self.counters.next_run_id
-                        ),
-                    });
-                }
-                if pc.parent_step_id.0 >= self.counters.next_step_id {
-                    return Err(CoreError::CorruptedSnapshot {
-                        message: format!(
-                            "thread `{}` pending_create parent_step_id ({}) must be < counters.next_step_id ({})",
-                            t.thread_id, pc.parent_step_id, self.counters.next_step_id
-                        ),
-                    });
-                }
-            }
             parent_map.insert(&t.thread_id, t.parent_thread_id.as_ref());
         }
 
-        // Verify all parent references exist in the thread graph and form a forest (zero cycles).
-        for (&tid, &parent_opt) in &parent_map {
-            if let Some(parent) = parent_opt
-                && !parent_map.contains_key(parent)
-            {
-                return Err(CoreError::CorruptedSnapshot {
-                    message: format!(
-                        "thread `{tid}` references missing parent_thread_id `{parent}`"
-                    ),
-                });
-            }
-
+        // Resolve every thread's depth from its parent chain, which verifies both that all
+        // parent references exist and that the graph is a forest (zero cycles).
+        for t in &self.threads {
             let mut visited = BTreeSet::new();
-            visited.insert(tid);
-            let mut cursor = parent_opt;
+            visited.insert(&t.thread_id);
+            let mut depth = 0u32;
+            let mut cursor = t.parent_thread_id.as_ref();
             while let Some(curr) = cursor {
+                if !parent_map.contains_key(curr) {
+                    return Err(CoreError::CorruptedCheckpoint {
+                        message: format!(
+                            "thread `{}` references missing parent_thread_id `{curr}`",
+                            t.thread_id
+                        ),
+                    });
+                }
                 if !visited.insert(curr) {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "cycle detected in thread parent graph involving `{curr}`"
                         ),
                     });
                 }
+                depth = depth.saturating_add(1);
                 cursor = parent_map.get(curr).copied().flatten();
+            }
+            depth_map.insert(&t.thread_id, depth);
+        }
+        for t in &self.threads {
+            let resolved = depth_map[&t.thread_id];
+            if t.depth != resolved {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "thread `{}` depth ({}) does not match its parent chain depth ({resolved})",
+                        t.thread_id, t.depth
+                    ),
+                });
             }
         }
 
@@ -565,13 +580,13 @@ impl RuntimeSnapshot {
     }
 }
 
-fn validate_active_run_snapshot(
+fn validate_active_run_checkpoint(
     thread_id: &ThreadId,
-    run: &ActiveRunSnapshot,
+    run: &ActiveRunCheckpoint,
     counters: &IdCounters,
 ) -> Result<(), CoreError> {
     if run.run_id.0 >= counters.next_run_id {
-        return Err(CoreError::CorruptedSnapshot {
+        return Err(CoreError::CorruptedCheckpoint {
             message: format!(
                 "thread `{thread_id}` active_run run_id ({}) must be < counters.next_run_id ({})",
                 run.run_id, counters.next_run_id
@@ -579,7 +594,7 @@ fn validate_active_run_snapshot(
         });
     }
     if run.step_id.0 >= counters.next_step_id {
-        return Err(CoreError::CorruptedSnapshot {
+        return Err(CoreError::CorruptedCheckpoint {
             message: format!(
                 "thread `{thread_id}` active_run step_id ({}) must be < counters.next_step_id ({})",
                 run.step_id, counters.next_step_id
@@ -590,7 +605,7 @@ fn validate_active_run_snapshot(
         if let Some(assistant_entry_id) = batch.assistant_entry_id
             && assistant_entry_id.0 >= counters.next_entry_id
         {
-            return Err(CoreError::CorruptedSnapshot {
+            return Err(CoreError::CorruptedCheckpoint {
                 message: format!(
                     "thread `{thread_id}` tool_batch assistant_entry_id ({assistant_entry_id}) must be < counters.next_entry_id ({})",
                     counters.next_entry_id
@@ -599,9 +614,9 @@ fn validate_active_run_snapshot(
         }
         for item in &batch.items {
             match &item.state {
-                ToolCallItemStateSnapshot::AwaitingApproval { operation_id, spec } => {
+                ToolCallItemStateCheckpoint::AwaitingApproval { operation_id, spec } => {
                     if operation_id.0 >= counters.next_operation_id {
-                        return Err(CoreError::CorruptedSnapshot {
+                        return Err(CoreError::CorruptedCheckpoint {
                             message: format!(
                                 "thread `{thread_id}` pending approval operation_id ({operation_id}) must be < counters.next_operation_id ({})",
                                 counters.next_operation_id
@@ -609,61 +624,18 @@ fn validate_active_run_snapshot(
                         });
                     }
                     if spec.policy_version.trim().is_empty() {
-                        return Err(CoreError::CorruptedSnapshot {
+                        return Err(CoreError::CorruptedCheckpoint {
                             message: format!(
                                 "thread `{thread_id}` pending approval policy_version must not be empty"
                             ),
                         });
                     }
                 }
-                ToolCallItemStateSnapshot::AwaitingWalForApproval {
-                    operation_id,
-                    required_watermark,
-                    spec,
-                } => {
-                    if operation_id.0 >= counters.next_operation_id {
-                        return Err(CoreError::CorruptedSnapshot {
-                            message: format!(
-                                "thread `{thread_id}` awaiting-wal approval operation_id ({operation_id}) must be < counters.next_operation_id ({})",
-                                counters.next_operation_id
-                            ),
-                        });
-                    }
-                    if required_watermark.0 >= counters.next_entry_id {
-                        return Err(CoreError::CorruptedSnapshot {
-                            message: format!(
-                                "thread `{thread_id}` awaiting-wal approval required_watermark ({required_watermark}) must be < counters.next_entry_id ({})",
-                                counters.next_entry_id
-                            ),
-                        });
-                    }
-                    if spec.policy_version.trim().is_empty() {
-                        return Err(CoreError::CorruptedSnapshot {
-                            message: format!(
-                                "thread `{thread_id}` awaiting-wal approval policy_version must not be empty"
-                            ),
-                        });
-                    }
-                }
-                ToolCallItemStateSnapshot::AwaitingWalForRunTool {
-                    required_watermark, ..
-                }
-                | ToolCallItemStateSnapshot::AwaitingWalForFork {
-                    required_watermark, ..
-                } if required_watermark.0 >= counters.next_entry_id => {
-                    return Err(CoreError::CorruptedSnapshot {
-                        message: format!(
-                            "thread `{thread_id}` awaiting-wal required_watermark ({required_watermark}) must be < counters.next_entry_id ({})",
-                            counters.next_entry_id
-                        ),
-                    });
-                }
-                ToolCallItemStateSnapshot::Authorizing { operation_id }
-                | ToolCallItemStateSnapshot::Running { operation_id, .. }
-                | ToolCallItemStateSnapshot::PendingChildCreate { operation_id, .. }
+                ToolCallItemStateCheckpoint::Authorizing { operation_id }
+                | ToolCallItemStateCheckpoint::Running { operation_id, .. }
                     if operation_id.0 >= counters.next_operation_id =>
                 {
-                    return Err(CoreError::CorruptedSnapshot {
+                    return Err(CoreError::CorruptedCheckpoint {
                         message: format!(
                             "thread `{thread_id}` in-flight tool operation_id ({operation_id}) must be < counters.next_operation_id ({})",
                             counters.next_operation_id

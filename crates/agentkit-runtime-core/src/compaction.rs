@@ -187,8 +187,8 @@ pub(crate) fn project_model_messages(
 /// Plans a deterministic single-path compaction over the active branch of `transcript`.
 ///
 /// Guarantees:
-/// - Excludes WAL / metadata entries (`SystemPrompt`, `ToolStarted`, `ApprovalRequested`,
-///   `ApprovalResolved`) from `messages` while pinning `system_prompt` separately.
+/// - Only `Message` entries reach `messages`; the pinned `SystemPrompt` and metadata
+///   entries are kept out of it, and `System`-role messages are dropped.
 /// - Splits strictly on complete atomic assistant-tool group boundaries so no `ToolUse` call
 ///   is ever separated from its paired `ToolResult` messages.
 /// - Returns `Ok(None)` when the branch has no `leaf_id` or no compactable messages.

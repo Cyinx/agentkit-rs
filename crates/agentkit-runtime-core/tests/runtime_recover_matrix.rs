@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 
 use agentkit_runtime_core::{
-    ApprovalDecision, ApprovalResolutionOutcome, AttachThreadSpec, CanonicalMessage, CommandId,
-    CompactCommand, CompactionSummary, ContentBlock, DurabilityClass, EntryId, FollowUpCommand,
-    IgnoredResultReason, LogicalTime, MessageRole, ModelResponse, Operation, OperationError,
-    OperationId, OperationKind, OperationResult, PersistenceMode, PromptCommand,
-    ResolveApprovalCommand, RestorePolicy, RunOutcome, RunPhase, Runtime, RuntimeCommand,
-    RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, RuntimeSnapshot, SessionId,
-    SideEffectStatus, StorageFailureKind, TOOL_SPAWN_AGENT, TOOL_WAIT_AGENTS, ThreadId,
-    ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec,
-    TranscriptEntry, TranscriptEntryKind, WaitCommand, WaitMode, WaitOutcomeStatus, WaitResult,
-    jcs_canonicalize,
+    ApprovalDecision, ApprovalResolutionOutcome, AttachThreadSpec, CanonicalMessage,
+    CloseThreadCommand, CommandId, CompactCommand, CompactionSummary, ContentBlock, CoreCheckpoint,
+    DurabilityClass, EntryId, IgnoredResultReason, LogicalTime, MessageRole, ModelResponse,
+    Operation, OperationKind, OperationResult, PromptCommand, ResolveApprovalCommand,
+    RestorePolicy, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
+    RuntimeEventPayload, RuntimeIncarnation, SessionId, SideEffectStatus, TOOL_SPAWN_AGENT,
+    TOOL_WAIT_AGENTS, ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationMode,
+    ToolCall, ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitCommand, WaitMode,
+    WaitOutcomeStatus, WaitResult, jcs_canonicalize,
 };
 use serde_json::{Value, json};
 
@@ -81,11 +80,8 @@ fn assert_zero_external_replay_ops(ops: &[Operation]) {
                     | Operation::AuthorizeTool(_)
                     | Operation::RunTool(_)
                     | Operation::CompactContext(_)
-                    | Operation::LoadThread(_)
-                    | Operation::CreateThread(_)
-                    | Operation::ForkThread(_)
             ),
-            "restore MUST NOT replay non-idempotent external work, emitted {op:?}"
+            "recover MUST NOT replay non-idempotent external work, emitted {op:?}"
         );
     }
 }
@@ -123,6 +119,9 @@ fn extract_tool_results(
     out
 }
 
+/// The complete in-memory window of every thread, exactly what `Runtime::recover` expects as
+/// `active_entries` (`view.transcript` of each thread; threads without a `leaf_id` have an
+/// empty window).
 fn collect_transcripts(rt: &Runtime) -> BTreeMap<ThreadId, Vec<TranscriptEntry>> {
     let mut map = BTreeMap::new();
     for t in rt.inspect_graph().threads {
@@ -133,11 +132,11 @@ fn collect_transcripts(rt: &Runtime) -> BTreeMap<ThreadId, Vec<TranscriptEntry>>
     map
 }
 
-fn find_persist(ops: &[Operation]) -> Option<agentkit_runtime_core::PersistCommitBatchOperation> {
-    ops.iter().find_map(|op| match op {
-        Operation::PersistCommitBatch(p) => Some(p.clone()),
-        _ => None,
-    })
+/// Pins that a `CoreCheckpoint` survives the public JCS + serde round trip unchanged, which is
+/// how a real host carries it across a restart.
+fn roundtrip_checkpoint(checkpoint: &CoreCheckpoint) -> CoreCheckpoint {
+    let jcs = jcs_canonicalize(checkpoint).expect("JCS serialize checkpoint");
+    CoreCheckpoint::from_json_str(&jcs).expect("reparse committed checkpoint")
 }
 
 fn find_model(
@@ -186,52 +185,17 @@ fn find_approvals(
         .collect()
 }
 
-/// Minimal in-test durable checkpoint+log simulator strictly using public `CommitBatch`
-/// payloads emitted by `Runtime::step` so the 7-point matrix tests real committed snapshots
-/// without pulling `agentkit-runtime-store` into `agentkit-runtime-core`.
-#[derive(Default)]
-struct SimulatedDisk {
-    checkpoint: Option<RuntimeSnapshot>,
-    transcripts: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
-    disk_orphans: Vec<ThreadId>,
-}
-
-impl SimulatedDisk {
-    fn commit(&mut self, op: &agentkit_runtime_core::PersistCommitBatchOperation) {
-        for cut in &op.batch.dirty_cuts {
-            let log = self.transcripts.entry(cut.thread_id.clone()).or_default();
-            log.extend(cut.entries.iter().cloned());
-        }
-        self.checkpoint = Some(op.batch.snapshot.clone());
-    }
-
-    fn record_orphan_thread(&mut self, tid: ThreadId) {
-        if !self.disk_orphans.contains(&tid) {
-            self.disk_orphans.push(tid);
-        }
-    }
-
-    fn snapshot_roundtrip(&self) -> RuntimeSnapshot {
-        let snap = self.checkpoint.as_ref().expect("committed checkpoint");
-        let jcs = jcs_canonicalize(snap).expect("JCS serialize snapshot");
-        RuntimeSnapshot::from_json_str(&jcs).expect("reparse committed snapshot")
-    }
-}
-
 #[test]
-fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_external_replay() {
+fn recover_increments_incarnation_preserves_all_monotonic_counters_and_forbids_external_replay() {
     let mut config = RuntimeConfig::new(SessionId::new("sess-counters-monotonic"));
     config.enable_collab_tools = true;
     config.tools = vec![seq_write_tool("write_file")];
     let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(10)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
-    // Drive one prompt + spawn a child + commit so all 6 ID counters advance beyond 1.
+    // Drive one prompt + spawn a child so all 5 monotonic ID counters advance beyond 1.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
         root.clone(),
@@ -240,14 +204,6 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
     .expect("prompt");
     let s1 = rt.step(LogicalTime::from_millis(20)).expect("s1");
     let m1 = find_model(&s1.operations, &root).expect("m1");
-    let p1 = find_persist(&s1.operations).expect("p1");
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .expect("persist ack");
     rt.ingest_result(OperationResult::model_ok(
         m1.runtime_incarnation,
         m1.operation_id,
@@ -259,43 +215,46 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
         assistant_tool_calls(vec![ToolCall {
             call_id: ToolCallId::new("c-spawn"),
             name: TOOL_SPAWN_AGENT.to_string(),
-            arguments: json!({"mode": "fresh", "persistence_mode": "ephemeral"}),
+            arguments: json!({"mode": "fresh"}),
             extra: BTreeMap::new(),
         }]),
     ))
     .expect("model spawn");
     let s2 = rt.step(LogicalTime::from_millis(30)).expect("s2");
-    let m2 = find_model(&s2.operations, &root).expect("m2");
-    let p2 = find_persist(&s2.operations).expect("p2");
-    rt.ingest_result(OperationResult::persist_ok(
-        p2.runtime_incarnation,
-        p2.operation_id,
-        p2.thread_id,
-        p2.batch.checkpoint_id,
-    ))
-    .expect("p2 ack");
-    rt.step(LogicalTime::from_millis(35)).expect("apply p2 ack");
+    // v0.2 spawn_agent is synchronous: the child thread is created inside the spawn step.
+    assert!(
+        s2.new_threads
+            .iter()
+            .any(|h| h.parent_thread_id.as_ref() == Some(&root)),
+        "spawned child must appear in StepOutput::new_threads of the spawn step"
+    );
+    let m2 = find_model(&s2.operations, &root).expect("m2 in flight");
 
     // Capture counters right before crash while m2 is in-flight.
-    let pre_snap = rt.snapshot();
-    let pre_counters = pre_snap.counters.clone();
+    let pre_checkpoint = rt.checkpoint();
+    let pre_counters = pre_checkpoint.counters.clone();
     assert!(pre_counters.next_operation_id > 1);
     assert!(pre_counters.next_run_id > 1);
     assert!(pre_counters.next_step_id > 1);
     assert!(pre_counters.next_entry_id > 1);
     assert!(pre_counters.next_thread_seq > 1);
-    assert!(pre_counters.next_checkpoint_id > 1);
 
-    // Restore 1 (Incarnation 1 -> 2): active RunModel interrupted with None, zero replay.
-    let (mut rt2, out2) = Runtime::restore(
+    // Recover 1 (Incarnation 1 -> 2): active RunModel interrupted with None, zero replay.
+    let active_entries = collect_transcripts(&rt);
+    let (mut rt2, out2) = Runtime::recover(
         config.clone(),
-        pre_snap,
-        collect_transcripts(&rt),
+        pre_checkpoint,
+        active_entries,
         LogicalTime::from_millis(40),
         RestorePolicy::PreserveValidApprovals,
     )
-    .expect("restore 1->2");
+    .expect("recover 1->2");
     assert_zero_external_replay_ops(&out2.operations);
+    assert!(
+        out2.state_changed,
+        "recovery must always report state_changed == true"
+    );
+    assert_eq!(out2.next_wakeup, None);
     assert_eq!(
         rt2.inspect_graph().runtime_incarnation,
         RuntimeIncarnation(2)
@@ -307,62 +266,60 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
     assert_eq!(
         rt2.inspect_thread(&root).unwrap().last_run_outcome,
         Some(RunOutcome::Interrupted {
-            reason: "interrupted during runtime restore".to_string(),
+            reason: "interrupted during runtime recovery".to_string(),
             side_effect_status: SideEffectStatus::None,
         })
     );
+    assert!(out2.events.iter().any(|ev| {
+        ev.runtime_incarnation == RuntimeIncarnation(2)
+            && matches!(
+                &ev.payload,
+                RuntimeEventPayload::RunSettled {
+                    outcome: RunOutcome::Interrupted { .. }
+                }
+            )
+    }));
 
-    let snap2 = rt2.snapshot();
-    assert!(snap2.counters.next_operation_id >= pre_counters.next_operation_id);
-    assert!(snap2.counters.next_run_id >= pre_counters.next_run_id);
-    assert!(snap2.counters.next_step_id >= pre_counters.next_step_id);
-    assert!(snap2.counters.next_entry_id >= pre_counters.next_entry_id);
-    assert!(snap2.counters.next_thread_seq >= pre_counters.next_thread_seq);
-    assert!(snap2.counters.next_checkpoint_id >= pre_counters.next_checkpoint_id);
+    let checkpoint2 = rt2.checkpoint();
+    assert!(checkpoint2.counters.next_operation_id >= pre_counters.next_operation_id);
+    assert!(checkpoint2.counters.next_run_id >= pre_counters.next_run_id);
+    assert!(checkpoint2.counters.next_step_id >= pre_counters.next_step_id);
+    assert!(checkpoint2.counters.next_entry_id >= pre_counters.next_entry_id);
+    assert!(checkpoint2.counters.next_thread_seq >= pre_counters.next_thread_seq);
 
-    // Restore 2 (Incarnation 2 -> 3) and start new Prompt + Spawn -> all newly allocated IDs
+    // Recover 2 (Incarnation 2 -> 3) and start a new Prompt + Spawn -> all newly allocated IDs
     // MUST be strictly >= pre_counters (never rolling back or colliding!).
-    let (mut rt3, out3) = Runtime::restore(
+    let active_entries2 = collect_transcripts(&rt2);
+    let (mut rt3, out3) = Runtime::recover(
         config,
-        snap2,
-        collect_transcripts(&rt2),
+        checkpoint2,
+        active_entries2,
         LogicalTime::from_millis(50),
         RestorePolicy::PreserveValidApprovals,
     )
-    .expect("restore 2->3");
+    .expect("recover 2->3");
     assert_zero_external_replay_ops(&out3.operations);
-    if let Some(p_restore) = find_persist(&out3.operations) {
-        rt3.ingest_result(OperationResult::persist_ok(
-            p_restore.runtime_incarnation,
-            p_restore.operation_id,
-            p_restore.thread_id,
-            p_restore.batch.checkpoint_id,
-        ))
-        .expect("ack restore 2->3 persist");
-    }
     assert_eq!(
         rt3.inspect_graph().runtime_incarnation,
         RuntimeIncarnation(3)
     );
 
     rt3.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-post-restore"),
+        CommandId::new("p-post-recover"),
         root.clone(),
         "continue after two restarts",
     )))
-    .expect("admit post-restore prompt from Errored");
+    .expect("admit post-recover prompt from Errored");
     let s3 = rt3.step(LogicalTime::from_millis(60)).expect("s3");
     let m3 = find_model(&s3.operations, &root).expect("m3");
-    let p3 = find_persist(&s3.operations).expect("p3");
 
     assert_eq!(m3.runtime_incarnation, RuntimeIncarnation(3));
     assert!(m3.operation_id.0 >= pre_counters.next_operation_id);
     assert!(m3.run_id.0 >= pre_counters.next_run_id);
     assert!(m3.step_id.0 >= pre_counters.next_step_id);
-    assert!(p3.batch.checkpoint_id.0 >= pre_counters.next_checkpoint_id);
     assert!(rt3.inspect_thread(&root).unwrap().leaf_id.unwrap().0 >= pre_counters.next_entry_id);
 
-    // Spawn a second child after restore -> must get a strictly newer unique child ThreadId.
+    // Spawn a second child after recovery -> must get a strictly newer unique child ThreadId.
     rt3.ingest_result(OperationResult::model_ok(
         m3.runtime_incarnation,
         m3.operation_id,
@@ -374,25 +331,21 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
         assistant_tool_calls(vec![ToolCall {
             call_id: ToolCallId::new("c-spawn-2"),
             name: TOOL_SPAWN_AGENT.to_string(),
-            arguments: json!({"mode": "fresh", "persistence_mode": "ephemeral"}),
+            arguments: json!({"mode": "fresh"}),
             extra: BTreeMap::new(),
         }]),
     ))
     .expect("model spawn 2");
     let s4 = rt3.step(LogicalTime::from_millis(70)).expect("s4");
     let new_child = s4
-        .events
+        .new_threads
         .iter()
-        .find_map(|ev| match &ev.payload {
-            RuntimeEventPayload::ThreadSpawned {
-                child_thread_id, ..
-            } => Some(child_thread_id.clone()),
-            _ => None,
-        })
+        .find(|h| h.parent_thread_id.as_ref() == Some(&root))
+        .map(|h| h.thread_id.clone())
         .expect("second child spawned");
     assert_eq!(new_child, ThreadId::new("root/child-2"));
 
-    // Late m2 from incarnation 1 must be ignored diagnostically on rt2 and rt3.
+    // Late m2 from incarnation 1 must be ignored diagnostically on rt2, as a pure no-op tick.
     rt2.ingest_result(OperationResult::model_ok(
         m2.runtime_incarnation,
         m2.operation_id,
@@ -405,10 +358,14 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
     ))
     .expect("stale incarnation race accepted");
     let stale_step = rt2.step(LogicalTime::from_millis(45)).expect("stale step");
+    assert!(
+        !stale_step.state_changed,
+        "a tick whose only output is a Diagnostic ignored-stale event is a pure no-op"
+    );
     assert!(stale_step.events.iter().any(|ev| {
         ev.durability == DurabilityClass::Diagnostic
             && matches!(
-                ev.payload,
+                &ev.payload,
                 RuntimeEventPayload::IgnoredOperationResult {
                     operation_kind: OperationKind::RunModel,
                     result_incarnation: RuntimeIncarnation(1),
@@ -421,7 +378,7 @@ fn restore_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
 
 #[test]
 fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool_collision() {
-    // --- Branch 1a: Purely quiescent WaitingApproval (Sequential 2-call batch via committed WAL) ---
+    // --- Branch 1a: Purely quiescent WaitingApproval (Sequential 2-call batch) ---
     let mut config = RuntimeConfig::new(SessionId::new("sess-approval-dual"));
     config.tools = vec![seq_write_tool("deploy"), seq_write_tool("notify")];
     config.max_active_main_runs = 1;
@@ -431,18 +388,10 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
     let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(100)).expect("rt");
     let root = ThreadId::new("root");
     let other_root = ThreadId::new("root-2");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach root");
-    rt.attach_thread(AttachThreadSpec::new(
-        other_root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach root-2");
-
-    let mut disk = SimulatedDisk::default();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach root");
+    rt.attach_thread(AttachThreadSpec::new(other_root.clone()))
+        .expect("attach root-2");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("cmd-deploy"),
@@ -452,15 +401,6 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
     .expect("prompt");
     let s1 = rt.step(LogicalTime::from_millis(100)).expect("s1");
     let m1 = find_model(&s1.operations, &root).expect("m1");
-    let p1 = find_persist(&s1.operations).expect("p1");
-    disk.commit(&p1);
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .expect("p1 ok");
     rt.ingest_result(OperationResult::model_ok(
         m1.runtime_incarnation,
         m1.operation_id,
@@ -487,15 +427,6 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
     .expect("m1 ok");
     let s2 = rt.step(LogicalTime::from_millis(120)).expect("s2");
     let a1 = find_auths(&s2.operations, &root).remove(0);
-    let p2 = find_persist(&s2.operations).expect("p2");
-    disk.commit(&p2);
-    rt.ingest_result(OperationResult::persist_ok(
-        p2.runtime_incarnation,
-        p2.operation_id,
-        p2.thread_id,
-        p2.batch.checkpoint_id,
-    ))
-    .expect("p2 ok");
 
     // Authorize returns RequireApproval with canonicalized args & frozen hash.
     let req_decision = ToolAuthorizationDecision::require_approval(
@@ -519,52 +450,30 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         req_decision,
     ))
     .expect("auth ok");
+    // v0.2 has no WAL barrier: RequestApproval is emitted in the same step as the authorize
+    // result (approval_deadline = 150 + 50_000 = 50_150).
     let s3 = rt.step(LogicalTime::from_millis(150)).expect("s3");
-    // WAL ApprovalRequested committed here! (approval_deadline = 150 + 50_000 = 50_150)
-    let p3 = find_persist(&s3.operations).expect("p3 WAL ApprovalRequested");
-    disk.commit(&p3);
-    assert!(
-        find_approvals(&s3.operations, &root).is_empty(),
-        "WAL barrier must commit before emitting RequestApproval"
+    let orig_appr_op = find_approvals(&s3.operations, &root).remove(0);
+    assert_eq!(
+        orig_appr_op.approval_deadline,
+        LogicalTime::from_millis(50_150)
     );
-
-    // Also advance past p3 ack so live runtime enters WaitingApproval.
-    rt.ingest_result(OperationResult::persist_ok(
-        p3.runtime_incarnation,
-        p3.operation_id,
-        p3.thread_id,
-        p3.batch.checkpoint_id,
-    ))
-    .expect("p3 ok");
-    let s4 = rt.step(LogicalTime::from_millis(160)).expect("s4");
-    let orig_appr_op = find_approvals(&s4.operations, &root).remove(0);
     assert_eq!(
         rt.inspect_thread(&root).unwrap().status,
         ThreadStatus::WaitingApproval
     );
 
-    // Restore from COMMITTED DISK SNAPSHOT (where item was AwaitingWalForApproval with
-    // persisted_watermark >= required_watermark!) at t = 20_000 (< 50_150):
-    let (mut restored, restore_out) = Runtime::restore(
+    // Recover from a JCS-roundtripped checkpoint at t = 20_000 (< 50_150).
+    let (mut restored, restore_out) = Runtime::recover(
         config.clone(),
-        disk.snapshot_roundtrip(),
-        disk.transcripts.clone(),
+        roundtrip_checkpoint(&rt.checkpoint()),
+        collect_transcripts(&rt),
         LogicalTime::from_millis(20_000),
         RestorePolicy::PreserveValidApprovals,
     )
-    .expect("restore quiescent WaitingApproval from committed WAL");
+    .expect("recover quiescent WaitingApproval");
     assert_zero_external_replay_ops(&restore_out.operations);
-    if let Some(p_restore) = find_persist(&restore_out.operations) {
-        disk.commit(&p_restore);
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p_restore.runtime_incarnation,
-                p_restore.operation_id,
-                p_restore.thread_id,
-                p_restore.batch.checkpoint_id,
-            ))
-            .expect("ack restore snapshot-only persist");
-    }
+    assert!(restore_out.state_changed);
     assert_eq!(
         restored.inspect_graph().runtime_incarnation,
         RuntimeIncarnation(2)
@@ -574,6 +483,18 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         ThreadStatus::WaitingApproval
     );
     assert_eq!(restored.inspect_graph().active_main_runs, 0);
+    // Recovered runs hold no slot and slot queues start empty; the next step re-grants slots.
+    let restored_cp = restored.checkpoint();
+    assert!(restored_cp.main_slot_queue.is_empty());
+    assert!(restored_cp.sub_slot_queue.is_empty());
+    assert_eq!(
+        restored
+            .inspect_thread(&root)
+            .unwrap()
+            .pending_approvals
+            .len(),
+        1
+    );
     assert_eq!(
         restore_out.next_wakeup,
         Some(LogicalTime::from_millis(50_150))
@@ -613,16 +534,6 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         .step(LogicalTime::from_millis(20_100))
         .expect("sr1");
     let m_other = find_model(&sr1.operations, &other_root).expect("root-2 model");
-    if let Some(p) = find_persist(&sr1.operations) {
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p.runtime_incarnation,
-                p.operation_id,
-                p.thread_id,
-                p.batch.checkpoint_id,
-            ))
-            .expect("ack");
-    }
     assert_eq!(restored.inspect_graph().active_main_runs, 1);
 
     // Stale incarnation-1 ResolveApproval MUST be synchronously rejected.
@@ -667,19 +578,15 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         Some(RunPhase::AwaitingSlot)
     );
     assert!(find_run_tools(&sr2.operations, &root).is_empty());
-    if let Some(p) = find_persist(&sr2.operations) {
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p.runtime_incarnation,
-                p.operation_id,
-                p.thread_id,
-                p.batch.checkpoint_id,
-            ))
-            .expect("ack approval_resolved");
-    }
+    assert!(
+        find_auths(&sr2.operations, &root).is_empty(),
+        "an approval preserved across recovery is never authorized a second time: {:?}",
+        sr2.operations
+    );
 
-    // Complete `root-2` -> `root` acquires slot, writes ToolStarted WAL, runs `deploy` with frozen
-    // args (zero re-authorization!), then authorizes & runs `call-notify`, and settles!
+    // Complete `root-2` -> `root` acquires the freed slot and runs `deploy` with frozen args
+    // (zero re-authorization!) in the SAME step: v0.2 has no WAL barrier between the approval
+    // resolution and the RunTool dispatch.
     restored
         .ingest_result(OperationResult::model_ok(
             m_other.runtime_incarnation,
@@ -698,30 +605,24 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
     let sr3 = restored
         .step(LogicalTime::from_millis(20_300))
         .expect("sr3");
-    // WAL barrier for deploy ToolStarted!
-    let p_wal = find_persist(&sr3.operations).expect("WAL ToolStarted for deploy");
-    assert!(find_run_tools(&sr3.operations, &root).is_empty());
-    assert!(find_auths(&sr3.operations, &root).is_empty());
-    restored
-        .ingest_result(OperationResult::persist_ok(
-            p_wal.runtime_incarnation,
-            p_wal.operation_id,
-            p_wal.thread_id,
-            p_wal.batch.checkpoint_id,
-        ))
-        .expect("ack deploy WAL");
-    let sr4 = restored
-        .step(LogicalTime::from_millis(20_310))
-        .expect("sr4");
-    let deploy_ops = find_run_tools(&sr4.operations, &root);
+    let deploy_ops = find_run_tools(&sr3.operations, &root);
     assert_eq!(deploy_ops.len(), 1);
     assert_eq!(deploy_ops[0].call_id, ToolCallId::new("call-deploy"));
+    assert_eq!(
+        find_auths(&sr3.operations, &root)
+            .iter()
+            .filter(|op| op.call_id == ToolCallId::new("call-deploy"))
+            .count(),
+        0,
+        "`deploy` must run on the approval granted before the crash, not on a new authorization"
+    );
     assert_eq!(
         deploy_ops[0].canonical_arguments,
         json!({"env": "prod", "ver": "1.2"})
     );
+    assert_eq!(deploy_ops[0].runtime_incarnation, RuntimeIncarnation(2));
 
-    // Complete deploy -> next sequential item `call-notify` authorizes & runs!
+    // Complete deploy -> next sequential item `call-notify` authorizes!
     restored
         .ingest_result(OperationResult::tool_ok(
             deploy_ops[0].runtime_incarnation,
@@ -733,10 +634,10 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
             json!({"deployed": true}),
         ))
         .expect("deploy ok");
-    let sr5 = restored
+    let sr4 = restored
         .step(LogicalTime::from_millis(20_320))
-        .expect("sr5");
-    let auth_notify = find_auths(&sr5.operations, &root).remove(0);
+        .expect("sr4");
+    let auth_notify = find_auths(&sr4.operations, &root).remove(0);
     assert_eq!(auth_notify.call_id, ToolCallId::new("call-notify"));
 
     // --- Branch 1b: Exact deadline (now == approval_deadline) AND RestorePolicy::ExpireApprovals ---
@@ -752,14 +653,14 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
             RestorePolicy::ExpireApprovals,
         ),
     ] {
-        let (exp_rt, exp_out) = Runtime::restore(
+        let (exp_rt, exp_out) = Runtime::recover(
             config.clone(),
-            disk.snapshot_roundtrip(),
-            disk.transcripts.clone(),
+            roundtrip_checkpoint(&rt.checkpoint()),
+            collect_transcripts(&rt),
             restore_time,
             policy,
         )
-        .expect("restore expired approval");
+        .expect("recover expired approval");
         assert_zero_external_replay_ops(&exp_out.operations);
         assert!(
             find_approvals(&exp_out.operations, &root).is_empty(),
@@ -781,7 +682,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         );
         assert!(
             exp_out.events.iter().any(|ev| matches!(
-                ev.payload,
+                &ev.payload,
                 RuntimeEventPayload::ApprovalResolved {
                     outcome: ApprovalResolutionOutcome::Expired,
                     ..
@@ -805,7 +706,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         shared_cfg.tools = vec![shared_write_tool("tool_a"), shared_write_tool("tool_b")];
         let mut srt = Runtime::new(shared_cfg.clone(), LogicalTime::from_millis(0)).expect("rt");
         let tid = ThreadId::new("root");
-        srt.attach_thread(AttachThreadSpec::new(tid.clone(), PersistenceMode::Durable))
+        srt.attach_thread(AttachThreadSpec::new(tid.clone()))
             .expect("attach");
         srt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("cmd-mix"),
@@ -815,14 +716,6 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         .expect("prompt");
         let s1 = srt.step(LogicalTime::from_millis(10)).expect("s1");
         let m1 = find_model(&s1.operations, &tid).expect("m1");
-        let p1 = find_persist(&s1.operations).expect("p1");
-        srt.ingest_result(OperationResult::persist_ok(
-            p1.runtime_incarnation,
-            p1.operation_id,
-            p1.thread_id.clone(),
-            p1.batch.checkpoint_id,
-        ))
-        .expect("p1 ok");
         srt.ingest_result(OperationResult::model_ok(
             m1.runtime_incarnation,
             m1.operation_id,
@@ -850,14 +743,6 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         let s2 = srt.step(LogicalTime::from_millis(20)).expect("s2");
         let auths = find_auths(&s2.operations, &tid);
         assert_eq!(auths.len(), 2);
-        let p2 = find_persist(&s2.operations).expect("p2");
-        srt.ingest_result(OperationResult::persist_ok(
-            p2.runtime_incarnation,
-            p2.operation_id,
-            p2.thread_id.clone(),
-            p2.batch.checkpoint_id,
-        ))
-        .expect("p2 ok");
 
         // Sub-case 2A: c-run is STILL Authorizing while c-appr already got RequireApproval!
         srt.ingest_result(OperationResult::authorize_tool_ok(
@@ -873,19 +758,15 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         ))
         .expect("auth c-appr");
         let s3 = srt.step(LogicalTime::from_millis(30)).expect("s3");
-        let p3 = find_persist(&s3.operations).expect("p3");
-        let mut half_auth_disk = SimulatedDisk::default();
-        half_auth_disk.commit(&p1);
-        half_auth_disk.commit(&p2);
-        half_auth_disk.commit(&p3);
-        let (r_auth, out_auth) = Runtime::restore(
+        assert_eq!(find_approvals(&s3.operations, &tid).len(), 1);
+        let (r_auth, out_auth) = Runtime::recover(
             shared_cfg.clone(),
-            half_auth_disk.snapshot_roundtrip(),
-            half_auth_disk.transcripts.clone(),
+            srt.checkpoint(),
+            collect_transcripts(&srt),
             LogicalTime::from_millis(40),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore half-authorizing mixed batch");
+        .expect("recover half-authorizing mixed batch");
         assert_zero_external_replay_ops(&out_auth.operations);
         assert!(find_approvals(&out_auth.operations, &tid).is_empty());
         let v_auth = r_auth.inspect_thread(&tid).unwrap();
@@ -907,15 +788,7 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         assert_eq!(res_auth[1].3, "none");
         assert_eq!(res_auth[1].4.as_deref(), Some("interrupted"));
 
-        // Sub-case 2B: Now c-run gets Allow -> WAL ToolStarted commits -> RunTool in flight
-        // while c-appr is in AwaitingApproval!
-        srt.ingest_result(OperationResult::persist_ok(
-            p3.runtime_incarnation,
-            p3.operation_id,
-            p3.thread_id,
-            p3.batch.checkpoint_id,
-        ))
-        .expect("p3 ok");
+        // Sub-case 2B: Now c-run gets Allow -> RunTool in flight while c-appr is AwaitingApproval!
         srt.ingest_result(OperationResult::authorize_tool_ok(
             auths[0].runtime_incarnation,
             auths[0].operation_id,
@@ -927,27 +800,18 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         ))
         .expect("auth c-run");
         let s4 = srt.step(LogicalTime::from_millis(50)).expect("s4");
-        let p4 = find_persist(&s4.operations).expect("p4 WAL ToolStarted for c-run");
-        srt.ingest_result(OperationResult::persist_ok(
-            p4.runtime_incarnation,
-            p4.operation_id,
-            p4.thread_id,
-            p4.batch.checkpoint_id,
-        ))
-        .expect("p4 ok");
-        let s5 = srt.step(LogicalTime::from_millis(60)).expect("s5");
-        assert_eq!(find_run_tools(&s5.operations, &tid).len(), 1);
+        assert_eq!(find_run_tools(&s4.operations, &tid).len(), 1);
         assert_eq!(srt.pending_approvals().len(), 1);
 
         // Crash right now (c-run is Running, c-appr is AwaitingApproval)!
-        let (r_mix, out_mix) = Runtime::restore(
+        let (r_mix, out_mix) = Runtime::recover(
             shared_cfg,
-            srt.snapshot(),
+            srt.checkpoint(),
             collect_transcripts(&srt),
             LogicalTime::from_millis(70),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore half-crashed shared batch");
+        .expect("recover half-crashed shared batch");
         assert_zero_external_replay_ops(&out_mix.operations);
         assert!(
             find_approvals(&out_mix.operations, &tid).is_empty(),
@@ -979,11 +843,8 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         multi_cfg.tools = vec![shared_write_tool("op_short"), shared_write_tool("op_long")];
         let mut mrt = Runtime::new(multi_cfg.clone(), LogicalTime::from_millis(0)).expect("rt");
         let tid = ThreadId::new("root");
-        mrt.attach_thread(AttachThreadSpec::new(
-            tid.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        mrt.attach_thread(AttachThreadSpec::new(tid.clone()))
+            .expect("attach");
         mrt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("cmd-multi"),
             tid.clone(),
@@ -1042,18 +903,19 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
                 .with_approval_timeout_ms(5_000), // deadline = 5100
         ))
         .expect("auth long");
-        mrt.step(LogicalTime::from_millis(100)).expect("s3");
+        let s3 = mrt.step(LogicalTime::from_millis(100)).expect("s3");
+        assert_eq!(find_approvals(&s3.operations, &tid).len(), 2);
         assert_eq!(mrt.pending_approvals().len(), 2);
 
-        // Restore at t = 600 (exact deadline for c-short, still valid for c-long):
-        let (r_part, out_part) = Runtime::restore(
+        // Recover at t = 600 (exact deadline for c-short, still valid for c-long):
+        let (r_part, out_part) = Runtime::recover(
             multi_cfg,
-            mrt.snapshot(),
+            mrt.checkpoint(),
             collect_transcripts(&mrt),
             LogicalTime::from_millis(600),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore partial expiry");
+        .expect("recover partial expiry");
         assert_zero_external_replay_ops(&out_part.operations);
         assert_eq!(
             r_part.inspect_thread(&tid).unwrap().status,
@@ -1062,6 +924,10 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
         let preserved = find_approvals(&out_part.operations, &tid);
         assert_eq!(preserved.len(), 1);
         assert_eq!(preserved[0].call_id, ToolCallId::new("c-long"));
+        assert_eq!(
+            preserved[0].approval_deadline,
+            LogicalTime::from_millis(5_100)
+        );
         assert_eq!(out_part.next_wakeup, Some(LogicalTime::from_millis(5_100)));
         assert!(out_part.events.iter().any(|ev| matches!(
             &ev.payload,
@@ -1075,41 +941,39 @@ fn waiting_approval_dual_branch_quiescent_preserved_expired_policy_and_slot_pool
 }
 
 #[test]
-fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
-    let mut config = RuntimeConfig::new(SessionId::new("sess-multi-compact-orphan"));
+fn multi_agent_and_interrupted_compaction_recovery_invariants() {
+    let mut config = RuntimeConfig::new(SessionId::new("sess-multi-compact-recover"));
     config.enable_collab_tools = true;
     config.tools = vec![read_tool("read_file"), seq_write_tool("danger")];
     config.compaction_policy.keep_recent_messages = 1;
     config.default_approval_timeout_ms = Some(60_000);
-    config.max_persist_retries = 2;
 
     let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(10)).expect("rt");
     let root = ThreadId::new("root");
-    let c_dur_active = ThreadId::new("root/child-dur-active");
-    let c_eph_active = ThreadId::new("root/child-eph-active");
-    let c_dur_appr = ThreadId::new("root/child-dur-appr");
+    let c_model_active = ThreadId::new("root/child-model-active");
+    let c_tool_active = ThreadId::new("root/child-tool-active");
+    let c_appr = ThreadId::new("root/child-appr");
     let c_compact = ThreadId::new("root/child-compact");
-    let c_compact_done_sub = ThreadId::new("root/child-compact/sub");
+    let c_compact_sub = ThreadId::new("root/child-compact/sub");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("root");
-    for (tid, parent, mode) in [
-        (&c_dur_active, &root, PersistenceMode::Durable),
-        (&c_eph_active, &root, PersistenceMode::Ephemeral),
-        (&c_dur_appr, &root, PersistenceMode::Durable),
-        (&c_compact, &root, PersistenceMode::Durable),
-        (&c_compact_done_sub, &c_compact, PersistenceMode::Ephemeral),
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("root");
+    for (tid, parent) in [
+        (&c_model_active, &root),
+        (&c_tool_active, &root),
+        (&c_appr, &root),
+        (&c_compact, &root),
     ] {
-        let mut spec = AttachThreadSpec::new(tid.clone(), mode);
+        let mut spec = AttachThreadSpec::new(tid.clone());
         spec.parent_thread_id = Some(parent.clone());
         rt.attach_thread(spec).expect("attach child");
     }
+    let mut sub_spec = AttachThreadSpec::new(c_compact_sub.clone());
+    sub_spec.parent_thread_id = Some(c_compact.clone());
+    rt.attach_thread(sub_spec).expect("attach sub");
 
-    // 1. Seed c_compact with 2 completed messages + 1 background ChildNotice, then start Compaction
-    //    and queue 2 Prompts while Compacting!
+    // 1. Seed c_compact with 2 completed messages + 1 background ChildNotice, then start
+    //    Compaction and queue 2 Prompts while Compacting!
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("cmd-cc-1"),
         c_compact.clone(),
@@ -1118,15 +982,6 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     .expect("p cc");
     let s = rt.step(LogicalTime::from_millis(20)).expect("s");
     let m_cc = find_model(&s.operations, &c_compact).expect("m_cc");
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
     rt.ingest_result(OperationResult::model_ok(
         m_cc.runtime_incarnation,
         m_cc.operation_id,
@@ -1138,30 +993,21 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
         ModelResponse::from_message(CanonicalMessage::text(MessageRole::Assistant, "seeded")),
     ))
     .expect("cc settled");
-    let s = rt.step(LogicalTime::from_millis(30)).expect("s");
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
+    rt.step(LogicalTime::from_millis(30)).expect("s");
 
-    // Run c_compact_done_sub to settle so a ChildNotice queues on c_compact!
+    // Run c_compact_sub to settle so a ChildNotice queues on c_compact!
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("cmd-sub-notice"),
-        c_compact_done_sub.clone(),
+        c_compact_sub.clone(),
         "sub work",
     )))
     .expect("p sub");
     let s = rt.step(LogicalTime::from_millis(40)).expect("s");
-    let m_sub = find_model(&s.operations, &c_compact_done_sub).expect("m_sub");
+    let m_sub = find_model(&s.operations, &c_compact_sub).expect("m_sub");
     rt.ingest_result(OperationResult::model_ok(
         m_sub.runtime_incarnation,
         m_sub.operation_id,
-        c_compact_done_sub.clone(),
+        c_compact_sub.clone(),
         m_sub.run_id,
         m_sub.step_id,
         m_sub.attempt,
@@ -1209,13 +1055,17 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     )))
     .expect("q2");
     rt.step(LogicalTime::from_millis(70)).expect("s");
+    assert_eq!(
+        rt.inspect_thread(&c_compact).unwrap().status,
+        ThreadStatus::Compacting
+    );
 
-    // 2. Drive c_dur_active into Running(AwaitModel), c_eph_active into Running(AwaitTools),
-    //    and c_dur_appr into purely quiescent WaitingApproval!
+    // 2. Drive c_model_active into Running(AwaitModel), c_tool_active into an in-flight
+    //    RunTool, and c_appr into a purely quiescent WaitingApproval!
     for (tid, cmd_id, text) in [
-        (&c_dur_active, "p-da", "durable active"),
-        (&c_eph_active, "p-ea", "ephemeral active"),
-        (&c_dur_appr, "p-dappr", "durable approval"),
+        (&c_model_active, "p-ma", "model active"),
+        (&c_tool_active, "p-ta", "tool active"),
+        (&c_appr, "p-appr", "approval child"),
     ] {
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new(cmd_id),
@@ -1225,37 +1075,31 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
         .expect("prompt child");
     }
     let s = rt.step(LogicalTime::from_millis(80)).expect("s");
-    let m_eph = find_model(&s.operations, &c_eph_active).expect("m_eph");
-    let m_appr = find_model(&s.operations, &c_dur_appr).expect("m_appr");
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
+    // Left deliberately unanswered below: c_model_active crashes with this RunModel in flight.
+    find_model(&s.operations, &c_model_active).expect("m_model");
+    let m_tool = find_model(&s.operations, &c_tool_active).expect("m_tool");
+    let m_appr = find_model(&s.operations, &c_appr).expect("m_appr");
+    // Leave m_model unanswered: c_model_active crashes with a RunModel in flight.
     rt.ingest_result(OperationResult::model_ok(
-        m_eph.runtime_incarnation,
-        m_eph.operation_id,
-        c_eph_active.clone(),
-        m_eph.run_id,
-        m_eph.step_id,
-        m_eph.attempt,
+        m_tool.runtime_incarnation,
+        m_tool.operation_id,
+        c_tool_active.clone(),
+        m_tool.run_id,
+        m_tool.step_id,
+        m_tool.attempt,
         false,
         assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("eph-call"),
+            call_id: ToolCallId::new("tool-call"),
             name: "read_file".to_string(),
             arguments: json!({"path": "x"}),
             extra: BTreeMap::new(),
         }]),
     ))
-    .expect("m_eph ok");
+    .expect("m_tool ok");
     rt.ingest_result(OperationResult::model_ok(
         m_appr.runtime_incarnation,
         m_appr.operation_id,
-        c_dur_appr.clone(),
+        c_appr.clone(),
         m_appr.run_id,
         m_appr.step_id,
         m_appr.attempt,
@@ -1269,20 +1113,22 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     ))
     .expect("m_appr ok");
     let s = rt.step(LogicalTime::from_millis(90)).expect("s");
-    let a_appr = find_auths(&s.operations, &c_dur_appr).remove(0);
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
+    let a_tool = find_auths(&s.operations, &c_tool_active).remove(0);
+    let a_appr = find_auths(&s.operations, &c_appr).remove(0);
+    rt.ingest_result(OperationResult::authorize_tool_ok(
+        a_tool.runtime_incarnation,
+        a_tool.operation_id,
+        c_tool_active.clone(),
+        a_tool.run_id,
+        a_tool.step_id,
+        a_tool.call_id,
+        ToolAuthorizationDecision::allow(json!({"path": "x"})).unwrap(),
+    ))
+    .expect("auth tool child");
     rt.ingest_result(OperationResult::authorize_tool_ok(
         a_appr.runtime_incarnation,
         a_appr.operation_id,
-        c_dur_appr.clone(),
+        c_appr.clone(),
         a_appr.run_id,
         a_appr.step_id,
         a_appr.call_id,
@@ -1292,21 +1138,15 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     ))
     .expect("auth child appr");
     let s = rt.step(LogicalTime::from_millis(100)).expect("s");
-    let p_wal_appr = find_persist(&s.operations).expect("WAL child approval");
-    rt.ingest_result(OperationResult::persist_ok(
-        p_wal_appr.runtime_incarnation,
-        p_wal_appr.operation_id,
-        p_wal_appr.thread_id,
-        p_wal_appr.batch.checkpoint_id,
-    ))
-    .expect("ack wal");
-    rt.step(LogicalTime::from_millis(110)).expect("s");
+    assert_eq!(find_run_tools(&s.operations, &c_tool_active).len(), 1);
+    let appr_op = find_approvals(&s.operations, &c_appr).remove(0);
+    assert_eq!(appr_op.approval_deadline, LogicalTime::from_millis(60_100));
     assert_eq!(
-        rt.inspect_thread(&c_dur_appr).unwrap().status,
+        rt.inspect_thread(&c_appr).unwrap().status,
         ThreadStatus::WaitingApproval
     );
 
-    // 3. Drive root parent into WaitingAgents via built-in `wait_agents` ToolCall!
+    // 3. Drive the root parent into WaitingAgents via the built-in `wait_agents` ToolCall!
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("cmd-root-wait"),
         root.clone(),
@@ -1315,15 +1155,6 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     .expect("root prompt");
     let s = rt.step(LogicalTime::from_millis(120)).expect("s");
     let m_root = find_model(&s.operations, &root).expect("m_root");
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
     let orig_wait_call_id = ToolCallId::new("call-wait-orig-77");
     rt.ingest_result(OperationResult::model_ok(
         m_root.runtime_incarnation,
@@ -1338,9 +1169,9 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
             name: TOOL_WAIT_AGENTS.to_string(),
             arguments: json!({
                 "targets": [
-                    c_dur_active.as_str(),
-                    c_eph_active.as_str(),
-                    c_dur_appr.as_str(),
+                    c_model_active.as_str(),
+                    c_tool_active.as_str(),
+                    c_appr.as_str(),
                 ],
                 "mode": "all",
                 "timeout_ms": 90_000
@@ -1349,50 +1180,60 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
         }]),
     ))
     .expect("m_root wait");
-    let s = rt.step(LogicalTime::from_millis(130)).expect("s");
-    if let Some(p) = find_persist(&s.operations) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p.runtime_incarnation,
-            p.operation_id,
-            p.thread_id,
-            p.batch.checkpoint_id,
-        ))
-        .expect("ack");
-    }
+    rt.step(LogicalTime::from_millis(130)).expect("s");
     assert_eq!(
         rt.inspect_thread(&root).unwrap().status,
         ThreadStatus::WaitingAgents
     );
 
-    // 4. Restore with an unattached disk orphan from `scan_orphan_threads()`!
-    let disk_orphan = ThreadId::new("root/unattached-disk-orphan-42");
-    let (mut restored, restore_out) = Runtime::restore_with_orphans(
+    // 4. Recover the whole multi-agent graph. v0.2 has ONE semantics for every thread: a child
+    //    with an active run recovers to Errored, and only a quiescent WaitingApproval survives.
+    let (mut restored, restore_out) = Runtime::recover(
         config,
-        rt.snapshot(),
+        rt.checkpoint(),
         collect_transcripts(&rt),
-        vec![disk_orphan.clone()],
         LogicalTime::from_millis(500),
         RestorePolicy::PreserveValidApprovals,
     )
-    .expect("restore multi-agent graph");
+    .expect("recover multi-agent graph");
     assert_zero_external_replay_ops(&restore_out.operations);
+    assert!(restore_out.state_changed);
 
     // Verify child statuses:
     assert_eq!(
-        restored.inspect_thread(&c_dur_active).unwrap().status,
+        restored.inspect_thread(&c_model_active).unwrap().status,
         ThreadStatus::Errored
     );
     assert_eq!(
-        restored.inspect_thread(&c_eph_active).unwrap().status,
-        ThreadStatus::Closed
+        restored
+            .inspect_thread(&c_model_active)
+            .unwrap()
+            .last_run_outcome,
+        Some(RunOutcome::Interrupted {
+            reason: "interrupted during runtime recovery".to_string(),
+            side_effect_status: SideEffectStatus::None,
+        })
     );
     assert_eq!(
-        restored.inspect_thread(&c_dur_appr).unwrap().status,
+        restored.inspect_thread(&c_tool_active).unwrap().status,
+        ThreadStatus::Errored
+    );
+    let tool_child_results =
+        extract_tool_results(&restored.inspect_thread(&c_tool_active).unwrap().transcript);
+    assert_eq!(tool_child_results.len(), 1);
+    assert_eq!(tool_child_results[0].0, ToolCallId::new("tool-call"));
+    assert_eq!(tool_child_results[0].3, "unknown");
+    assert_eq!(tool_child_results[0].4.as_deref(), Some("interrupted"));
+    assert_eq!(
+        restored.inspect_thread(&c_appr).unwrap().status,
         ThreadStatus::WaitingApproval
     );
+    let preserved_appr = find_approvals(&restore_out.operations, &c_appr);
+    assert_eq!(preserved_appr.len(), 1);
+    assert_ne!(preserved_appr[0].operation_id, appr_op.operation_id);
     assert_eq!(
-        find_approvals(&restore_out.operations, &c_dur_appr).len(),
-        1
+        preserved_appr[0].approval_deadline,
+        LogicalTime::from_millis(60_100)
     );
 
     // Verify parent WaitingAgents recovered with original ToolCallId & WaitOutcomeStatus::Recovered!
@@ -1415,18 +1256,18 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     assert_eq!(
         wait_ev.1.targets,
         vec![
-            c_dur_active.clone(),
-            c_eph_active.clone(),
-            c_dur_appr.clone()
+            c_model_active.clone(),
+            c_tool_active.clone(),
+            c_appr.clone()
         ]
     );
     assert_eq!(
         wait_ev.1.completed_targets,
-        vec![c_dur_active.clone(), c_eph_active.clone()],
+        vec![c_model_active.clone(), c_tool_active.clone()],
         "WaitingApproval child MUST NOT be marked completed/wakeable in recovered WaitResult"
     );
     assert_eq!(wait_ev.1.snapshots[0].status, ThreadStatus::Errored);
-    assert_eq!(wait_ev.1.snapshots[1].status, ThreadStatus::Closed);
+    assert_eq!(wait_ev.1.snapshots[1].status, ThreadStatus::Errored);
     assert_eq!(wait_ev.1.snapshots[2].status, ThreadStatus::WaitingApproval);
 
     let root_tool_results =
@@ -1437,6 +1278,16 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     let parsed_wait: WaitResult =
         serde_json::from_value(root_tool_results[0].1.clone()).expect("WaitResult JSON");
     assert_eq!(parsed_wait.status, WaitOutcomeStatus::Recovered);
+    assert!(matches!(
+        restored
+            .inspect_thread(&root)
+            .unwrap()
+            .last_run_outcome,
+        Some(RunOutcome::Interrupted {
+            reason,
+            side_effect_status: SideEffectStatus::None,
+        }) if reason == "interrupted during runtime recovery (wait recovered)"
+    ));
 
     // Verify Compaction recovery: invalidated, queued prompts settled terminally, ChildNotice retained!
     assert_eq!(
@@ -1469,7 +1320,7 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
             .pending_child_notices
             .len(),
         1,
-        "pending ChildNotices MUST be retained across interrupted Compaction restore"
+        "pending ChildNotices MUST be retained across interrupted Compaction recovery"
     );
 
     // Late stale-incarnation CompactionOperationResult must be ignored cleanly!
@@ -1486,7 +1337,7 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     // Also send a new Prompt on c_compact to verify the retained ChildNotice is delivered!
     restored
         .ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-            CommandId::new("cmd-cc-after-restore"),
+            CommandId::new("cmd-cc-after-recover"),
             c_compact.clone(),
             "next prompt",
         )))
@@ -1514,68 +1365,17 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
         "retained ChildNotice must be delivered in next RunModel"
     );
 
-    // Verify disk orphan DeleteThread emitted + retry on transient error + clean completion!
-    let del_op = restore_out
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::DeleteThread(d) if d.thread_id == disk_orphan => Some(d.clone()),
-            _ => None,
-        })
-        .expect("DeleteThread emitted for unattached disk orphan");
-    assert!(restored.snapshot().known_thread_ids.contains(&disk_orphan));
-    // Transient error -> schedules retry backoff in next_wakeup (default initial 100ms -> 530 + 100 = 630ms)
-    // -> succeeds on retry.
-    restored
-        .ingest_result(OperationResult::delete_thread_err(
-            del_op.runtime_incarnation,
-            del_op.operation_id,
-            disk_orphan.clone(),
-            OperationError::storage(StorageFailureKind::Transient, "busy").with_retry_after_ms(50),
-        ))
-        .expect("del transient");
-    let s_retry_wait = restored
-        .step(LogicalTime::from_millis(530))
-        .expect("retry wait");
-    assert_eq!(
-        s_retry_wait.next_wakeup,
-        Some(LogicalTime::from_millis(630))
-    );
-    let s_retry_emit = restored
-        .step(LogicalTime::from_millis(630))
-        .expect("retry emit");
-    let del_op2 = s_retry_emit
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::DeleteThread(d) if d.thread_id == disk_orphan => Some(d.clone()),
-            _ => None,
-        })
-        .expect("retry DeleteThread");
-    restored
-        .ingest_result(OperationResult::delete_thread_ok(
-            del_op2.runtime_incarnation,
-            del_op2.operation_id,
-            disk_orphan.clone(),
-        ))
-        .expect("del ok");
-    restored.step(LogicalTime::from_millis(640)).expect("done");
-    assert!(restored.snapshot().pending_orphan_deletions.is_empty());
-
     // Also verify RuntimeCommand::Wait (non-tool wait) recovery -> WaitCompleted(Recovered) -> Idle!
-    let w_cfg = RuntimeConfig::new(SessionId::new("sess-wait-cmd-restore"));
+    let w_cfg = RuntimeConfig::new(SessionId::new("sess-wait-cmd-recover"));
     let mut wrt = Runtime::new(w_cfg.clone(), LogicalTime::from_millis(0)).expect("wrt");
-    wrt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("root");
-    let mut cspec = AttachThreadSpec::new(c_dur_active.clone(), PersistenceMode::Durable);
+    wrt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("root");
+    let mut cspec = AttachThreadSpec::new(c_model_active.clone());
     cspec.parent_thread_id = Some(root.clone());
     wrt.attach_thread(cspec).expect("child");
     wrt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p-c"),
-        c_dur_active.clone(),
+        c_model_active.clone(),
         "run",
     )))
     .expect("p-c");
@@ -1583,20 +1383,20 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     wrt.ingest_command(RuntimeCommand::Wait(WaitCommand {
         command_id: CommandId::new("cmd-wait-standalone"),
         thread_id: root.clone(),
-        targets: vec![c_dur_active.clone()],
+        targets: vec![c_model_active.clone()],
         mode: WaitMode::All,
         timeout_ms: Some(10_000),
     }))
     .expect("wait cmd");
     wrt.step(LogicalTime::from_millis(20)).expect("s");
-    let (w_restored, w_out) = Runtime::restore(
+    let (w_restored, w_out) = Runtime::recover(
         w_cfg,
-        wrt.snapshot(),
+        wrt.checkpoint(),
         collect_transcripts(&wrt),
         LogicalTime::from_millis(30),
         RestorePolicy::PreserveValidApprovals,
     )
-    .expect("restore wait cmd");
+    .expect("recover wait cmd");
     assert_eq!(
         w_restored.inspect_thread(&root).unwrap().status,
         ThreadStatus::Idle
@@ -1614,16 +1414,27 @@ fn multi_agent_compaction_and_disk_orphan_restore_invariants() {
     }));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CrashPoint {
-    Point1WalToolStartedBeforeResult,
-    Point2AssistantResponseBeforeTurnEnd,
-    Point3CommandCommittedBeforeRunModel,
-    Point4CommitBatchMidTransactionRollback,
-    Point5CreateOrForkPersistedBeforeParentUpdate,
-    Point5bPendingCreateInCheckpoint,
-    Point6WalApprovalRequestedBeforeResolve,
-    Point7ResolveApprovalApproveWalToolStartedBeforeResult,
+    /// Crash while the thread is `Idle` after a fully settled turn.
+    IdleSettledTurn,
+    /// Crash with an in-flight `RunModel`.
+    AwaitingModel,
+    /// Crash with an in-flight `AuthorizeTool`.
+    AwaitingAuthorize,
+    /// Crash with an in-flight `RunTool`.
+    RunningTool,
+    /// Crash while the thread is purely quiescent in `WaitingApproval`.
+    QuiescentWaitingApproval,
+    /// Crash while the thread is `WaitingAgents` behind a `wait_agents` tool call.
+    WaitingAgentsToolCall,
+    /// Crash while the thread is `Compacting` with prompts queued on the compaction.
+    Compacting,
+    /// Crash while the thread is `Closed` with prompts still queued on it. The live close
+    /// workflow settles queued prompts in the same step, so this checkpoint pins the recovery
+    /// contract for a crash between a host commit of the close and that settlement: the queued
+    /// prompt must settle explicitly instead of being dropped.
+    ClosedWithQueuedPrompts,
 }
 
 struct CrashPointCase {
@@ -1633,92 +1444,82 @@ struct CrashPointCase {
     expected_root_status: ThreadStatus,
     expected_side_effect: Option<SideEffectStatus>,
     expect_reemitted_approval: bool,
-    expect_delete_orphan: bool,
 }
 
 #[test]
-fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
+fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
     let cases = [
         CrashPointCase {
-            point: CrashPoint::Point1WalToolStartedBeforeResult,
-            name: "point_1_wal_tool_started_before_tool_result",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
-            expected_root_status: ThreadStatus::Errored,
-            expected_side_effect: Some(SideEffectStatus::Unknown),
-            expect_reemitted_approval: false,
-            expect_delete_orphan: false,
-        },
-        CrashPointCase {
-            point: CrashPoint::Point2AssistantResponseBeforeTurnEnd,
-            name: "point_2_assistant_response_before_turn_end",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
-            expected_root_status: ThreadStatus::Errored,
-            expected_side_effect: Some(SideEffectStatus::None),
-            expect_reemitted_approval: false,
-            expect_delete_orphan: false,
-        },
-        CrashPointCase {
-            point: CrashPoint::Point3CommandCommittedBeforeRunModel,
-            name: "point_3_command_committed_before_run_model",
-            restore_policy: RestorePolicy::PreserveValidApprovals,
-            expected_root_status: ThreadStatus::Errored,
-            expected_side_effect: Some(SideEffectStatus::None),
-            expect_reemitted_approval: false,
-            expect_delete_orphan: false,
-        },
-        CrashPointCase {
-            point: CrashPoint::Point4CommitBatchMidTransactionRollback,
-            name: "point_4_commit_batch_mid_tx_rollback",
+            point: CrashPoint::IdleSettledTurn,
+            name: "idle_settled_turn_preserved",
             restore_policy: RestorePolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Idle,
             expected_side_effect: None,
             expect_reemitted_approval: false,
-            expect_delete_orphan: false,
         },
         CrashPointCase {
-            point: CrashPoint::Point5CreateOrForkPersistedBeforeParentUpdate,
-            name: "point_5_create_fork_persisted_before_parent_update",
+            point: CrashPoint::AwaitingModel,
+            name: "awaiting_model_interrupted_none",
             restore_policy: RestorePolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
-            expect_delete_orphan: true,
         },
         CrashPointCase {
-            point: CrashPoint::Point5bPendingCreateInCheckpoint,
-            name: "point_5b_pending_create_in_checkpoint",
+            point: CrashPoint::AwaitingAuthorize,
+            name: "awaiting_authorize_interrupted_none",
+            restore_policy: RestorePolicy::PreserveValidApprovals,
+            expected_root_status: ThreadStatus::Errored,
+            expected_side_effect: Some(SideEffectStatus::None),
+            expect_reemitted_approval: false,
+        },
+        CrashPointCase {
+            point: CrashPoint::RunningTool,
+            name: "running_tool_interrupted_unknown",
             restore_policy: RestorePolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::Unknown),
             expect_reemitted_approval: false,
-            expect_delete_orphan: true,
         },
         CrashPointCase {
-            point: CrashPoint::Point6WalApprovalRequestedBeforeResolve,
-            name: "point_6_wal_approval_requested_before_resolve_preserve",
+            point: CrashPoint::QuiescentWaitingApproval,
+            name: "quiescent_waiting_approval_preserved",
             restore_policy: RestorePolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::WaitingApproval,
             expected_side_effect: None,
             expect_reemitted_approval: true,
-            expect_delete_orphan: false,
         },
         CrashPointCase {
-            point: CrashPoint::Point6WalApprovalRequestedBeforeResolve,
-            name: "point_6b_wal_approval_requested_before_resolve_expire_policy",
+            point: CrashPoint::QuiescentWaitingApproval,
+            name: "quiescent_waiting_approval_expire_policy",
             restore_policy: RestorePolicy::ExpireApprovals,
             expected_root_status: ThreadStatus::Errored,
             expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
-            expect_delete_orphan: false,
         },
         CrashPointCase {
-            point: CrashPoint::Point7ResolveApprovalApproveWalToolStartedBeforeResult,
-            name: "point_7_resolve_approve_wal_tool_started_before_result",
+            point: CrashPoint::WaitingAgentsToolCall,
+            name: "waiting_agents_tool_call_recovered",
             restore_policy: RestorePolicy::PreserveValidApprovals,
             expected_root_status: ThreadStatus::Errored,
-            expected_side_effect: Some(SideEffectStatus::Unknown),
+            expected_side_effect: Some(SideEffectStatus::None),
             expect_reemitted_approval: false,
-            expect_delete_orphan: false,
+        },
+        CrashPointCase {
+            point: CrashPoint::Compacting,
+            name: "compacting_fails_and_settles_queued_prompts",
+            restore_policy: RestorePolicy::PreserveValidApprovals,
+            expected_root_status: ThreadStatus::Errored,
+            expected_side_effect: None,
+            expect_reemitted_approval: false,
+        },
+        CrashPointCase {
+            point: CrashPoint::ClosedWithQueuedPrompts,
+            name: "closed_with_queued_prompts_settled_explicitly",
+            restore_policy: RestorePolicy::PreserveValidApprovals,
+            expected_root_status: ThreadStatus::Closed,
+            expected_side_effect: None,
+            expect_reemitted_approval: false,
         },
     ];
 
@@ -1727,21 +1528,80 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
         config.enable_collab_tools = true;
         config.tools = vec![seq_write_tool("edit_file")];
         config.default_approval_timeout_ms = Some(60_000);
+        config.compaction_policy.keep_recent_messages = 1;
 
         let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(10)).expect("rt");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Durable,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
-        let mut disk = SimulatedDisk::default();
         let mut stale_results: Vec<OperationResult> = Vec::new();
         let mut stale_approval_cmd: Option<ResolveApprovalCommand> = None;
+        let mut checkpoint: Option<CoreCheckpoint> = None;
 
         match case.point {
-            CrashPoint::Point1WalToolStartedBeforeResult => {
+            CrashPoint::IdleSettledTurn => {
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("p1"),
+                    root.clone(),
+                    "turn 1",
+                )))
+                .unwrap();
+                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
+                let m1 = find_model(&s1.operations, &root).unwrap();
+                rt.ingest_result(OperationResult::model_ok(
+                    m1.runtime_incarnation,
+                    m1.operation_id,
+                    root.clone(),
+                    m1.run_id,
+                    m1.step_id,
+                    m1.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "turn 1 settled",
+                    )),
+                ))
+                .unwrap();
+                rt.step(LogicalTime::from_millis(30)).unwrap();
+                stale_results.push(OperationResult::model_ok(
+                    m1.runtime_incarnation,
+                    m1.operation_id,
+                    root.clone(),
+                    m1.run_id,
+                    m1.step_id,
+                    m1.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "late duplicate",
+                    )),
+                ));
+            }
+            CrashPoint::AwaitingModel => {
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("p1"),
+                    root.clone(),
+                    "start work",
+                )))
+                .unwrap();
+                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
+                let m1 = find_model(&s1.operations, &root).unwrap();
+                stale_results.push(OperationResult::model_ok(
+                    m1.runtime_incarnation,
+                    m1.operation_id,
+                    root.clone(),
+                    m1.run_id,
+                    m1.step_id,
+                    m1.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "late response",
+                    )),
+                ));
+            }
+            CrashPoint::AwaitingAuthorize => {
                 rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
                     CommandId::new("p1"),
                     root.clone(),
@@ -1750,15 +1610,6 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                 .unwrap();
                 let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
                 let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id.clone(),
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
                 rt.ingest_result(OperationResult::model_ok(
                     m1.runtime_incarnation,
                     m1.operation_id,
@@ -1777,98 +1628,6 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                 .unwrap();
                 let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
                 let a1 = find_auths(&s2.operations, &root).remove(0);
-                let p2 = find_persist(&s2.operations).unwrap();
-                disk.commit(&p2);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p2.runtime_incarnation,
-                    p2.operation_id,
-                    p2.thread_id,
-                    p2.batch.checkpoint_id,
-                ))
-                .unwrap();
-                rt.ingest_result(OperationResult::authorize_tool_ok(
-                    a1.runtime_incarnation,
-                    a1.operation_id,
-                    root.clone(),
-                    a1.run_id,
-                    a1.step_id,
-                    a1.call_id,
-                    ToolAuthorizationDecision::allow(json!({"path": "lib.rs"})).unwrap(),
-                ))
-                .unwrap();
-                let s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-                let p3 = find_persist(&s3.operations).expect("WAL ToolStarted");
-                disk.commit(&p3);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p3.runtime_incarnation,
-                    p3.operation_id,
-                    p3.thread_id.clone(),
-                    p3.batch.checkpoint_id,
-                ))
-                .unwrap();
-                let s4 = rt.step(LogicalTime::from_millis(50)).unwrap();
-                let t1 = find_run_tools(&s4.operations, &root).remove(0);
-                stale_results.push(OperationResult::tool_ok(
-                    t1.runtime_incarnation,
-                    t1.operation_id,
-                    root.clone(),
-                    t1.run_id,
-                    t1.step_id,
-                    t1.call_id,
-                    json!({"written": true}),
-                ));
-                stale_results.push(OperationResult::persist_ok(
-                    p3.runtime_incarnation,
-                    p3.operation_id,
-                    p3.thread_id,
-                    p3.batch.checkpoint_id,
-                ));
-            }
-            CrashPoint::Point2AssistantResponseBeforeTurnEnd => {
-                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                    CommandId::new("p1"),
-                    root.clone(),
-                    "analyze then edit",
-                )))
-                .unwrap();
-                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
-                let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
-                // Queue a FollowUp OR return tool_calls -> assistant response persisted before turn ends.
-                rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
-                    CommandId::new("fu-1"),
-                    root.clone(),
-                    "and summarize",
-                )))
-                .unwrap();
-                rt.ingest_result(OperationResult::model_ok(
-                    m1.runtime_incarnation,
-                    m1.operation_id,
-                    root.clone(),
-                    m1.run_id,
-                    m1.step_id,
-                    m1.attempt,
-                    false,
-                    assistant_tool_calls(vec![ToolCall {
-                        call_id: ToolCallId::new("c-auth-only"),
-                        name: "edit_file".to_string(),
-                        arguments: json!({"path": "a.rs"}),
-                        extra: BTreeMap::new(),
-                    }]),
-                ))
-                .unwrap();
-                let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-                let a1 = find_auths(&s2.operations, &root).remove(0);
-                let p2 = find_persist(&s2.operations).expect("assistant response committed");
-                disk.commit(&p2);
                 stale_results.push(OperationResult::authorize_tool_ok(
                     a1.runtime_incarnation,
                     a1.operation_id,
@@ -1876,7 +1635,7 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                     a1.run_id,
                     a1.step_id,
                     a1.call_id,
-                    ToolAuthorizationDecision::allow(json!({"path": "a.rs"})).unwrap(),
+                    ToolAuthorizationDecision::allow(json!({"path": "lib.rs"})).unwrap(),
                 ));
                 stale_results.push(OperationResult::model_ok(
                     m1.runtime_incarnation,
@@ -1892,126 +1651,15 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                     )),
                 ));
             }
-            CrashPoint::Point3CommandCommittedBeforeRunModel => {
+            CrashPoint::RunningTool => {
                 rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
                     CommandId::new("p1"),
                     root.clone(),
-                    "start work",
+                    "edit file",
                 )))
                 .unwrap();
                 let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
                 let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).expect("prompt committed");
-                disk.commit(&p1);
-                stale_results.push(OperationResult::model_ok(
-                    m1.runtime_incarnation,
-                    m1.operation_id,
-                    root.clone(),
-                    m1.run_id,
-                    m1.step_id,
-                    m1.attempt,
-                    false,
-                    ModelResponse::from_message(CanonicalMessage::text(
-                        MessageRole::Assistant,
-                        "late response",
-                    )),
-                ));
-                stale_results.push(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ));
-            }
-            CrashPoint::Point4CommitBatchMidTransactionRollback => {
-                // Commit Checkpoint 1 cleanly (Idle settled turn).
-                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                    CommandId::new("p1"),
-                    root.clone(),
-                    "turn 1",
-                )))
-                .unwrap();
-                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
-                let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
-                rt.ingest_result(OperationResult::model_ok(
-                    m1.runtime_incarnation,
-                    m1.operation_id,
-                    root.clone(),
-                    m1.run_id,
-                    m1.step_id,
-                    m1.attempt,
-                    false,
-                    ModelResponse::from_message(CanonicalMessage::text(
-                        MessageRole::Assistant,
-                        "turn 1 settled",
-                    )),
-                ))
-                .unwrap();
-                let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-                let p2 = find_persist(&s2.operations).unwrap();
-                disk.commit(&p2);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p2.runtime_incarnation,
-                    p2.operation_id,
-                    p2.thread_id,
-                    p2.batch.checkpoint_id,
-                ))
-                .unwrap();
-
-                // Start turn 2 -> CommitBatch rolls back mid-transaction (NEVER commits to disk!).
-                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                    CommandId::new("p2-rolled-back"),
-                    root.clone(),
-                    "turn 2 rolled back",
-                )))
-                .unwrap();
-                let s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-                let p3_rolled_back = find_persist(&s3.operations).unwrap();
-                let m2 = find_model(&s3.operations, &root).unwrap();
-                // Do NOT call disk.commit(&p3_rolled_back) -> disk atomically stays at p2!
-                stale_results.push(OperationResult::persist_ok(
-                    p3_rolled_back.runtime_incarnation,
-                    p3_rolled_back.operation_id,
-                    p3_rolled_back.thread_id,
-                    p3_rolled_back.batch.checkpoint_id,
-                ));
-                stale_results.push(OperationResult::model_ok(
-                    m2.runtime_incarnation,
-                    m2.operation_id,
-                    root.clone(),
-                    m2.run_id,
-                    m2.step_id,
-                    m2.attempt,
-                    false,
-                    ModelResponse::from_message(CanonicalMessage::text(
-                        MessageRole::Assistant,
-                        "rolled back model",
-                    )),
-                ));
-            }
-            CrashPoint::Point5CreateOrForkPersistedBeforeParentUpdate => {
-                // Start turn 1 and immediately return `spawn_agent(fork, durable)` BEFORE p1 is
-                // acknowledged so parent hits the WAL barrier (`AwaitingWalForFork`) in s2, commits
-                // p2 atomically, then emits `ForkThread` in s3. `ForkThread` lands on disk BEFORE
-                // parent's next CommitBatch updates checkpoint!
-                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                    CommandId::new("p1"),
-                    root.clone(),
-                    "seed before fork",
-                )))
-                .unwrap();
-                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
-                let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
                 rt.ingest_result(OperationResult::model_ok(
                     m1.runtime_incarnation,
                     m1.operation_id,
@@ -2021,116 +1669,38 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                     m1.attempt,
                     false,
                     assistant_tool_calls(vec![ToolCall {
-                        call_id: ToolCallId::new("c-fork"),
-                        name: TOOL_SPAWN_AGENT.to_string(),
-                        arguments: json!({"mode": "fork", "persistence_mode": "durable"}),
+                        call_id: ToolCallId::new("c-edit"),
+                        name: "edit_file".to_string(),
+                        arguments: json!({"path": "lib.rs"}),
                         extra: BTreeMap::new(),
                     }]),
                 ))
                 .unwrap();
-                // Still before p1 ack -> hits AwaitingWalForFork.
                 let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-                assert!(
-                    !s2.operations
-                        .iter()
-                        .any(|op| matches!(op, Operation::ForkThread(_))),
-                    "ForkThread must wait for WAL commit before dispatching"
-                );
-                // Ack p1 (now persisted_watermark == EntryId(1) == safe fork seed!) and step ->
-                // emits ForkThread AND commits p2 (with assistant entry + PendingChildCreate)!
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
+                let a1 = find_auths(&s2.operations, &root).remove(0);
+                rt.ingest_result(OperationResult::authorize_tool_ok(
+                    a1.runtime_incarnation,
+                    a1.operation_id,
+                    root.clone(),
+                    a1.run_id,
+                    a1.step_id,
+                    a1.call_id,
+                    ToolAuthorizationDecision::allow(json!({"path": "lib.rs"})).unwrap(),
                 ))
                 .unwrap();
                 let s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-                let fork_op = s3
-                    .operations
-                    .iter()
-                    .find_map(|op| match op {
-                        Operation::ForkThread(f) => Some(f.clone()),
-                        _ => None,
-                    })
-                    .expect("ForkThread op");
-                // Crash AFTER ForkThread landed on disk, BEFORE parent's p3 checkpoint update!
-                // Wait: disk has p1 (before child existed in checkpoint) PLUS the disk orphan child,
-                // OR p2 (before parent got fork_thread_ok). Here p2 commits parent's assistant message
-                // with `PendingChildCreate` — let's test BOTH:
-                // 1) Disk checkpoint BEFORE child was recorded in checkpoint (`disk.checkpoint` = p1,
-                //    `disk.disk_orphans` = [fork_op.thread_id]) -> disk orphan DeleteThread emitted!
-                // 2) For this matrix row we also keep `p2` uncommitted to test classic Crash Point 5
-                //    ("CreateThread/ForkThread persisted before parent checkpoint updated")!
-                // Note: with p1 on disk (root in AwaitModel), root's side effect is None while
-                // disk orphan cleanup emits DeleteThread!
-                disk.record_orphan_thread(fork_op.thread_id.clone());
-                stale_results.push(OperationResult::fork_thread_ok(
-                    fork_op.runtime_incarnation,
-                    fork_op.operation_id,
-                    fork_op.thread_id.clone(),
-                ));
-                stale_results.push(OperationResult::create_thread_ok(
-                    RuntimeIncarnation(1),
-                    OperationId(999),
-                    fork_op.thread_id,
+                let t1 = find_run_tools(&s3.operations, &root).remove(0);
+                stale_results.push(OperationResult::tool_ok(
+                    t1.runtime_incarnation,
+                    t1.operation_id,
+                    root.clone(),
+                    t1.run_id,
+                    t1.step_id,
+                    t1.call_id,
+                    json!({"written": true}),
                 ));
             }
-            CrashPoint::Point5bPendingCreateInCheckpoint => {
-                // Durable parent spawns a Fresh durable child -> CreateThread is in flight AND
-                // parent's CommitBatch commits with child in PendingCreate + parent PendingChildCreate!
-                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                    CommandId::new("p1"),
-                    root.clone(),
-                    "spawn durable fresh child",
-                )))
-                .unwrap();
-                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
-                let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
-                rt.ingest_result(OperationResult::model_ok(
-                    m1.runtime_incarnation,
-                    m1.operation_id,
-                    root.clone(),
-                    m1.run_id,
-                    m1.step_id,
-                    m1.attempt,
-                    false,
-                    assistant_tool_calls(vec![ToolCall {
-                        call_id: ToolCallId::new("c-create"),
-                        name: TOOL_SPAWN_AGENT.to_string(),
-                        arguments: json!({"mode": "fresh", "persistence_mode": "durable"}),
-                        extra: BTreeMap::new(),
-                    }]),
-                ))
-                .unwrap();
-                let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-                let create_op = s2
-                    .operations
-                    .iter()
-                    .find_map(|op| match op {
-                        Operation::CreateThread(c) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .expect("CreateThread op");
-                let p2 = find_persist(&s2.operations).expect("p2 with PendingCreate");
-                disk.commit(&p2);
-                stale_results.push(OperationResult::create_thread_ok(
-                    create_op.runtime_incarnation,
-                    create_op.operation_id,
-                    create_op.thread_id,
-                ));
-            }
-            CrashPoint::Point6WalApprovalRequestedBeforeResolve => {
+            CrashPoint::QuiescentWaitingApproval => {
                 rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
                     CommandId::new("p1"),
                     root.clone(),
@@ -2139,15 +1709,6 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                 .unwrap();
                 let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
                 let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
                 rt.ingest_result(OperationResult::model_ok(
                     m1.runtime_incarnation,
                     m1.operation_id,
@@ -2157,7 +1718,7 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                     m1.attempt,
                     false,
                     assistant_tool_calls(vec![ToolCall {
-                        call_id: ToolCallId::new("c-appr-6"),
+                        call_id: ToolCallId::new("c-appr"),
                         name: "edit_file".to_string(),
                         arguments: json!({"path": "main.rs"}),
                         extra: BTreeMap::new(),
@@ -2166,18 +1727,9 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                 .unwrap();
                 let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
                 let a1 = find_auths(&s2.operations, &root).remove(0);
-                let p2 = find_persist(&s2.operations).unwrap();
-                disk.commit(&p2);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p2.runtime_incarnation,
-                    p2.operation_id,
-                    p2.thread_id,
-                    p2.batch.checkpoint_id,
-                ))
-                .unwrap();
                 let dec = ToolAuthorizationDecision::require_approval(
                     json!({"path": "main.rs"}),
-                    "pol-6",
+                    "pol-matrix",
                 )
                 .unwrap()
                 .with_approval_timeout_ms(60_000);
@@ -2198,53 +1750,118 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                 ))
                 .unwrap();
                 let s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-                let p3 = find_persist(&s3.operations).expect("WAL ApprovalRequested");
-                disk.commit(&p3);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p3.runtime_incarnation,
-                    p3.operation_id,
-                    p3.thread_id.clone(),
-                    p3.batch.checkpoint_id,
-                ))
-                .unwrap();
-                let s4 = rt.step(LogicalTime::from_millis(50)).unwrap();
-                let appr_op = find_approvals(&s4.operations, &root).remove(0);
+                let appr_op = find_approvals(&s3.operations, &root).remove(0);
+                assert_eq!(
+                    rt.inspect_thread(&root).unwrap().status,
+                    ThreadStatus::WaitingApproval
+                );
                 stale_approval_cmd = Some(ResolveApprovalCommand {
-                    command_id: CommandId::new("stale-resolve-6"),
+                    command_id: CommandId::new("stale-resolve"),
                     thread_id: root.clone(),
                     runtime_incarnation: RuntimeIncarnation(1),
                     operation_id: appr_op.operation_id,
                     call_id: appr_op.call_id,
                     args_hash: hash,
-                    policy_version: "pol-6".to_string(),
+                    policy_version: "pol-matrix".to_string(),
                     decision: ApprovalDecision::Approve,
                     reason: None,
                 });
-                stale_results.push(OperationResult::persist_ok(
-                    p3.runtime_incarnation,
-                    p3.operation_id,
-                    p3.thread_id,
-                    p3.batch.checkpoint_id,
+                stale_results.push(OperationResult::model_ok(
+                    m1.runtime_incarnation,
+                    m1.operation_id,
+                    root.clone(),
+                    m1.run_id,
+                    m1.step_id,
+                    m1.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "dup",
+                    )),
                 ));
             }
-            CrashPoint::Point7ResolveApprovalApproveWalToolStartedBeforeResult => {
+            CrashPoint::WaitingAgentsToolCall => {
+                let child = ThreadId::new("root/child");
+                let mut cspec = AttachThreadSpec::new(child.clone());
+                cspec.parent_thread_id = Some(root.clone());
+                rt.attach_thread(cspec).unwrap();
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("p-child"),
+                    child.clone(),
+                    "run",
+                )))
+                .unwrap();
+                let s_child = rt.step(LogicalTime::from_millis(15)).unwrap();
+                let m_child = find_model(&s_child.operations, &child).unwrap();
                 rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
                     CommandId::new("p1"),
                     root.clone(),
-                    "approve then crash mid tool",
+                    "wait for child",
+                )))
+                .unwrap();
+                let s1 = rt.step(LogicalTime::from_millis(25)).unwrap();
+                let m_root = find_model(&s1.operations, &root).unwrap();
+                rt.ingest_result(OperationResult::model_ok(
+                    m_root.runtime_incarnation,
+                    m_root.operation_id,
+                    root.clone(),
+                    m_root.run_id,
+                    m_root.step_id,
+                    m_root.attempt,
+                    false,
+                    assistant_tool_calls(vec![ToolCall {
+                        call_id: ToolCallId::new("c-wait"),
+                        name: TOOL_WAIT_AGENTS.to_string(),
+                        arguments: json!({
+                            "targets": [child.as_str()],
+                            "mode": "all",
+                            "timeout_ms": 60_000
+                        }),
+                        extra: BTreeMap::new(),
+                    }]),
+                ))
+                .unwrap();
+                rt.step(LogicalTime::from_millis(35)).unwrap();
+                assert_eq!(
+                    rt.inspect_thread(&root).unwrap().status,
+                    ThreadStatus::WaitingAgents
+                );
+                stale_results.push(OperationResult::model_ok(
+                    m_root.runtime_incarnation,
+                    m_root.operation_id,
+                    root.clone(),
+                    m_root.run_id,
+                    m_root.step_id,
+                    m_root.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "dup",
+                    )),
+                ));
+                stale_results.push(OperationResult::model_ok(
+                    m_child.runtime_incarnation,
+                    m_child.operation_id,
+                    child.clone(),
+                    m_child.run_id,
+                    m_child.step_id,
+                    m_child.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "late child",
+                    )),
+                ));
+            }
+            CrashPoint::Compacting => {
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("p1"),
+                    root.clone(),
+                    "seed history",
                 )))
                 .unwrap();
                 let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
                 let m1 = find_model(&s1.operations, &root).unwrap();
-                let p1 = find_persist(&s1.operations).unwrap();
-                disk.commit(&p1);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p1.runtime_incarnation,
-                    p1.operation_id,
-                    p1.thread_id,
-                    p1.batch.checkpoint_id,
-                ))
-                .unwrap();
                 rt.ingest_result(OperationResult::model_ok(
                     m1.runtime_incarnation,
                     m1.operation_id,
@@ -2253,111 +1870,118 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
                     m1.step_id,
                     m1.attempt,
                     false,
-                    assistant_tool_calls(vec![ToolCall {
-                        call_id: ToolCallId::new("c-appr-7"),
-                        name: "edit_file".to_string(),
-                        arguments: json!({"path": "danger.rs"}),
-                        extra: BTreeMap::new(),
-                    }]),
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "seeded",
+                    )),
                 ))
+                .unwrap();
+                rt.step(LogicalTime::from_millis(30)).unwrap();
+                rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
+                    command_id: CommandId::new("cmd-compact-start"),
+                    thread_id: root.clone(),
+                }))
+                .unwrap();
+                let s_comp = rt.step(LogicalTime::from_millis(40)).unwrap();
+                let comp_op = s_comp
+                    .operations
+                    .iter()
+                    .find_map(|op| match op {
+                        Operation::CompactContext(c) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .expect("CompactContext op");
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("cmd-queued-p1"),
+                    root.clone(),
+                    "queued prompt 1",
+                )))
+                .unwrap();
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("cmd-queued-p2"),
+                    root.clone(),
+                    "queued prompt 2",
+                )))
+                .unwrap();
+                rt.step(LogicalTime::from_millis(50)).unwrap();
+                stale_results.push(OperationResult::compaction_ok(
+                    RuntimeIncarnation(1),
+                    comp_op.operation_id,
+                    root.clone(),
+                    comp_op.source_leaf_id,
+                    comp_op.context_hash,
+                    CompactionSummary::from_text("stale summary from dead process"),
+                ));
+            }
+            CrashPoint::ClosedWithQueuedPrompts => {
+                rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                    CommandId::new("p1"),
+                    root.clone(),
+                    "long running turn",
+                )))
+                .unwrap();
+                let s1 = rt.step(LogicalTime::from_millis(20)).unwrap();
+                let m1 = find_model(&s1.operations, &root).unwrap();
+                rt.ingest_command(RuntimeCommand::CloseThread(CloseThreadCommand {
+                    command_id: CommandId::new("cmd-close"),
+                    thread_id: root.clone(),
+                }))
                 .unwrap();
                 let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-                let a1 = find_auths(&s2.operations, &root).remove(0);
-                let p2 = find_persist(&s2.operations).unwrap();
-                disk.commit(&p2);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p2.runtime_incarnation,
-                    p2.operation_id,
-                    p2.thread_id,
-                    p2.batch.checkpoint_id,
-                ))
-                .unwrap();
-                let dec = ToolAuthorizationDecision::require_approval(
-                    json!({"path": "danger.rs"}),
-                    "pol-7",
-                )
-                .unwrap()
-                .with_approval_timeout_ms(60_000);
-                rt.ingest_result(OperationResult::authorize_tool_ok(
-                    a1.runtime_incarnation,
-                    a1.operation_id,
+                assert_eq!(
+                    rt.inspect_thread(&root).unwrap().status,
+                    ThreadStatus::Closed
+                );
+                assert!(
+                    s2.events
+                        .iter()
+                        .any(|ev| matches!(ev.payload, RuntimeEventPayload::ThreadClosed)),
+                    "live close must land the thread in Closed inside the same step"
+                );
+                // The live close already settled its queued prompt; re-queue one prompt
+                // directly in the checkpoint so the recovery contract for a Closed thread with
+                // unsettled queued prompts stays pinned (explicit settlement, never a drop).
+                let mut cp = rt.checkpoint();
+                for t in &mut cp.threads {
+                    if t.thread_id == root {
+                        t.queued_prompts.push(PromptCommand::text(
+                            CommandId::new("cmd-queued-at-close"),
+                            root.clone(),
+                            "unsettled at crash",
+                        ));
+                    }
+                }
+                checkpoint = Some(cp);
+                stale_results.push(OperationResult::model_ok(
+                    m1.runtime_incarnation,
+                    m1.operation_id,
                     root.clone(),
-                    a1.run_id,
-                    a1.step_id,
-                    a1.call_id,
-                    dec,
-                ))
-                .unwrap();
-                let s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-                let p3 = find_persist(&s3.operations).unwrap();
-                disk.commit(&p3);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p3.runtime_incarnation,
-                    p3.operation_id,
-                    p3.thread_id,
-                    p3.batch.checkpoint_id,
-                ))
-                .unwrap();
-                let s4 = rt.step(LogicalTime::from_millis(50)).unwrap();
-                let appr_op = find_approvals(&s4.operations, &root).remove(0);
-
-                // User approves -> WAL commits ApprovalResolved(Approved) + ToolStarted!
-                let resolve_cmd = ResolveApprovalCommand {
-                    command_id: CommandId::new("cmd-approve-7"),
-                    thread_id: root.clone(),
-                    runtime_incarnation: appr_op.runtime_incarnation,
-                    operation_id: appr_op.operation_id,
-                    call_id: appr_op.call_id.clone(),
-                    args_hash: appr_op.args_hash.clone(),
-                    policy_version: appr_op.policy_version.clone(),
-                    decision: ApprovalDecision::Approve,
-                    reason: None,
-                };
-                stale_approval_cmd = Some(resolve_cmd.clone());
-                rt.ingest_command(RuntimeCommand::ResolveApproval(resolve_cmd))
-                    .unwrap();
-                let s5 = rt.step(LogicalTime::from_millis(60)).unwrap();
-                let p5 = find_persist(&s5.operations).expect("WAL ApprovalResolved + ToolStarted");
-                disk.commit(&p5);
-                rt.ingest_result(OperationResult::persist_ok(
-                    p5.runtime_incarnation,
-                    p5.operation_id,
-                    p5.thread_id.clone(),
-                    p5.batch.checkpoint_id,
-                ))
-                .unwrap();
-                let s6 = rt.step(LogicalTime::from_millis(70)).unwrap();
-                let t7 = find_run_tools(&s6.operations, &root).remove(0);
-                stale_results.push(OperationResult::tool_ok(
-                    t7.runtime_incarnation,
-                    t7.operation_id,
-                    root.clone(),
-                    t7.run_id,
-                    t7.step_id,
-                    t7.call_id,
-                    json!({"mutated": true}),
-                ));
-                stale_results.push(OperationResult::persist_ok(
-                    p5.runtime_incarnation,
-                    p5.operation_id,
-                    p5.thread_id,
-                    p5.batch.checkpoint_id,
+                    m1.run_id,
+                    m1.step_id,
+                    m1.attempt,
+                    false,
+                    ModelResponse::from_message(CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "late after close",
+                    )),
                 ));
             }
         }
 
-        // --- Execute Restore for this Crash Point ---
-        let (mut restored, restore_out) = Runtime::restore_with_orphans(
+        // --- Execute Recover for this Crash Point ---
+        let checkpoint = checkpoint.unwrap_or_else(|| rt.checkpoint());
+        let active_entries = collect_transcripts(&rt);
+        let (mut restored, restore_out) = Runtime::recover(
             config,
-            disk.snapshot_roundtrip(),
-            disk.transcripts.clone(),
-            disk.disk_orphans.clone(),
+            checkpoint,
+            active_entries,
             LogicalTime::from_millis(200),
             case.restore_policy,
         )
-        .unwrap_or_else(|e| panic!("{}: restore failed: {e}", case.name));
+        .unwrap_or_else(|e| panic!("{}: recover failed: {e}", case.name));
 
         assert_zero_external_replay_ops(&restore_out.operations);
+        assert!(restore_out.state_changed, "{}", case.name);
         assert_eq!(
             restored.inspect_graph().runtime_incarnation,
             RuntimeIncarnation(2),
@@ -2388,41 +2012,180 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
             "{}",
             case.name
         );
-        assert_eq!(
-            restore_out
-                .operations
-                .iter()
-                .any(|op| matches!(op, Operation::DeleteThread(_))),
-            case.expect_delete_orphan,
-            "{}",
-            case.name
-        );
 
-        // Verify paired ToolResult invariants for tool-bearing crash points.
+        // Verify per-crash-point invariants.
         match case.point {
-            CrashPoint::Point1WalToolStartedBeforeResult
-            | CrashPoint::Point7ResolveApprovalApproveWalToolStartedBeforeResult => {
-                let tr = extract_tool_results(&root_view.transcript);
-                assert_eq!(tr.len(), 1, "{}", case.name);
-                assert_eq!(tr[0].3, "unknown", "{}", case.name);
-                assert_eq!(tr[0].4.as_deref(), Some("interrupted"), "{}", case.name);
-            }
-            CrashPoint::Point2AssistantResponseBeforeTurnEnd => {
-                let tr = extract_tool_results(&root_view.transcript);
-                assert_eq!(tr.len(), 1, "{}", case.name);
-                assert_eq!(tr[0].3, "none", "{}", case.name);
-                assert_eq!(tr[0].4.as_deref(), Some("interrupted"), "{}", case.name);
-            }
-            CrashPoint::Point4CommitBatchMidTransactionRollback => {
-                assert_eq!(root_view.entry_count, 2, "only turn 1 entries exist");
+            CrashPoint::IdleSettledTurn => {
+                assert_eq!(
+                    root_view.entry_count, 2,
+                    "{}: only turn 1 entries exist",
+                    case.name
+                );
                 assert_eq!(
                     root_view.last_run_outcome,
                     Some(RunOutcome::Settled {
                         final_entry_id: Some(EntryId(2)),
-                    })
+                    }),
+                    "{}",
+                    case.name
                 );
             }
-            _ => {}
+            CrashPoint::AwaitingModel => {
+                assert!(
+                    matches!(
+                        &root_view.last_run_outcome,
+                        Some(RunOutcome::Interrupted { reason, .. })
+                            if reason == "interrupted during runtime recovery"
+                    ),
+                    "{}",
+                    case.name
+                );
+                assert!(
+                    extract_tool_results(&root_view.transcript).is_empty(),
+                    "{}: no tool calls were in flight",
+                    case.name
+                );
+            }
+            CrashPoint::AwaitingAuthorize => {
+                let tr = extract_tool_results(&root_view.transcript);
+                assert_eq!(tr.len(), 1, "{}", case.name);
+                assert_eq!(tr[0].0, ToolCallId::new("c-edit"), "{}", case.name);
+                assert_eq!(tr[0].3, "none", "{}", case.name);
+                assert_eq!(tr[0].4.as_deref(), Some("interrupted"), "{}", case.name);
+            }
+            CrashPoint::RunningTool => {
+                let tr = extract_tool_results(&root_view.transcript);
+                assert_eq!(tr.len(), 1, "{}", case.name);
+                assert_eq!(tr[0].0, ToolCallId::new("c-edit"), "{}", case.name);
+                assert_eq!(tr[0].3, "unknown", "{}", case.name);
+                assert_eq!(tr[0].4.as_deref(), Some("interrupted"), "{}", case.name);
+            }
+            CrashPoint::QuiescentWaitingApproval => {
+                if case.restore_policy == RestorePolicy::PreserveValidApprovals {
+                    let appr = &find_approvals(&restore_out.operations, &root)[0];
+                    assert_eq!(
+                        appr.runtime_incarnation,
+                        RuntimeIncarnation(2),
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(appr.call_id, ToolCallId::new("c-appr"), "{}", case.name);
+                    assert_eq!(
+                        appr.approval_deadline,
+                        LogicalTime::from_millis(60_040),
+                        "{}: frozen approval deadline must be preserved verbatim",
+                        case.name
+                    );
+                    assert_eq!(root_view.pending_approvals.len(), 1, "{}", case.name);
+                } else {
+                    assert!(
+                        restore_out.events.iter().any(|ev| matches!(
+                            &ev.payload,
+                            RuntimeEventPayload::ApprovalResolved {
+                                outcome: ApprovalResolutionOutcome::Expired,
+                                ..
+                            }
+                        )),
+                        "{}",
+                        case.name
+                    );
+                    let tr = extract_tool_results(&root_view.transcript);
+                    assert_eq!(tr.len(), 1, "{}", case.name);
+                    assert_eq!(tr[0].3, "none", "{}", case.name);
+                    assert_eq!(
+                        tr[0].4.as_deref(),
+                        Some("approval_expired"),
+                        "{}",
+                        case.name
+                    );
+                }
+            }
+            CrashPoint::WaitingAgentsToolCall => {
+                let wait_ev = restore_out
+                    .events
+                    .iter()
+                    .find_map(|ev| match &ev.payload {
+                        RuntimeEventPayload::WaitCompleted { call_id, result }
+                            if ev.thread_id == root =>
+                        {
+                            Some((call_id.clone(), result.clone()))
+                        }
+                        _ => None,
+                    })
+                    .expect("WaitCompleted recovered event");
+                assert_eq!(wait_ev.0, Some(ToolCallId::new("c-wait")), "{}", case.name);
+                assert_eq!(
+                    wait_ev.1.status,
+                    WaitOutcomeStatus::Recovered,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    wait_ev.1.snapshots[0].status,
+                    ThreadStatus::Errored,
+                    "{}",
+                    case.name
+                );
+                let tr = extract_tool_results(&root_view.transcript);
+                assert_eq!(tr.len(), 1, "{}", case.name);
+                let parsed: WaitResult =
+                    serde_json::from_value(tr[0].1.clone()).expect("WaitResult JSON");
+                assert_eq!(parsed.status, WaitOutcomeStatus::Recovered, "{}", case.name);
+            }
+            CrashPoint::Compacting => {
+                assert!(
+                    matches!(
+                        &root_view.last_run_outcome,
+                        Some(RunOutcome::Failed { error }) if error.code == "compaction_failed"
+                    ),
+                    "{}",
+                    case.name
+                );
+                assert!(
+                    restore_out.events.iter().any(|ev| {
+                        ev.thread_id == root
+                            && matches!(ev.payload, RuntimeEventPayload::CompactionFailed { .. })
+                    }),
+                    "{}",
+                    case.name
+                );
+                for q_cmd in ["cmd-queued-p1", "cmd-queued-p2"] {
+                    assert!(
+                        restore_out.events.iter().any(|ev| {
+                            ev.thread_id == root
+                                && ev.command_id.as_ref().map(CommandId::as_str) == Some(q_cmd)
+                                && matches!(
+                                    &ev.payload,
+                                    RuntimeEventPayload::RunSettled {
+                                        outcome: RunOutcome::Failed { error }
+                                    } if error.code == "compaction_failed"
+                                )
+                        }),
+                        "{}: queued prompt `{q_cmd}` MUST reach explicit Failed(CompactionFailed) terminal outcome",
+                        case.name
+                    );
+                }
+            }
+            CrashPoint::ClosedWithQueuedPrompts => {
+                assert!(
+                    restore_out.events.iter().any(|ev| {
+                        ev.thread_id == root
+                            && ev.command_id.as_ref()
+                                == Some(&CommandId::new("cmd-queued-at-close"))
+                            && matches!(
+                                &ev.payload,
+                                RuntimeEventPayload::RunSettled {
+                                    outcome: RunOutcome::Interrupted {
+                                        reason,
+                                        side_effect_status: SideEffectStatus::None,
+                                    },
+                                } if reason == "thread closed during runtime recovery"
+                            )
+                    }),
+                    "{}: prompt queued on an already-closed thread must settle explicitly",
+                    case.name
+                );
+            }
         }
 
         // Verify ALL late results from prior RuntimeIncarnation(1) are fenced/ignored cleanly!
@@ -2442,7 +2205,7 @@ fn seven_point_table_driven_crash_recovery_matrix_and_stale_incarnation_fencing(
             .filter(|ev| {
                 ev.durability == DurabilityClass::Diagnostic
                     && matches!(
-                        ev.payload,
+                        &ev.payload,
                         RuntimeEventPayload::IgnoredOperationResult {
                             result_incarnation: RuntimeIncarnation(1),
                             reason: IgnoredResultReason::StaleIncarnation,
@@ -2484,12 +2247,8 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
 
         let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).expect("rt");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Durable,
-        ))
-        .expect("attach");
-        let mut disk = SimulatedDisk::default();
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p-a"),
@@ -2499,16 +2258,6 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         .expect("prompt");
         let s1 = rt.step(LogicalTime::from_millis(10)).expect("s1");
         let m1 = find_model(&s1.operations, &root).expect("m1");
-        let p1 = find_persist(&s1.operations).expect("p1");
-        disk.commit(&p1);
-        rt.ingest_result(OperationResult::persist_ok(
-            p1.runtime_incarnation,
-            p1.operation_id,
-            p1.thread_id,
-            p1.batch.checkpoint_id,
-        ))
-        .expect("p1 ok");
-
         rt.ingest_result(OperationResult::model_ok(
             m1.runtime_incarnation,
             m1.operation_id,
@@ -2527,7 +2276,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
                 ToolCall {
                     call_id: ToolCallId::new("c-spawn"),
                     name: TOOL_SPAWN_AGENT.to_string(),
-                    arguments: json!({"mode": "fresh", "persistence_mode": "ephemeral"}),
+                    arguments: json!({"mode": "fresh"}),
                     extra: BTreeMap::new(),
                 },
             ]),
@@ -2535,15 +2284,6 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         .expect("model ok");
         let s2 = rt.step(LogicalTime::from_millis(20)).expect("s2");
         let a1 = find_auths(&s2.operations, &root).remove(0);
-        let p2 = find_persist(&s2.operations).expect("p2");
-        disk.commit(&p2);
-        rt.ingest_result(OperationResult::persist_ok(
-            p2.runtime_incarnation,
-            p2.operation_id,
-            p2.thread_id,
-            p2.batch.checkpoint_id,
-        ))
-        .expect("p2 ok");
 
         let decision =
             ToolAuthorizationDecision::require_approval(json!({"env": "staging"}), "pol-v1")
@@ -2559,39 +2299,28 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         ))
         .expect("auth ok");
         let s3 = rt.step(LogicalTime::from_millis(30)).expect("s3");
-        let p3 = find_persist(&s3.operations).expect("p3 WAL");
-        disk.commit(&p3);
+        assert_eq!(find_approvals(&s3.operations, &root).len(), 1);
 
-        // Crash right after approval_requested WAL commit; restore at t=100 (< 60_030).
-        let (mut restored, out) = Runtime::restore(
+        // Crash right after the approval request; recover at t=100 (< 60_030).
+        let (mut restored, out) = Runtime::recover(
             config,
-            disk.snapshot_roundtrip(),
-            disk.transcripts.clone(),
+            roundtrip_checkpoint(&rt.checkpoint()),
+            collect_transcripts(&rt),
             LogicalTime::from_millis(100),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore");
+        .expect("recover");
         assert_zero_external_replay_ops(&out.operations);
         assert_eq!(
             restored.inspect_thread(&root).unwrap().status,
             ThreadStatus::WaitingApproval,
-            "Sequential batch with trailing PendingCollab MUST restore into preserved WaitingApproval"
+            "Sequential batch with trailing PendingCollab MUST recover into preserved WaitingApproval"
         );
         let req = find_approvals(&out.operations, &root)
             .pop()
             .expect("re-emitted RequestApproval");
-        if let Some(p_restore) = find_persist(&out.operations) {
-            restored
-                .ingest_result(OperationResult::persist_ok(
-                    p_restore.runtime_incarnation,
-                    p_restore.operation_id,
-                    p_restore.thread_id,
-                    p_restore.batch.checkpoint_id,
-                ))
-                .expect("ack restore persist");
-        }
 
-        // Approve deploy -> WAL -> RunTool -> complete -> trailing spawn_agent executes cleanly!
+        // Approve deploy -> RunTool -> complete -> trailing spawn_agent executes cleanly!
         restored
             .ingest_command(RuntimeCommand::ResolveApproval(ResolveApprovalCommand {
                 command_id: CommandId::new("appr-a"),
@@ -2605,18 +2334,9 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
                 reason: None,
             }))
             .expect("approve");
+        // v0.2 has no WAL barrier: the approved call runs in the same step the approval resolves.
         let sr1 = restored.step(LogicalTime::from_millis(110)).expect("sr1");
-        let p_wal = find_persist(&sr1.operations).expect("tool WAL");
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p_wal.runtime_incarnation,
-                p_wal.operation_id,
-                p_wal.thread_id,
-                p_wal.batch.checkpoint_id,
-            ))
-            .expect("wal ok");
-        let sr2 = restored.step(LogicalTime::from_millis(120)).expect("sr2");
-        let run_tool = find_run_tools(&sr2.operations, &root).remove(0);
+        let run_tool = find_run_tools(&sr1.operations, &root).remove(0);
         restored
             .ingest_result(OperationResult::tool_ok(
                 run_tool.runtime_incarnation,
@@ -2628,12 +2348,22 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
                 json!({"deployed": true}),
             ))
             .expect("tool ok");
-        let sr3 = restored.step(LogicalTime::from_millis(130)).expect("sr3");
+        let sr2 = restored.step(LogicalTime::from_millis(120)).expect("sr2");
         assert!(
-            sr3.events
+            sr2.events
                 .iter()
-                .any(|e| matches!(e.payload, RuntimeEventPayload::ThreadSpawned { .. })),
+                .any(|e| matches!(&e.payload, RuntimeEventPayload::ThreadSpawned { .. })),
             "trailing spawn_agent must execute cleanly after approved call completes"
+        );
+        assert!(
+            sr2.new_threads
+                .iter()
+                .any(|h| h.parent_thread_id.as_ref() == Some(&root)),
+            "spawned child must be created synchronously in the same step"
+        );
+        assert!(
+            find_model(&sr2.operations, &root).is_some(),
+            "parent continues reasoning after the tool batch commits"
         );
     }
 
@@ -2645,12 +2375,8 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
 
         let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).expect("rt");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Durable,
-        ))
-        .expect("attach");
-        let mut disk = SimulatedDisk::default();
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p-b"),
@@ -2660,16 +2386,6 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         .expect("prompt");
         let s1 = rt.step(LogicalTime::from_millis(10)).expect("s1");
         let m1 = find_model(&s1.operations, &root).expect("m1");
-        let p1 = find_persist(&s1.operations).expect("p1");
-        disk.commit(&p1);
-        rt.ingest_result(OperationResult::persist_ok(
-            p1.runtime_incarnation,
-            p1.operation_id,
-            p1.thread_id,
-            p1.batch.checkpoint_id,
-        ))
-        .expect("p1 ok");
-
         rt.ingest_result(OperationResult::model_ok(
             m1.runtime_incarnation,
             m1.operation_id,
@@ -2696,15 +2412,6 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         .expect("model ok");
         let s2 = rt.step(LogicalTime::from_millis(20)).expect("s2");
         let a1 = find_auths(&s2.operations, &root).remove(0);
-        let p2 = find_persist(&s2.operations).expect("p2");
-        disk.commit(&p2);
-        rt.ingest_result(OperationResult::persist_ok(
-            p2.runtime_incarnation,
-            p2.operation_id,
-            p2.thread_id,
-            p2.batch.checkpoint_id,
-        ))
-        .expect("p2 ok");
 
         let decision =
             ToolAuthorizationDecision::require_approval(json!({"env": "prod"}), "pol-v1")
@@ -2720,36 +2427,25 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         ))
         .expect("auth ok");
         let s3 = rt.step(LogicalTime::from_millis(30)).expect("s3");
-        let p3 = find_persist(&s3.operations).expect("p3 WAL");
-        disk.commit(&p3);
+        assert_eq!(find_approvals(&s3.operations, &root).len(), 1);
 
-        let (mut restored, out) = Runtime::restore(
+        let (mut restored, out) = Runtime::recover(
             config,
-            disk.snapshot_roundtrip(),
-            disk.transcripts.clone(),
+            roundtrip_checkpoint(&rt.checkpoint()),
+            collect_transcripts(&rt),
             LogicalTime::from_millis(100),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore");
+        .expect("recover");
         assert_zero_external_replay_ops(&out.operations);
         assert_eq!(
             restored.inspect_thread(&root).unwrap().status,
             ThreadStatus::WaitingApproval,
-            "Sequential batch with trailing pre-settled unknown_tool MUST restore into preserved WaitingApproval"
+            "Sequential batch with trailing pre-settled unknown_tool MUST recover into preserved WaitingApproval"
         );
         let req = find_approvals(&out.operations, &root)
             .pop()
             .expect("re-emitted RequestApproval");
-        if let Some(p_restore) = find_persist(&out.operations) {
-            restored
-                .ingest_result(OperationResult::persist_ok(
-                    p_restore.runtime_incarnation,
-                    p_restore.operation_id,
-                    p_restore.thread_id,
-                    p_restore.batch.checkpoint_id,
-                ))
-                .expect("ack restore persist");
-        }
 
         // Approve deploy -> run -> completes -> both deploy and unknown_tool results commit in order!
         restored
@@ -2766,17 +2462,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
             }))
             .expect("approve");
         let sr1 = restored.step(LogicalTime::from_millis(110)).expect("sr1");
-        let p_wal = find_persist(&sr1.operations).expect("tool WAL");
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p_wal.runtime_incarnation,
-                p_wal.operation_id,
-                p_wal.thread_id,
-                p_wal.batch.checkpoint_id,
-            ))
-            .expect("wal ok");
-        let sr2 = restored.step(LogicalTime::from_millis(120)).expect("sr2");
-        let run_tool = find_run_tools(&sr2.operations, &root).remove(0);
+        let run_tool = find_run_tools(&sr1.operations, &root).remove(0);
         restored
             .ingest_result(OperationResult::tool_ok(
                 run_tool.runtime_incarnation,
@@ -2788,8 +2474,8 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
                 json!({"deployed": true}),
             ))
             .expect("tool ok");
-        let sr3 = restored.step(LogicalTime::from_millis(130)).expect("sr3");
-        assert!(find_model(&sr3.operations, &root).is_some());
+        let sr2 = restored.step(LogicalTime::from_millis(120)).expect("sr2");
+        assert!(find_model(&sr2.operations, &root).is_some());
         let tr = extract_tool_results(&restored.inspect_thread(&root).unwrap().transcript);
         assert_eq!(tr.len(), 2);
         assert_eq!(tr[0].0, ToolCallId::new("c-deploy"));
@@ -2810,12 +2496,8 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
 
         let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).expect("rt");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Durable,
-        ))
-        .expect("attach");
-        let mut disk = SimulatedDisk::default();
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p-c"),
@@ -2825,16 +2507,6 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         .expect("prompt");
         let s1 = rt.step(LogicalTime::from_millis(10)).expect("s1");
         let m1 = find_model(&s1.operations, &root).expect("m1");
-        let p1 = find_persist(&s1.operations).expect("p1");
-        disk.commit(&p1);
-        rt.ingest_result(OperationResult::persist_ok(
-            p1.runtime_incarnation,
-            p1.operation_id,
-            p1.thread_id,
-            p1.batch.checkpoint_id,
-        ))
-        .expect("p1 ok");
-
         rt.ingest_result(OperationResult::model_ok(
             m1.runtime_incarnation,
             m1.operation_id,
@@ -2847,7 +2519,7 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
                 ToolCall {
                     call_id: ToolCallId::new("c-spawn"),
                     name: TOOL_SPAWN_AGENT.to_string(),
-                    arguments: json!({"mode": "fresh", "persistence_mode": "ephemeral"}),
+                    arguments: json!({"mode": "fresh"}),
                     extra: BTreeMap::new(),
                 },
                 ToolCall {
@@ -2860,38 +2532,36 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         ))
         .expect("model ok");
         let s2 = rt.step(LogicalTime::from_millis(20)).expect("s2");
-        let p2 = find_persist(&s2.operations).expect("p2 approval WAL");
-        disk.commit(&p2);
+        let spawn_appr = find_approvals(&s2.operations, &root).remove(0);
+        assert_eq!(
+            spawn_appr.policy_version,
+            agentkit_runtime_core::SPAWN_APPROVAL_POLICY_VERSION
+        );
 
-        let (mut restored, out) = Runtime::restore(
+        let (mut restored, out) = Runtime::recover(
             config,
-            disk.snapshot_roundtrip(),
-            disk.transcripts.clone(),
+            roundtrip_checkpoint(&rt.checkpoint()),
+            collect_transcripts(&rt),
             LogicalTime::from_millis(100),
             RestorePolicy::PreserveValidApprovals,
         )
-        .expect("restore");
+        .expect("recover");
         assert_zero_external_replay_ops(&out.operations);
         assert_eq!(
             restored.inspect_thread(&root).unwrap().status,
             ThreadStatus::WaitingApproval,
-            "Sequential batch under SkipInTests + require_approval_for_spawn with trailing ReadyToRun MUST restore into preserved WaitingApproval"
+            "Sequential batch under SkipInTests + require_approval_for_spawn with trailing ReadyToRun MUST recover into preserved WaitingApproval"
         );
         let req = find_approvals(&out.operations, &root)
             .pop()
             .expect("re-emitted spawn RequestApproval");
-        if let Some(p_restore) = find_persist(&out.operations) {
-            restored
-                .ingest_result(OperationResult::persist_ok(
-                    p_restore.runtime_incarnation,
-                    p_restore.operation_id,
-                    p_restore.thread_id,
-                    p_restore.batch.checkpoint_id,
-                ))
-                .expect("ack restore persist");
-        }
+        assert_eq!(
+            req.policy_version,
+            agentkit_runtime_core::SPAWN_APPROVAL_POLICY_VERSION
+        );
 
-        // Approve spawn_agent -> spawns child -> advances to write_file WAL -> RunTool!
+        // Approve spawn_agent -> spawns child synchronously -> advances to the write_file
+        // RunTool in the same step (no WAL barrier in v0.2)!
         restored
             .ingest_command(RuntimeCommand::ResolveApproval(ResolveApprovalCommand {
                 command_id: CommandId::new("appr-c"),
@@ -2909,19 +2579,9 @@ fn sequential_waiting_approval_with_trailing_collab_unknown_tool_and_skip_in_tes
         assert!(
             sr1.events
                 .iter()
-                .any(|e| matches!(e.payload, RuntimeEventPayload::ThreadSpawned { .. }))
+                .any(|e| matches!(&e.payload, RuntimeEventPayload::ThreadSpawned { .. }))
         );
-        let p_wal = find_persist(&sr1.operations).expect("write_file WAL");
-        restored
-            .ingest_result(OperationResult::persist_ok(
-                p_wal.runtime_incarnation,
-                p_wal.operation_id,
-                p_wal.thread_id,
-                p_wal.batch.checkpoint_id,
-            ))
-            .expect("wal ok");
-        let sr2 = restored.step(LogicalTime::from_millis(120)).expect("sr2");
-        let run_tool = find_run_tools(&sr2.operations, &root).remove(0);
+        let run_tool = find_run_tools(&sr1.operations, &root).remove(0);
         assert_eq!(run_tool.call_id, ToolCallId::new("c-write"));
     }
 }

@@ -264,9 +264,8 @@ fn preserve_order_domain_payloads_with_embedded_json_values_produce_identical_ha
 #[test]
 fn preserve_order_authorize_tool_verifies_jcs_args_hash_regardless_of_key_order() {
     use agentkit_runtime_core::{
-        AttachThreadSpec, CommandId, ModelResponse, Operation, OperationResult, PersistenceMode,
-        PromptCommand, Runtime, RuntimeCommand, RuntimeConfig, SessionId,
-        ToolAuthorizationDecision, ToolSpec,
+        AttachThreadSpec, CommandId, ModelResponse, Operation, OperationResult, PromptCommand,
+        Runtime, RuntimeCommand, RuntimeConfig, SessionId, ToolAuthorizationDecision, ToolSpec,
     };
 
     let mut config = RuntimeConfig::new(SessionId::new("preserve-order-auth"));
@@ -280,11 +279,8 @@ fn preserve_order_authorize_tool_verifies_jcs_args_hash_regardless_of_key_order(
     }];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -395,9 +391,11 @@ fn preserve_order_compaction_context_hash_is_invariant_to_map_key_order() {
     );
 
     let sp = SystemPrompt::with_version("Pinned system prompt", 2);
-    let hash_a = compute_compaction_context_hash(EntryId(12), Some(EntryId(10)), Some(&sp), &[msg_a])
-        .expect("hash_a");
-    let hash_b = compute_compaction_context_hash(EntryId(12), Some(EntryId(10)), Some(&sp), &[msg_b])
-        .expect("hash_b");
+    let hash_a =
+        compute_compaction_context_hash(EntryId(12), Some(EntryId(10)), Some(&sp), &[msg_a])
+            .expect("hash_a");
+    let hash_b =
+        compute_compaction_context_hash(EntryId(12), Some(EntryId(10)), Some(&sp), &[msg_b])
+            .expect("hash_b");
     assert_eq!(hash_a, hash_b);
 }

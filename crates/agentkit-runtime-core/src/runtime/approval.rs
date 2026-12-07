@@ -1,3 +1,5 @@
+//! Resolution of pending human approvals (`RuntimeCommand::ResolveApproval`).
+
 use super::*;
 
 impl Runtime {
@@ -6,102 +8,84 @@ impl Runtime {
         cmd: ResolveApprovalCommand,
         now: LogicalTime,
         output: &mut StepOutput,
-    ) {
+    ) -> Result<(), CoreError> {
         let resolution = {
             let Some(thread) = self.threads.get_mut(&cmd.thread_id) else {
-                return;
+                return Err(CoreError::ThreadNotFound {
+                    thread_id: cmd.thread_id,
+                });
             };
             let is_sub = thread.parent_thread_id.is_some();
-            let Some(run) = thread.active_run.as_mut() else {
+            match thread.active_run.as_mut() {
+                None => Err("approval no longer active (run already ended or aborted)"),
+                Some(run) => match run.tool_batch.as_mut() {
+                    None => Err("approval no longer active"),
+                    Some(batch) => {
+                        let run_id = run.run_id;
+                        let step_id = run.step_id;
+                        let res = batch.apply_resolve_approval(
+                            cmd.operation_id,
+                            cmd.decision,
+                            cmd.reason.clone(),
+                        );
+                        if !res.resolved {
+                            Err("approval already expired or resolved in this step")
+                        } else {
+                            let wake_for_slot = res.abort_run.is_none()
+                                && thread.status == ThreadStatus::WaitingApproval
+                                && batch.has_runnable_work();
+                            if wake_for_slot {
+                                thread.status = ThreadStatus::Running;
+                                run.phase = RunPhase::AwaitingSlot;
+                                run.holds_slot = false;
+                            }
+                            Ok((res, run_id, step_id, wake_for_slot, is_sub))
+                        }
+                    }
+                },
+            }
+        };
+
+        let (res, run_id, step_id, wake_for_slot, is_sub) = match resolution {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                // The command was valid when buffered, but an earlier same-step command or
+                // deadline already removed the approval it targets.
                 output.events.push(RuntimeEvent {
                     runtime_incarnation: self.runtime_incarnation,
                     logical_time: now,
                     durability: DurabilityClass::Diagnostic,
-                    thread_id: cmd.thread_id,
-                    command_id: Some(cmd.command_id),
+                    thread_id: cmd.thread_id.clone(),
+                    command_id: Some(cmd.command_id.clone()),
                     run_id: None,
                     step_id: None,
                     payload: RuntimeEventPayload::ApprovalResolutionRejected {
                         operation_id: cmd.operation_id,
-                        call_id: cmd.call_id,
-                        reason: "approval no longer active (run already ended or aborted)"
-                            .to_string(),
+                        call_id: cmd.call_id.clone(),
+                        reason: reason.to_string(),
                     },
                 });
-                return;
-            };
-            let run_id = run.run_id;
-            let step_id = run.step_id;
-            let Some(batch) = run.tool_batch.as_mut() else {
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Diagnostic,
-                    thread_id: cmd.thread_id,
-                    command_id: Some(cmd.command_id),
-                    run_id: Some(run_id),
-                    step_id: Some(step_id),
-                    payload: RuntimeEventPayload::ApprovalResolutionRejected {
-                        operation_id: cmd.operation_id,
-                        call_id: cmd.call_id,
-                        reason: "approval no longer active".to_string(),
-                    },
-                });
-                return;
-            };
-
-            let res = batch.apply_resolve_approval(cmd.operation_id, cmd.decision, cmd.reason);
-            if !res.resolved {
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Diagnostic,
-                    thread_id: cmd.thread_id,
-                    command_id: Some(cmd.command_id),
-                    run_id: Some(run_id),
-                    step_id: Some(step_id),
-                    payload: RuntimeEventPayload::ApprovalResolutionRejected {
-                        operation_id: cmd.operation_id,
-                        call_id: cmd.call_id,
-                        reason: "approval already expired or resolved in this step".to_string(),
-                    },
-                });
-                return;
+                return match self.threads.get(&cmd.thread_id) {
+                    None => Err(CoreError::ThreadNotFound {
+                        thread_id: cmd.thread_id,
+                    }),
+                    Some(thread) => Err(self.resolve_approval_rejection_error(thread, &cmd)),
+                };
             }
-
-            let wake_for_slot = res.abort_run.is_none()
-                && thread.status == ThreadStatus::WaitingApproval
-                && batch.has_runnable_work();
-            if wake_for_slot {
-                thread.status = ThreadStatus::Running;
-                run.phase = RunPhase::AwaitingSlot;
-                run.holds_slot = false;
-            }
-            (res, run_id, step_id, wake_for_slot, is_sub)
         };
 
-        let (res, run_id, step_id, wake_for_slot, is_sub) = resolution;
         if let Some(rec) = self.issued_ops.get_mut(&cmd.operation_id) {
             rec.status = IssuedOpStatus::Completed;
         }
-        self.append_durable_wal_entry_kinds(
-            &cmd.thread_id,
-            Some(run_id),
-            Some(step_id),
-            res.wal_entries,
-            now,
-        );
         for payload in res.events {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: cmd.thread_id.clone(),
-                command_id: Some(cmd.command_id.clone()),
-                run_id: Some(run_id),
-                step_id: Some(step_id),
+            output.events.push(self.durable_event(
+                cmd.thread_id.clone(),
+                Some(cmd.command_id.clone()),
+                Some(run_id),
+                Some(step_id),
+                now,
                 payload,
-            });
+            ));
         }
         if let Some(abort_reason) = res.abort_run {
             self.abort_run_from_approval_policy(
@@ -114,8 +98,11 @@ impl Runtime {
         } else if wake_for_slot {
             self.enqueue_slot_waiter(cmd.thread_id, is_sub);
         }
+        Ok(())
     }
 
+    /// Tears down the active run after a denied or expired approval whose frozen policy is
+    /// `ApprovalRejectionAction::AbortRun`.
     pub(super) fn abort_run_from_approval_policy(
         &mut self,
         thread_id: &ThreadId,
@@ -132,94 +119,34 @@ impl Runtime {
             let Some(run) = thread.active_run.take() else {
                 return;
             };
+            thread.active_wait = None;
             thread.status = ThreadStatus::Idle;
             run
         };
 
-        let mut ops_to_cancel: Vec<(OperationId, OperationKind)> = Vec::new();
-        if let Some(op_id) = run.active_model_op_id {
-            ops_to_cancel.push((op_id, OperationKind::RunModel));
-        }
-
-        let mut side_effect_status = SideEffectStatus::None;
-        if let Some(mut batch) = run.tool_batch {
-            let cancel_res = batch.settle_for_cancel(code, &reason);
-            for approval_op_id in cancel_res.cancelled_approval_op_ids {
-                if let Some(rec) = self.issued_ops.get_mut(&approval_op_id) {
-                    rec.status = IssuedOpStatus::Cancelled;
-                }
-            }
-            for payload in cancel_res.events {
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Durable,
-                    thread_id: thread_id.clone(),
-                    command_id: Some(run.trigger_command_id.clone()),
-                    run_id: Some(run.run_id),
-                    step_id: Some(run.step_id),
-                    payload,
-                });
-            }
-            ops_to_cancel.extend(cancel_res.ops_to_cancel);
-            side_effect_status = cancel_res.aggregate_side_effect_status;
-            self.append_durable_wal_entry_kinds(
-                thread_id,
-                Some(run.run_id),
-                Some(run.step_id),
-                cancel_res.wal_entries,
-                now,
-            );
-            let _ = self.commit_tool_batch_to_transcript(
-                RunStepContext {
-                    thread_id,
-                    run_id: run.run_id,
-                    step_id: run.step_id,
-                    trigger_cmd: &run.trigger_command_id,
-                    now,
-                },
-                batch,
-                output,
-            );
-        }
-
-        for (op_id, target_kind) in ops_to_cancel {
-            self.emit_cancel_operation(
-                CancelOpRequest {
-                    thread_id,
-                    run_id: Some(run.run_id),
-                    step_id: Some(run.step_id),
-                    target_operation_id: op_id,
-                    target_operation_kind: target_kind,
-                    target_status: IssuedOpStatus::Cancelled,
-                    reason: Some(reason.clone()),
-                },
-                output,
-            );
-        }
-
-        let outcome = RunOutcome::Aborted {
-            reason: Some(reason),
-            side_effect_status,
-        };
-        if let Some(thread) = self.threads.get_mut(thread_id) {
-            thread.active_wait = None;
-            thread.last_run_id = Some(run.run_id);
-            thread.last_run_outcome = Some(outcome.clone());
-        }
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: thread_id.clone(),
-            command_id: Some(run.trigger_command_id),
-            run_id: Some(run.run_id),
-            step_id: Some(run.step_id),
-            payload: RuntimeEventPayload::RunSettled {
-                outcome: outcome.clone(),
+        let (run_id, step_id, trigger_command_id) =
+            (run.run_id, run.step_id, run.trigger_command_id.clone());
+        let side_effect_status = self.cancel_active_run(
+            thread_id,
+            run,
+            code,
+            &reason,
+            IssuedOpStatus::Cancelled,
+            Some(reason.clone()),
+            now,
+            output,
+        );
+        self.settle_run(
+            thread_id,
+            run_id,
+            step_id,
+            &trigger_command_id,
+            RunOutcome::Aborted {
+                reason: Some(reason),
+                side_effect_status,
             },
-        });
-        self.settle_thread_queued_prompts(thread_id, outcome.clone(), now, output);
-        self.on_thread_became_wakeable(thread_id, Some((run.run_id, outcome)), now, output);
+            now,
+            output,
+        );
     }
 }

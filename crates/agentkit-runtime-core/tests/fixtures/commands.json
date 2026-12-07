@@ -66,10 +66,6 @@
     "thread_id": "root/child-1"
   },
   {
-    "kind": "converge_closing_threads",
-    "command_id": "cmd-converge-closing-1"
-  },
-  {
     "kind": "compact",
     "command_id": "cmd-compact-1",
     "thread_id": "root"

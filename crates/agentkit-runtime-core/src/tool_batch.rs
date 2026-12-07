@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
+use crate::checkpoint::{
+    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, RestorePolicy, ToolBatchCheckpoint,
+    ToolCallItemCheckpoint, ToolCallItemStateCheckpoint,
+};
 use crate::collab::{BuiltInCollabKind, classify_builtin_collab_tool};
 use crate::error::SideEffectStatus;
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
@@ -15,13 +19,9 @@ use crate::protocol::{
     RunToolOperation, RuntimeEventPayload, ToolAuthorizationDecision, ToolAuthorizationOutcome,
     ToolOperationResult,
 };
-use crate::snapshot::{
-    BatchExecutionModeSnapshot, FrozenApprovalSnapshot, RestorePolicy, ToolBatchSnapshot,
-    ToolCallItemSnapshot, ToolCallItemStateSnapshot,
-};
 use crate::types::{
     CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, MessageRole, PendingApprovalView,
-    RunPhase, ToolAuthorizationMode, ToolCall, ToolSpec, TranscriptEntryKind,
+    RunPhase, ToolAuthorizationMode, ToolCall, ToolSpec,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +80,8 @@ pub(crate) struct FrozenApprovalSpec {
 }
 
 impl FrozenApprovalSpec {
-    fn to_snapshot(&self) -> FrozenApprovalSnapshot {
-        FrozenApprovalSnapshot {
+    fn to_checkpoint(&self) -> FrozenApprovalCheckpoint {
+        FrozenApprovalCheckpoint {
             canonical_arguments: self.canonical_arguments.clone(),
             args_hash: self.args_hash.clone(),
             target_scope: self.target_scope.clone(),
@@ -92,7 +92,7 @@ impl FrozenApprovalSpec {
         }
     }
 
-    fn from_snapshot(snap: FrozenApprovalSnapshot) -> Self {
+    fn from_checkpoint(snap: FrozenApprovalCheckpoint) -> Self {
         Self {
             canonical_arguments: snap.canonical_arguments,
             args_hash: snap.args_hash,
@@ -112,15 +112,8 @@ pub(crate) enum ToolCallItemState {
     /// `Operation::AuthorizeTool` is currently in flight.
     Authorizing { operation_id: OperationId },
     /// `AuthorizeTool` returned validated `RequireApproval`; awaiting Phase 5 emission of
-    /// `Operation::RequestApproval` (or WAL barrier on Durable threads).
+    /// `Operation::RequestApproval`.
     PendingApprovalRequest { spec: FrozenApprovalSpec },
-    /// Durable WAL barrier before emitting `Operation::RequestApproval`.
-    /// `TranscriptEntryKind::ApprovalRequested` has been appended at `required_watermark`.
-    AwaitingWalForApproval {
-        operation_id: OperationId,
-        required_watermark: EntryId,
-        spec: FrozenApprovalSpec,
-    },
     /// `Operation::RequestApproval` has been emitted; awaiting `RuntimeCommand::ResolveApproval`
     /// or `approval_deadline` expiration (ADR-0003).
     AwaitingApproval {
@@ -129,16 +122,6 @@ pub(crate) enum ToolCallItemState {
     },
     /// Authorized (or approved with frozen canonical arguments) and ready to emit `RunTool`.
     ReadyToRun {
-        canonical_arguments: Value,
-        args_hash: String,
-        target_scope: Option<String>,
-        policy_version: Option<String>,
-        metadata: BTreeMap<String, Value>,
-    },
-    /// Durable WAL barrier before emitting non-`read_only` `Operation::RunTool`.
-    /// `TranscriptEntryKind::ToolStarted` has been appended at `required_watermark`.
-    AwaitingWalForRunTool {
-        required_watermark: EntryId,
         canonical_arguments: Value,
         args_hash: String,
         target_scope: Option<String>,
@@ -161,18 +144,6 @@ pub(crate) enum ToolCallItemState {
     ApprovedCollab {
         canonical_arguments: Value,
         args_hash: String,
-    },
-    /// Durable parent waiting for WAL commit before emitting `Operation::ForkThread`.
-    AwaitingWalForFork {
-        required_watermark: EntryId,
-        canonical_arguments: Value,
-        args_hash: String,
-        already_approved: bool,
-    },
-    /// Durable `CreateThread` or `ForkThread` is currently in flight.
-    PendingChildCreate {
-        operation_id: OperationId,
-        child_thread_id: ThreadId,
     },
     /// Built-in `wait_agents` is currently suspended in `ThreadStatus::WaitingAgents`.
     WaitingAgents,
@@ -271,23 +242,20 @@ pub(crate) struct PendingCollabAction {
 pub(crate) struct BatchAdvanceResult {
     pub(crate) dispatches: Vec<DispatchedToolOp>,
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<(EntryId, TranscriptEntryKind)>,
     pub(crate) next_phase: Option<RunPhase>,
-    /// `true` when zero active authorization/execution/WAL work remains in the runnable frontier
+    /// `true` when zero active authorization/execution work remains in the runnable frontier
     /// and at least one call is paused in `AwaitingApproval` (quiescent `WaitingApproval`).
     pub(crate) waiting_approval_quiescent: bool,
     pub(crate) waiting_agents: bool,
     pub(crate) pending_collab_action: Option<PendingCollabAction>,
     pub(crate) ready_to_commit: bool,
     pub(crate) interrupted_run: bool,
-    pub(crate) abort_run: Option<String>,
 }
 
 pub(crate) struct BatchCancelResult {
     pub(crate) ops_to_cancel: Vec<(OperationId, OperationKind)>,
     pub(crate) cancelled_approval_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<TranscriptEntryKind>,
     pub(crate) aggregate_side_effect_status: SideEffectStatus,
 }
 
@@ -295,20 +263,17 @@ pub(crate) struct BatchSteerResult {
     pub(crate) ops_to_cancel: Vec<(OperationId, OperationKind)>,
     pub(crate) cancelled_approval_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<TranscriptEntryKind>,
 }
 
 pub(crate) struct ApprovalResolutionResult {
     pub(crate) resolved: bool,
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<TranscriptEntryKind>,
     pub(crate) abort_run: Option<String>,
 }
 
 pub(crate) struct ApprovalExpirationResult {
     pub(crate) expired_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<TranscriptEntryKind>,
     pub(crate) abort_run: Option<String>,
 }
 
@@ -316,18 +281,15 @@ pub(crate) enum QuiescentApprovalRecovery {
     Preserved {
         dispatches: Vec<DispatchedToolOp>,
         events: Vec<RuntimeEventPayload>,
-        wal_entries: Vec<TranscriptEntryKind>,
     },
     ExpiredAndSettled {
         events: Vec<RuntimeEventPayload>,
-        wal_entries: Vec<TranscriptEntryKind>,
         reason: String,
     },
 }
 
-pub(crate) struct BatchRestoreSettleResult {
+pub(crate) struct BatchRecoverSettleResult {
     pub(crate) events: Vec<RuntimeEventPayload>,
-    pub(crate) wal_entries: Vec<TranscriptEntryKind>,
     pub(crate) aggregate_side_effect_status: SideEffectStatus,
 }
 
@@ -493,22 +455,6 @@ impl ToolBatch {
         }
     }
 
-    pub(crate) fn active_in_flight_ops(&self) -> Vec<(OperationId, OperationKind)> {
-        let mut ops = Vec::new();
-        for item in &self.items {
-            match &item.state {
-                ToolCallItemState::Running { operation_id, .. } => {
-                    ops.push((*operation_id, OperationKind::RunTool));
-                }
-                ToolCallItemState::Authorizing { operation_id } => {
-                    ops.push((*operation_id, OperationKind::AuthorizeTool));
-                }
-                _ => {}
-            }
-        }
-        ops
-    }
-
     /// Constructs a `ToolBatch` where every returned tool call is immediately settled as
     /// `skipped_by_steer` (`side_effect_status = None`) in strict assistant call order `0..N`,
     /// used when a `Steer` arrived during `Running(AwaitModel)`.
@@ -648,14 +594,10 @@ impl ToolBatch {
                         ToolCallItemState::Pending
                         | ToolCallItemState::Authorizing { .. }
                         | ToolCallItemState::PendingApprovalRequest { .. }
-                        | ToolCallItemState::AwaitingWalForApproval { .. }
                         | ToolCallItemState::ReadyToRun { .. }
-                        | ToolCallItemState::AwaitingWalForRunTool { .. }
                         | ToolCallItemState::Running { .. }
                         | ToolCallItemState::PendingCollab { .. }
-                        | ToolCallItemState::ApprovedCollab { .. }
-                        | ToolCallItemState::AwaitingWalForFork { .. }
-                        | ToolCallItemState::PendingChildCreate { .. } => return true,
+                        | ToolCallItemState::ApprovedCollab { .. } => return true,
                     }
                 }
                 // All items completed -> ready to commit and dispatch next model step.
@@ -673,14 +615,10 @@ impl ToolBatch {
                         ToolCallItemState::Pending
                         | ToolCallItemState::Authorizing { .. }
                         | ToolCallItemState::PendingApprovalRequest { .. }
-                        | ToolCallItemState::AwaitingWalForApproval { .. }
                         | ToolCallItemState::ReadyToRun { .. }
-                        | ToolCallItemState::AwaitingWalForRunTool { .. }
                         | ToolCallItemState::Running { .. }
                         | ToolCallItemState::PendingCollab { .. }
-                        | ToolCallItemState::ApprovedCollab { .. }
-                        | ToolCallItemState::AwaitingWalForFork { .. }
-                        | ToolCallItemState::PendingChildCreate { .. } => return true,
+                        | ToolCallItemState::ApprovedCollab { .. } => return true,
                     }
                 }
                 // Runnable if all completed; quiescent if still awaiting remaining approval(s).
@@ -940,7 +878,6 @@ impl ToolBatch {
             return ApprovalResolutionResult {
                 resolved: false,
                 events: Vec::new(),
-                wal_entries: Vec::new(),
                 abort_run: None,
             };
         };
@@ -951,13 +888,11 @@ impl ToolBatch {
             return ApprovalResolutionResult {
                 resolved: false,
                 events: Vec::new(),
-                wal_entries: Vec::new(),
                 abort_run: None,
             };
         };
 
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
         match decision {
             ApprovalDecision::Approve => {
                 events.push(RuntimeEventPayload::ApprovalResolved {
@@ -967,14 +902,6 @@ impl ToolBatch {
                     tool_name: item.tool_name.clone(),
                     outcome: ApprovalResolutionOutcome::Approved,
                     reason: reason.clone(),
-                });
-                wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                    operation_id,
-                    call_index: item.call_index,
-                    call_id: item.call_id.clone(),
-                    tool_name: item.tool_name.clone(),
-                    outcome: ApprovalResolutionOutcome::Approved,
-                    reason,
                 });
                 // Use the exact frozen arguments & hash without any re-authorization or rewrite.
                 if item.collab_kind.is_some() {
@@ -994,7 +921,6 @@ impl ToolBatch {
                 ApprovalResolutionResult {
                     resolved: true,
                     events,
-                    wal_entries,
                     abort_run: None,
                 }
             }
@@ -1015,14 +941,6 @@ impl ToolBatch {
                     outcome: ApprovalResolutionOutcome::Denied,
                     reason: reason.clone(),
                 });
-                wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                    operation_id,
-                    call_index: item.call_index,
-                    call_id: item.call_id.clone(),
-                    tool_name: item.tool_name.clone(),
-                    outcome: ApprovalResolutionOutcome::Denied,
-                    reason,
-                });
                 events.push(item.completion_event_payload(&outcome));
                 item.state = ToolCallItemState::Completed {
                     outcome,
@@ -1036,7 +954,6 @@ impl ToolBatch {
                 ApprovalResolutionResult {
                     resolved: true,
                     events,
-                    wal_entries,
                     abort_run,
                 }
             }
@@ -1047,7 +964,6 @@ impl ToolBatch {
     pub(crate) fn expire_due_approvals(&mut self, now: LogicalTime) -> ApprovalExpirationResult {
         let mut expired_op_ids = Vec::new();
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
         let mut abort_run: Option<String> = None;
 
         for item in &mut self.items {
@@ -1079,14 +995,6 @@ impl ToolBatch {
                 outcome: ApprovalResolutionOutcome::Expired,
                 reason: Some(reason.clone()),
             });
-            wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                operation_id,
-                call_index: item.call_index,
-                call_id: item.call_id.clone(),
-                tool_name: item.tool_name.clone(),
-                outcome: ApprovalResolutionOutcome::Expired,
-                reason: Some(reason.clone()),
-            });
             events.push(item.completion_event_payload(&outcome));
             item.state = ToolCallItemState::Completed {
                 outcome,
@@ -1100,7 +1008,6 @@ impl ToolBatch {
         ApprovalExpirationResult {
             expired_op_ids,
             events,
-            wal_entries,
             abort_run,
         }
     }
@@ -1215,74 +1122,9 @@ impl ToolBatch {
         Some(event)
     }
 
-    pub(crate) fn complete_pending_child_create(
-        &mut self,
-        operation_id: OperationId,
-        outcome: Result<Value, (String, String, SideEffectStatus)>,
-    ) -> Option<RuntimeEventPayload> {
-        let item = self.items.iter_mut().find(|item| {
-            matches!(
-                item.state,
-                ToolCallItemState::PendingChildCreate {
-                    operation_id: active_op,
-                    ..
-                } if active_op == operation_id
-            )
-        })?;
-        let resolved = match outcome {
-            Ok(content) => ResolvedToolOutcome {
-                content,
-                is_error: false,
-                side_effect_status: SideEffectStatus::Committed,
-                error_code: None,
-            },
-            Err((code, message, side_effect_status)) => {
-                ResolvedToolOutcome::error(code, message, side_effect_status)
-            }
-        };
-        let event = item.completion_event_payload(&resolved);
-        item.state = ToolCallItemState::Completed {
-            outcome: resolved,
-            event_emitted: true,
-        };
-        Some(event)
-    }
-
     pub(crate) fn request_collab_approval(&mut self, call_index: usize, spec: FrozenApprovalSpec) {
         if let Some(item) = self.items.get_mut(call_index) {
             item.state = ToolCallItemState::PendingApprovalRequest { spec };
-        }
-    }
-
-    pub(crate) fn set_collab_awaiting_wal_for_fork(
-        &mut self,
-        call_index: usize,
-        required_watermark: EntryId,
-        canonical_arguments: Value,
-        args_hash: String,
-        already_approved: bool,
-    ) {
-        if let Some(item) = self.items.get_mut(call_index) {
-            item.state = ToolCallItemState::AwaitingWalForFork {
-                required_watermark,
-                canonical_arguments,
-                args_hash,
-                already_approved,
-            };
-        }
-    }
-
-    pub(crate) fn set_collab_pending_create(
-        &mut self,
-        call_index: usize,
-        operation_id: OperationId,
-        child_thread_id: ThreadId,
-    ) {
-        if let Some(item) = self.items.get_mut(call_index) {
-            item.state = ToolCallItemState::PendingChildCreate {
-                operation_id,
-                child_thread_id,
-            };
         }
     }
 
@@ -1292,14 +1134,13 @@ impl ToolBatch {
         }
     }
 
-    /// Cancels all unresolved items in the batch for `Abort`, `run_deadline` timeout,
-    /// `PersistenceFailed`, or `ApprovalRejectionAction::AbortRun`, preserving any
+    /// Cancels all unresolved items in the batch for `Abort`, `Steer`, `CloseThread`, a
+    /// run timeout, or `ApprovalRejectionAction::AbortRun`, preserving any
     /// already-completed `ToolResult`s untouched.
     pub(crate) fn settle_for_cancel(&mut self, code: &str, reason: &str) -> BatchCancelResult {
         let mut ops_to_cancel = Vec::new();
         let mut cancelled_approval_op_ids = Vec::new();
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
 
         for item in &mut self.items {
             if let Some(ev) = item.emit_pending_completion_event() {
@@ -1338,46 +1179,7 @@ impl ToolBatch {
                         outcome: ApprovalResolutionOutcome::Aborted,
                         reason: Some(reason.to_string()),
                     });
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Aborted,
-                        reason: Some(reason.to_string()),
-                    });
                     let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
-                        outcome,
-                        event_emitted: true,
-                    };
-                }
-                ToolCallItemState::AwaitingWalForApproval { operation_id, .. } => {
-                    // RequestApproval was never emitted, so do not emit a public ApprovalResolved
-                    // event, but append an ApprovalResolved(Aborted) WAL entry to pair with the
-                    // already-appended ApprovalRequested entry in case it commits.
-                    let op_id = *operation_id;
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Aborted,
-                        reason: Some(reason.to_string()),
-                    });
-                    let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
-                        outcome,
-                        event_emitted: true,
-                    };
-                }
-                ToolCallItemState::PendingChildCreate { .. } => {
-                    // Do NOT emit Operation::Cancel for durable CreateThread/ForkThread:
-                    // storage creation remains tracked until completion (OrphanCleanupPending in Ticket 10).
-                    let outcome =
-                        ResolvedToolOutcome::error(code, reason, SideEffectStatus::Unknown);
                     events.push(item.completion_event_payload(&outcome));
                     item.state = ToolCallItemState::Completed {
                         outcome,
@@ -1387,10 +1189,8 @@ impl ToolBatch {
                 ToolCallItemState::Pending
                 | ToolCallItemState::PendingApprovalRequest { .. }
                 | ToolCallItemState::ReadyToRun { .. }
-                | ToolCallItemState::AwaitingWalForRunTool { .. }
                 | ToolCallItemState::PendingCollab { .. }
                 | ToolCallItemState::ApprovedCollab { .. }
-                | ToolCallItemState::AwaitingWalForFork { .. }
                 | ToolCallItemState::WaitingAgents => {
                     let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
                     events.push(item.completion_event_payload(&outcome));
@@ -1407,7 +1207,6 @@ impl ToolBatch {
             ops_to_cancel,
             cancelled_approval_op_ids,
             events,
-            wal_entries,
             aggregate_side_effect_status,
         }
     }
@@ -1421,7 +1220,6 @@ impl ToolBatch {
         let mut ops_to_cancel = Vec::new();
         let mut cancelled_approval_op_ids = Vec::new();
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
 
         for item in &mut self.items {
             if let Some(ev) = item.emit_pending_completion_event() {
@@ -1429,9 +1227,7 @@ impl ToolBatch {
                 continue;
             }
             match &item.state {
-                ToolCallItemState::Completed { .. }
-                | ToolCallItemState::Running { .. }
-                | ToolCallItemState::PendingChildCreate { .. } => {}
+                ToolCallItemState::Completed { .. } | ToolCallItemState::Running { .. } => {}
                 ToolCallItemState::Authorizing { operation_id } => {
                     ops_to_cancel.push((*operation_id, OperationKind::AuthorizeTool));
                     let outcome = ResolvedToolOutcome::error(
@@ -1449,38 +1245,6 @@ impl ToolBatch {
                     let op_id = *operation_id;
                     cancelled_approval_op_ids.push(op_id);
                     events.push(RuntimeEventPayload::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Steered,
-                        reason: Some("skipped_by_steer".to_string()),
-                    });
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Steered,
-                        reason: Some("skipped_by_steer".to_string()),
-                    });
-                    let outcome = ResolvedToolOutcome::error(
-                        "skipped_by_steer",
-                        "tool call skipped due to user steer",
-                        SideEffectStatus::None,
-                    );
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
-                        outcome,
-                        event_emitted: true,
-                    };
-                }
-                ToolCallItemState::AwaitingWalForApproval { operation_id, .. } => {
-                    // RequestApproval was never emitted, so do not emit a public ApprovalResolved
-                    // event, but append an ApprovalResolved(Steered) WAL entry to pair with the
-                    // already-appended ApprovalRequested entry.
-                    let op_id = *operation_id;
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
                         operation_id: op_id,
                         call_index: item.call_index,
                         call_id: item.call_id.clone(),
@@ -1514,10 +1278,8 @@ impl ToolBatch {
                 ToolCallItemState::Pending
                 | ToolCallItemState::PendingApprovalRequest { .. }
                 | ToolCallItemState::ReadyToRun { .. }
-                | ToolCallItemState::AwaitingWalForRunTool { .. }
                 | ToolCallItemState::PendingCollab { .. }
-                | ToolCallItemState::ApprovedCollab { .. }
-                | ToolCallItemState::AwaitingWalForFork { .. } => {
+                | ToolCallItemState::ApprovedCollab { .. } => {
                     let outcome = ResolvedToolOutcome::error(
                         "skipped_by_steer",
                         "tool call skipped due to user steer",
@@ -1536,19 +1298,18 @@ impl ToolBatch {
             ops_to_cancel,
             cancelled_approval_op_ids,
             events,
-            wal_entries,
         }
     }
 
-    pub(crate) fn to_snapshot(&self) -> ToolBatchSnapshot {
+    pub(crate) fn to_checkpoint(&self) -> ToolBatchCheckpoint {
         let mode = match self.mode {
-            BatchExecutionMode::Sequential => BatchExecutionModeSnapshot::Sequential,
-            BatchExecutionMode::Shared => BatchExecutionModeSnapshot::Shared,
+            BatchExecutionMode::Sequential => BatchExecutionModeCheckpoint::Sequential,
+            BatchExecutionMode::Shared => BatchExecutionModeCheckpoint::Shared,
         };
         let items = self
             .items
             .iter()
-            .map(|item| ToolCallItemSnapshot {
+            .map(|item| ToolCallItemCheckpoint {
                 call_index: item.call_index,
                 call_id: item.call_id.clone(),
                 tool_name: item.tool_name.clone(),
@@ -1557,30 +1318,21 @@ impl ToolBatch {
                 interrupts_run: item.interrupts_run,
                 schema_version: item.schema_version.clone(),
                 state: match &item.state {
-                    ToolCallItemState::Pending => ToolCallItemStateSnapshot::Pending,
+                    ToolCallItemState::Pending => ToolCallItemStateCheckpoint::Pending,
                     ToolCallItemState::Authorizing { operation_id } => {
-                        ToolCallItemStateSnapshot::Authorizing {
+                        ToolCallItemStateCheckpoint::Authorizing {
                             operation_id: *operation_id,
                         }
                     }
                     ToolCallItemState::PendingApprovalRequest { spec } => {
-                        ToolCallItemStateSnapshot::PendingApprovalRequest {
-                            spec: spec.to_snapshot(),
+                        ToolCallItemStateCheckpoint::PendingApprovalRequest {
+                            spec: spec.to_checkpoint(),
                         }
                     }
-                    ToolCallItemState::AwaitingWalForApproval {
-                        operation_id,
-                        required_watermark,
-                        spec,
-                    } => ToolCallItemStateSnapshot::AwaitingWalForApproval {
-                        operation_id: *operation_id,
-                        required_watermark: *required_watermark,
-                        spec: spec.to_snapshot(),
-                    },
                     ToolCallItemState::AwaitingApproval { operation_id, spec } => {
-                        ToolCallItemStateSnapshot::AwaitingApproval {
+                        ToolCallItemStateCheckpoint::AwaitingApproval {
                             operation_id: *operation_id,
-                            spec: spec.to_snapshot(),
+                            spec: spec.to_checkpoint(),
                         }
                     }
                     ToolCallItemState::ReadyToRun {
@@ -1589,22 +1341,7 @@ impl ToolBatch {
                         target_scope,
                         policy_version,
                         metadata,
-                    } => ToolCallItemStateSnapshot::ReadyToRun {
-                        canonical_arguments: canonical_arguments.clone(),
-                        args_hash: args_hash.clone(),
-                        target_scope: target_scope.clone(),
-                        policy_version: policy_version.clone(),
-                        metadata: metadata.clone(),
-                    },
-                    ToolCallItemState::AwaitingWalForRunTool {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        target_scope,
-                        policy_version,
-                        metadata,
-                    } => ToolCallItemStateSnapshot::AwaitingWalForRunTool {
-                        required_watermark: *required_watermark,
+                    } => ToolCallItemStateCheckpoint::ReadyToRun {
                         canonical_arguments: canonical_arguments.clone(),
                         args_hash: args_hash.clone(),
                         target_scope: target_scope.clone(),
@@ -1615,7 +1352,7 @@ impl ToolBatch {
                         operation_id,
                         canonical_arguments,
                         args_hash,
-                    } => ToolCallItemStateSnapshot::Running {
+                    } => ToolCallItemStateCheckpoint::Running {
                         operation_id: *operation_id,
                         canonical_arguments: canonical_arguments.clone(),
                         args_hash: args_hash.clone(),
@@ -1623,40 +1360,22 @@ impl ToolBatch {
                     ToolCallItemState::PendingCollab {
                         canonical_arguments,
                         args_hash,
-                    } => ToolCallItemStateSnapshot::PendingCollab {
+                    } => ToolCallItemStateCheckpoint::PendingCollab {
                         canonical_arguments: canonical_arguments.clone(),
                         args_hash: args_hash.clone(),
                     },
                     ToolCallItemState::ApprovedCollab {
                         canonical_arguments,
                         args_hash,
-                    } => ToolCallItemStateSnapshot::ApprovedCollab {
+                    } => ToolCallItemStateCheckpoint::ApprovedCollab {
                         canonical_arguments: canonical_arguments.clone(),
                         args_hash: args_hash.clone(),
                     },
-                    ToolCallItemState::AwaitingWalForFork {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        already_approved,
-                    } => ToolCallItemStateSnapshot::AwaitingWalForFork {
-                        required_watermark: *required_watermark,
-                        canonical_arguments: canonical_arguments.clone(),
-                        args_hash: args_hash.clone(),
-                        already_approved: *already_approved,
-                    },
-                    ToolCallItemState::PendingChildCreate {
-                        operation_id,
-                        child_thread_id,
-                    } => ToolCallItemStateSnapshot::PendingChildCreate {
-                        operation_id: *operation_id,
-                        child_thread_id: child_thread_id.clone(),
-                    },
-                    ToolCallItemState::WaitingAgents => ToolCallItemStateSnapshot::WaitingAgents,
+                    ToolCallItemState::WaitingAgents => ToolCallItemStateCheckpoint::WaitingAgents,
                     ToolCallItemState::Completed {
                         outcome,
                         event_emitted,
-                    } => ToolCallItemStateSnapshot::Completed {
+                    } => ToolCallItemStateCheckpoint::Completed {
                         content: outcome.content.clone(),
                         is_error: outcome.is_error,
                         side_effect_status: outcome.side_effect_status,
@@ -1666,7 +1385,7 @@ impl ToolBatch {
                 },
             })
             .collect();
-        ToolBatchSnapshot {
+        ToolBatchCheckpoint {
             mode,
             items,
             interrupted_by_tool: self.interrupted_by_tool,
@@ -1674,10 +1393,10 @@ impl ToolBatch {
         }
     }
 
-    pub(crate) fn from_snapshot(snap: ToolBatchSnapshot) -> Self {
+    pub(crate) fn from_checkpoint(snap: ToolBatchCheckpoint) -> Self {
         let mode = match snap.mode {
-            BatchExecutionModeSnapshot::Sequential => BatchExecutionMode::Sequential,
-            BatchExecutionModeSnapshot::Shared => BatchExecutionMode::Shared,
+            BatchExecutionModeCheckpoint::Sequential => BatchExecutionMode::Sequential,
+            BatchExecutionModeCheckpoint::Shared => BatchExecutionMode::Shared,
         };
         let items = snap
             .items
@@ -1685,31 +1404,22 @@ impl ToolBatch {
             .map(|item| {
                 let collab_kind = classify_builtin_collab_tool(&item.tool_name);
                 let state = match item.state {
-                    ToolCallItemStateSnapshot::Pending => ToolCallItemState::Pending,
-                    ToolCallItemStateSnapshot::Authorizing { operation_id } => {
+                    ToolCallItemStateCheckpoint::Pending => ToolCallItemState::Pending,
+                    ToolCallItemStateCheckpoint::Authorizing { operation_id } => {
                         ToolCallItemState::Authorizing { operation_id }
                     }
-                    ToolCallItemStateSnapshot::PendingApprovalRequest { spec } => {
+                    ToolCallItemStateCheckpoint::PendingApprovalRequest { spec } => {
                         ToolCallItemState::PendingApprovalRequest {
-                            spec: FrozenApprovalSpec::from_snapshot(spec),
+                            spec: FrozenApprovalSpec::from_checkpoint(spec),
                         }
                     }
-                    ToolCallItemStateSnapshot::AwaitingWalForApproval {
-                        operation_id,
-                        required_watermark,
-                        spec,
-                    } => ToolCallItemState::AwaitingWalForApproval {
-                        operation_id,
-                        required_watermark,
-                        spec: FrozenApprovalSpec::from_snapshot(spec),
-                    },
-                    ToolCallItemStateSnapshot::AwaitingApproval { operation_id, spec } => {
+                    ToolCallItemStateCheckpoint::AwaitingApproval { operation_id, spec } => {
                         ToolCallItemState::AwaitingApproval {
                             operation_id,
-                            spec: FrozenApprovalSpec::from_snapshot(spec),
+                            spec: FrozenApprovalSpec::from_checkpoint(spec),
                         }
                     }
-                    ToolCallItemStateSnapshot::ReadyToRun {
+                    ToolCallItemStateCheckpoint::ReadyToRun {
                         canonical_arguments,
                         args_hash,
                         target_scope,
@@ -1722,22 +1432,7 @@ impl ToolBatch {
                         policy_version,
                         metadata,
                     },
-                    ToolCallItemStateSnapshot::AwaitingWalForRunTool {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        target_scope,
-                        policy_version,
-                        metadata,
-                    } => ToolCallItemState::AwaitingWalForRunTool {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        target_scope,
-                        policy_version,
-                        metadata,
-                    },
-                    ToolCallItemStateSnapshot::Running {
+                    ToolCallItemStateCheckpoint::Running {
                         operation_id,
                         canonical_arguments,
                         args_hash,
@@ -1746,40 +1441,22 @@ impl ToolBatch {
                         canonical_arguments,
                         args_hash,
                     },
-                    ToolCallItemStateSnapshot::PendingCollab {
+                    ToolCallItemStateCheckpoint::PendingCollab {
                         canonical_arguments,
                         args_hash,
                     } => ToolCallItemState::PendingCollab {
                         canonical_arguments,
                         args_hash,
                     },
-                    ToolCallItemStateSnapshot::ApprovedCollab {
+                    ToolCallItemStateCheckpoint::ApprovedCollab {
                         canonical_arguments,
                         args_hash,
                     } => ToolCallItemState::ApprovedCollab {
                         canonical_arguments,
                         args_hash,
                     },
-                    ToolCallItemStateSnapshot::AwaitingWalForFork {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        already_approved,
-                    } => ToolCallItemState::AwaitingWalForFork {
-                        required_watermark,
-                        canonical_arguments,
-                        args_hash,
-                        already_approved,
-                    },
-                    ToolCallItemStateSnapshot::PendingChildCreate {
-                        operation_id,
-                        child_thread_id,
-                    } => ToolCallItemState::PendingChildCreate {
-                        operation_id,
-                        child_thread_id,
-                    },
-                    ToolCallItemStateSnapshot::WaitingAgents => ToolCallItemState::WaitingAgents,
-                    ToolCallItemStateSnapshot::Completed {
+                    ToolCallItemStateCheckpoint::WaitingAgents => ToolCallItemState::WaitingAgents,
+                    ToolCallItemStateCheckpoint::Completed {
                         content,
                         is_error,
                         side_effect_status,
@@ -1817,13 +1494,9 @@ impl ToolBatch {
     }
 
     /// Returns `true` ONLY when this tool batch represents a purely quiescent `WaitingApproval`
-    /// pause with zero sibling in-flight `RunModel`, `AuthorizeTool`, `RunTool`, `CreateThread`,
-    /// `ForkThread`, or runnable work interrupted by the crash.
-    pub(crate) fn is_purely_quiescent_waiting_approval(
-        &self,
-        persisted_watermark: Option<EntryId>,
-        has_in_flight_model: bool,
-    ) -> bool {
+    /// pause with zero sibling in-flight `RunModel`, `AuthorizeTool`, or `RunTool` work and zero
+    /// runnable work interrupted by the crash.
+    pub(crate) fn is_purely_quiescent_waiting_approval(&self, has_in_flight_model: bool) -> bool {
         if has_in_flight_model || self.interrupted_by_tool.is_some() {
             return false;
         }
@@ -1848,14 +1521,6 @@ impl ToolBatch {
                             }
                             saw_pending_approval = true;
                         }
-                        ToolCallItemState::AwaitingWalForApproval {
-                            required_watermark, ..
-                        } if persisted_watermark.is_some_and(|wm| wm >= *required_watermark) => {
-                            if saw_pending_approval {
-                                return false;
-                            }
-                            saw_pending_approval = true;
-                        }
                         ToolCallItemState::Pending
                         | ToolCallItemState::PendingCollab { .. }
                         | ToolCallItemState::ReadyToRun { .. } => {
@@ -1875,11 +1540,6 @@ impl ToolBatch {
                         ToolCallItemState::AwaitingApproval { .. } => {
                             saw_pending_approval = true;
                         }
-                        ToolCallItemState::AwaitingWalForApproval {
-                            required_watermark, ..
-                        } if persisted_watermark.is_some_and(|wm| wm >= *required_watermark) => {
-                            saw_pending_approval = true;
-                        }
                         _ => return false,
                     }
                 }
@@ -1888,7 +1548,7 @@ impl ToolBatch {
         }
     }
 
-    /// Recovers a purely quiescent `WaitingApproval` batch during `Runtime::restore`:
+    /// Recovers a purely quiescent `WaitingApproval` batch during `Runtime::recover`:
     /// - Under `RestorePolicy::PreserveValidApprovals` with `now < approval_deadline`: preserves
     ///   valid frozen approvals, re-emitting `Operation::RequestApproval` + `ApprovalRequested`
     ///   with a fresh monotonic `OperationId` under the new `RuntimeIncarnation`.
@@ -1906,8 +1566,7 @@ impl ToolBatch {
 
         for item in &self.items {
             let spec = match &item.state {
-                ToolCallItemState::AwaitingApproval { spec, .. }
-                | ToolCallItemState::AwaitingWalForApproval { spec, .. } => spec,
+                ToolCallItemState::AwaitingApproval { spec, .. } => spec,
                 _ => continue,
             };
             let is_expired = restore_policy == RestorePolicy::ExpireApprovals
@@ -1923,23 +1582,21 @@ impl ToolBatch {
 
         let mut dispatches = Vec::new();
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
 
         if any_valid && !abort_triggered_by_expiry {
             for item in &mut self.items {
                 let (old_op_id, spec) =
                     match std::mem::replace(&mut item.state, ToolCallItemState::Pending) {
-                        ToolCallItemState::AwaitingApproval { operation_id, spec }
-                        | ToolCallItemState::AwaitingWalForApproval {
-                            operation_id, spec, ..
-                        } => (operation_id, spec),
+                        ToolCallItemState::AwaitingApproval { operation_id, spec } => {
+                            (operation_id, spec)
+                        }
                         other => {
                             item.state = other;
                             continue;
                         }
                     };
                 if now.is_due(spec.approval_deadline) {
-                    let reason = "approval deadline expired during restore".to_string();
+                    let reason = "approval deadline expired during recover".to_string();
                     let outcome = ResolvedToolOutcome::error(
                         "approval_expired",
                         reason.clone(),
@@ -1952,14 +1609,6 @@ impl ToolBatch {
                         tool_name: item.tool_name.clone(),
                         outcome: ApprovalResolutionOutcome::Expired,
                         reason: Some(reason.clone()),
-                    });
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                        operation_id: old_op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Expired,
-                        reason: Some(reason),
                     });
                     events.push(item.completion_event_payload(&outcome));
                     item.state = ToolCallItemState::Completed {
@@ -1982,16 +1631,12 @@ impl ToolBatch {
                     };
                 }
             }
-            QuiescentApprovalRecovery::Preserved {
-                dispatches,
-                events,
-                wal_entries,
-            }
+            QuiescentApprovalRecovery::Preserved { dispatches, events }
         } else {
             let expire_reason = if restore_policy == RestorePolicy::ExpireApprovals {
                 "approval expired by restore policy".to_string()
             } else {
-                "approval deadline expired during restore".to_string()
+                "approval deadline expired during recover".to_string()
             };
             for item in &mut self.items {
                 if let Some(ev) = item.emit_pending_completion_event() {
@@ -2008,10 +1653,7 @@ impl ToolBatch {
                             event_emitted,
                         };
                     }
-                    ToolCallItemState::AwaitingApproval { operation_id, spec }
-                    | ToolCallItemState::AwaitingWalForApproval {
-                        operation_id, spec, ..
-                    } => {
+                    ToolCallItemState::AwaitingApproval { operation_id, spec } => {
                         let is_expired = restore_policy == RestorePolicy::ExpireApprovals
                             || now.is_due(spec.approval_deadline);
                         let (resolution_outcome, code, reason) = if is_expired {
@@ -2028,14 +1670,6 @@ impl ToolBatch {
                             )
                         };
                         events.push(RuntimeEventPayload::ApprovalResolved {
-                            operation_id,
-                            call_index: item.call_index,
-                            call_id: item.call_id.clone(),
-                            tool_name: item.tool_name.clone(),
-                            outcome: resolution_outcome,
-                            reason: Some(reason.clone()),
-                        });
-                        wal_entries.push(TranscriptEntryKind::ApprovalResolved {
                             operation_id,
                             call_index: item.call_index,
                             call_id: item.call_id.clone(),
@@ -2067,25 +1701,19 @@ impl ToolBatch {
             }
             QuiescentApprovalRecovery::ExpiredAndSettled {
                 events,
-                wal_entries,
                 reason: expire_reason,
             }
         }
     }
 
-    /// Settles all unfinished items in a crashed / non-quiescent tool batch during `Runtime::restore`:
+    /// Settles all unfinished items in a crashed / non-quiescent tool batch during `Runtime::recover`:
     /// - Preserves already-`Completed` results untouched.
-    /// - Marks unclosed `RunTool` (and committed WAL `ToolStarted` / `PendingChildCreate` /
-    ///   committed WAL `ForkThread`) as `interrupted` with `side_effect_status = Unknown`.
+    /// - Marks unclosed `RunTool` as `interrupted` with `side_effect_status = Unknown` (the tool
+    ///   may have produced external side effects before the crash).
     /// - Marks unclosed `AuthorizeTool`, pending approvals in half-crashed mixed batches, and
     ///   unstarted calls as `interrupted` with `side_effect_status = None`.
-    pub(crate) fn settle_for_restore(
-        &mut self,
-        persisted_watermark: Option<EntryId>,
-        reason: &str,
-    ) -> BatchRestoreSettleResult {
+    pub(crate) fn settle_for_recover(&mut self, reason: &str) -> BatchRecoverSettleResult {
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
 
         for item in &mut self.items {
             if let Some(ev) = item.emit_pending_completion_event() {
@@ -2094,8 +1722,7 @@ impl ToolBatch {
             }
             match &item.state {
                 ToolCallItemState::Completed { .. } => {}
-                ToolCallItemState::Running { .. }
-                | ToolCallItemState::PendingChildCreate { .. } => {
+                ToolCallItemState::Running { .. } => {
                     let outcome = ResolvedToolOutcome::error(
                         "interrupted",
                         reason,
@@ -2107,67 +1734,9 @@ impl ToolBatch {
                         event_emitted: true,
                     };
                 }
-                ToolCallItemState::AwaitingWalForRunTool {
-                    required_watermark, ..
-                }
-                | ToolCallItemState::AwaitingWalForFork {
-                    required_watermark, ..
-                } => {
-                    let se = if persisted_watermark.is_some_and(|wm| wm >= *required_watermark) {
-                        SideEffectStatus::Unknown
-                    } else {
-                        SideEffectStatus::None
-                    };
-                    let outcome = ResolvedToolOutcome::error("interrupted", reason, se);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
-                        outcome,
-                        event_emitted: true,
-                    };
-                }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
                     events.push(RuntimeEventPayload::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Aborted,
-                        reason: Some(reason.to_string()),
-                    });
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        outcome: ApprovalResolutionOutcome::Aborted,
-                        reason: Some(reason.to_string()),
-                    });
-                    let outcome =
-                        ResolvedToolOutcome::error("interrupted", reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
-                        outcome,
-                        event_emitted: true,
-                    };
-                }
-                ToolCallItemState::AwaitingWalForApproval {
-                    operation_id,
-                    required_watermark,
-                    ..
-                } => {
-                    let op_id = *operation_id;
-                    if persisted_watermark.is_some_and(|wm| wm >= *required_watermark) {
-                        events.push(RuntimeEventPayload::ApprovalResolved {
-                            operation_id: op_id,
-                            call_index: item.call_index,
-                            call_id: item.call_id.clone(),
-                            tool_name: item.tool_name.clone(),
-                            outcome: ApprovalResolutionOutcome::Aborted,
-                            reason: Some(reason.to_string()),
-                        });
-                    }
-                    wal_entries.push(TranscriptEntryKind::ApprovalResolved {
                         operation_id: op_id,
                         call_index: item.call_index,
                         call_id: item.call_id.clone(),
@@ -2202,9 +1771,8 @@ impl ToolBatch {
         }
 
         let aggregate_side_effect_status = self.aggregate_side_effect_status();
-        BatchRestoreSettleResult {
+        BatchRecoverSettleResult {
             events,
-            wal_entries,
             aggregate_side_effect_status,
         }
     }
@@ -2212,15 +1780,10 @@ impl ToolBatch {
     pub(crate) fn advance(
         &mut self,
         ctx: BatchExecContext<'_>,
-        now: LogicalTime,
-        is_durable: bool,
-        persisted_watermark: Option<EntryId>,
         counters: &mut IdCounters,
     ) -> BatchAdvanceResult {
         let mut dispatches = Vec::new();
         let mut events = Vec::new();
-        let mut wal_entries = Vec::new();
-        let mut abort_run: Option<String> = None;
 
         // If a RunInterruptingTool has already succeeded cleanly, skip all trailing calls
         // without dispatching them so the batch can commit paired results and settle into WaitingInput.
@@ -2253,14 +1816,12 @@ impl ToolBatch {
             return BatchAdvanceResult {
                 dispatches,
                 events,
-                wal_entries,
                 next_phase: None,
                 waiting_approval_quiescent: false,
                 waiting_agents: false,
                 pending_collab_action: None,
                 ready_to_commit: true,
                 interrupted_run: true,
-                abort_run: None,
             };
         }
 
@@ -2272,13 +1833,9 @@ impl ToolBatch {
                 let mut pending_collab_action = None;
 
                 let mut state = AdvanceState {
-                    now,
-                    is_durable,
-                    persisted_watermark,
                     counters,
                     dispatches: &mut dispatches,
                     events: &mut events,
-                    wal_entries: &mut wal_entries,
                 };
 
                 for item in &mut self.items {
@@ -2288,16 +1845,8 @@ impl ToolBatch {
                     }
                     match advance_item(item, ctx, &mut state) {
                         ItemAdvanceOutcome::Completed => {}
-                        ItemAdvanceOutcome::AbortRun(reason) => {
-                            abort_run = Some(reason);
-                            break;
-                        }
                         ItemAdvanceOutcome::Authorizing => {
                             next_phase = Some(RunPhase::AwaitAuthorize);
-                            break;
-                        }
-                        ItemAdvanceOutcome::AwaitingWal => {
-                            next_phase = Some(RunPhase::AwaitingWal);
                             break;
                         }
                         ItemAdvanceOutcome::AwaitingApproval => {
@@ -2319,8 +1868,7 @@ impl ToolBatch {
                     }
                 }
 
-                let ready_to_commit = abort_run.is_none()
-                    && next_phase.is_none()
+                let ready_to_commit = next_phase.is_none()
                     && !waiting_approval_quiescent
                     && !waiting_agents
                     && pending_collab_action.is_none()
@@ -2332,30 +1880,23 @@ impl ToolBatch {
                 BatchAdvanceResult {
                     dispatches,
                     events,
-                    wal_entries,
                     next_phase,
                     waiting_approval_quiescent,
                     waiting_agents,
                     pending_collab_action,
                     ready_to_commit,
                     interrupted_run: false,
-                    abort_run,
                 }
             }
             BatchExecutionMode::Shared => {
                 let mut any_running = false;
                 let mut any_authorizing = false;
-                let mut any_awaiting_wal = false;
                 let mut any_awaiting_approval = false;
 
                 let mut state = AdvanceState {
-                    now,
-                    is_durable,
-                    persisted_watermark,
                     counters,
                     dispatches: &mut dispatches,
                     events: &mut events,
-                    wal_entries: &mut wal_entries,
                 };
 
                 for item in &mut self.items {
@@ -2365,16 +1906,8 @@ impl ToolBatch {
                     }
                     match advance_item(item, ctx, &mut state) {
                         ItemAdvanceOutcome::Completed => {}
-                        ItemAdvanceOutcome::AbortRun(reason) => {
-                            if abort_run.is_none() {
-                                abort_run = Some(reason);
-                            }
-                        }
                         ItemAdvanceOutcome::Authorizing => {
                             any_authorizing = true;
-                        }
-                        ItemAdvanceOutcome::AwaitingWal => {
-                            any_awaiting_wal = true;
                         }
                         ItemAdvanceOutcome::AwaitingApproval => {
                             any_awaiting_approval = true;
@@ -2389,22 +1922,16 @@ impl ToolBatch {
                     }
                 }
 
-                let next_phase = if any_awaiting_wal && !any_running && !any_authorizing {
-                    Some(RunPhase::AwaitingWal)
-                } else if any_running {
+                let next_phase = if any_running {
                     Some(RunPhase::AwaitTools)
                 } else if any_authorizing {
                     Some(RunPhase::AwaitAuthorize)
-                } else if any_awaiting_wal {
-                    Some(RunPhase::AwaitingWal)
                 } else {
                     None
                 };
 
-                let waiting_approval_quiescent =
-                    abort_run.is_none() && next_phase.is_none() && any_awaiting_approval;
-                let ready_to_commit = abort_run.is_none()
-                    && next_phase.is_none()
+                let waiting_approval_quiescent = next_phase.is_none() && any_awaiting_approval;
+                let ready_to_commit = next_phase.is_none()
                     && !waiting_approval_quiescent
                     && self
                         .items
@@ -2414,14 +1941,12 @@ impl ToolBatch {
                 BatchAdvanceResult {
                     dispatches,
                     events,
-                    wal_entries,
                     next_phase,
                     waiting_approval_quiescent,
                     waiting_agents: false,
                     pending_collab_action: None,
                     ready_to_commit,
                     interrupted_run: false,
-                    abort_run,
                 }
             }
         }
@@ -2449,12 +1974,10 @@ impl ToolBatch {
 enum ItemAdvanceOutcome {
     Completed,
     Authorizing,
-    AwaitingWal,
     AwaitingApproval,
     Running,
     WaitingAgents,
     NeedsCollabAction(PendingCollabAction),
-    AbortRun(String),
 }
 
 #[derive(Clone, Copy)]
@@ -2466,13 +1989,9 @@ pub(crate) struct BatchExecContext<'a> {
 }
 
 struct AdvanceState<'a> {
-    now: LogicalTime,
-    is_durable: bool,
-    persisted_watermark: Option<EntryId>,
     counters: &'a mut IdCounters,
     dispatches: &'a mut Vec<DispatchedToolOp>,
     events: &'a mut Vec<RuntimeEventPayload>,
-    wal_entries: &'a mut Vec<(EntryId, TranscriptEntryKind)>,
 }
 
 fn advance_item(
@@ -2512,108 +2031,12 @@ fn advance_item(
                 return ItemAdvanceOutcome::Completed;
             };
             let op_id = state.counters.alloc_operation_id();
-            if state.is_durable {
-                let entry_id = state.counters.alloc_entry_id();
-                state.wal_entries.push((
-                    entry_id,
-                    TranscriptEntryKind::ApprovalRequested {
-                        operation_id: op_id,
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        canonical_arguments: spec.canonical_arguments.clone(),
-                        args_hash: spec.args_hash.clone(),
-                        schema_version: item.schema_version.clone(),
-                        target_scope: spec.target_scope.clone(),
-                        policy_version: spec.policy_version.clone(),
-                        approval_deadline: spec.approval_deadline,
-                        on_reject: spec.on_reject,
-                        metadata: spec.metadata.clone(),
-                    },
-                ));
-                item.state = ToolCallItemState::AwaitingWalForApproval {
-                    operation_id: op_id,
-                    required_watermark: entry_id,
-                    spec,
-                };
-                ItemAdvanceOutcome::AwaitingWal
-            } else {
-                emit_approval_request(item, ctx, op_id, &spec, state.dispatches, state.events);
-                item.state = ToolCallItemState::AwaitingApproval {
-                    operation_id: op_id,
-                    spec,
-                };
-                ItemAdvanceOutcome::AwaitingApproval
-            }
-        }
-        ToolCallItemState::AwaitingWalForApproval {
-            required_watermark, ..
-        } => {
-            if !state
-                .persisted_watermark
-                .is_some_and(|wm| wm >= *required_watermark)
-            {
-                return ItemAdvanceOutcome::AwaitingWal;
-            }
-            let old_state = std::mem::replace(&mut item.state, ToolCallItemState::Pending);
-            let ToolCallItemState::AwaitingWalForApproval {
-                operation_id, spec, ..
-            } = old_state
-            else {
-                item.state = old_state;
-                return ItemAdvanceOutcome::AwaitingWal;
+            emit_approval_request(item, ctx, op_id, &spec, state.dispatches, state.events);
+            item.state = ToolCallItemState::AwaitingApproval {
+                operation_id: op_id,
+                spec,
             };
-            if state.now.is_due(spec.approval_deadline) {
-                let reason = "approval deadline expired".to_string();
-                let outcome = ResolvedToolOutcome::error(
-                    "approval_expired",
-                    reason.clone(),
-                    SideEffectStatus::None,
-                );
-                state.events.push(RuntimeEventPayload::ApprovalResolved {
-                    operation_id,
-                    call_index: item.call_index,
-                    call_id: item.call_id.clone(),
-                    tool_name: item.tool_name.clone(),
-                    outcome: ApprovalResolutionOutcome::Expired,
-                    reason: Some(reason.clone()),
-                });
-                if state.is_durable {
-                    let entry_id = state.counters.alloc_entry_id();
-                    state.wal_entries.push((
-                        entry_id,
-                        TranscriptEntryKind::ApprovalResolved {
-                            operation_id,
-                            call_index: item.call_index,
-                            call_id: item.call_id.clone(),
-                            tool_name: item.tool_name.clone(),
-                            outcome: ApprovalResolutionOutcome::Expired,
-                            reason: Some(reason.clone()),
-                        },
-                    ));
-                }
-                state.events.push(item.completion_event_payload(&outcome));
-                item.state = ToolCallItemState::Completed {
-                    outcome,
-                    event_emitted: true,
-                };
-                if spec.on_reject == ApprovalRejectionAction::AbortRun {
-                    ItemAdvanceOutcome::AbortRun(reason)
-                } else {
-                    ItemAdvanceOutcome::Completed
-                }
-            } else {
-                emit_approval_request(
-                    item,
-                    ctx,
-                    operation_id,
-                    &spec,
-                    state.dispatches,
-                    state.events,
-                );
-                item.state = ToolCallItemState::AwaitingApproval { operation_id, spec };
-                ItemAdvanceOutcome::AwaitingApproval
-            }
+            ItemAdvanceOutcome::AwaitingApproval
         }
         ToolCallItemState::AwaitingApproval { .. } => ItemAdvanceOutcome::AwaitingApproval,
         ToolCallItemState::ReadyToRun { .. } => {
@@ -2628,67 +2051,6 @@ fn advance_item(
             else {
                 item.state = old_state;
                 return ItemAdvanceOutcome::Completed;
-            };
-            if state.is_durable && !item.read_only {
-                let entry_id = state.counters.alloc_entry_id();
-                state.wal_entries.push((
-                    entry_id,
-                    TranscriptEntryKind::ToolStarted {
-                        call_index: item.call_index,
-                        call_id: item.call_id.clone(),
-                        tool_name: item.tool_name.clone(),
-                        canonical_arguments: canonical_arguments.clone(),
-                        args_hash: args_hash.clone(),
-                        read_only: false,
-                    },
-                ));
-                item.state = ToolCallItemState::AwaitingWalForRunTool {
-                    required_watermark: entry_id,
-                    canonical_arguments,
-                    args_hash,
-                    target_scope,
-                    policy_version,
-                    metadata,
-                };
-                ItemAdvanceOutcome::AwaitingWal
-            } else {
-                emit_run_tool(
-                    item,
-                    ctx,
-                    AuthorizedToolExecSpec {
-                        canonical_arguments,
-                        args_hash,
-                        target_scope,
-                        policy_version,
-                        metadata,
-                    },
-                    state.counters,
-                    state.dispatches,
-                );
-                ItemAdvanceOutcome::Running
-            }
-        }
-        ToolCallItemState::AwaitingWalForRunTool {
-            required_watermark, ..
-        } => {
-            if !state
-                .persisted_watermark
-                .is_some_and(|wm| wm >= *required_watermark)
-            {
-                return ItemAdvanceOutcome::AwaitingWal;
-            }
-            let old_state = std::mem::replace(&mut item.state, ToolCallItemState::Pending);
-            let ToolCallItemState::AwaitingWalForRunTool {
-                canonical_arguments,
-                args_hash,
-                target_scope,
-                policy_version,
-                metadata,
-                ..
-            } = old_state
-            else {
-                item.state = old_state;
-                return ItemAdvanceOutcome::AwaitingWal;
             };
             emit_run_tool(
                 item,
@@ -2705,9 +2067,7 @@ fn advance_item(
             );
             ItemAdvanceOutcome::Running
         }
-        ToolCallItemState::Running { .. } | ToolCallItemState::PendingChildCreate { .. } => {
-            ItemAdvanceOutcome::Running
-        }
+        ToolCallItemState::Running { .. } => ItemAdvanceOutcome::Running,
         ToolCallItemState::WaitingAgents => ItemAdvanceOutcome::WaitingAgents,
         ToolCallItemState::PendingCollab {
             canonical_arguments,
@@ -2739,30 +2099,6 @@ fn advance_item(
                 canonical_arguments: canonical_arguments.clone(),
                 args_hash: args_hash.clone(),
                 already_approved: true,
-            })
-        }
-        ToolCallItemState::AwaitingWalForFork {
-            required_watermark,
-            canonical_arguments,
-            args_hash,
-            already_approved,
-        } => {
-            if !state
-                .persisted_watermark
-                .is_some_and(|wm| wm >= *required_watermark)
-            {
-                return ItemAdvanceOutcome::AwaitingWal;
-            }
-            let Some(kind) = item.collab_kind else {
-                return ItemAdvanceOutcome::Completed;
-            };
-            ItemAdvanceOutcome::NeedsCollabAction(PendingCollabAction {
-                call_index: item.call_index,
-                call_id: item.call_id.clone(),
-                kind,
-                canonical_arguments: canonical_arguments.clone(),
-                args_hash: args_hash.clone(),
-                already_approved: *already_approved,
             })
         }
     }

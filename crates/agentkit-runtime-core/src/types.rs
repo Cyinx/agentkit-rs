@@ -8,23 +8,12 @@ use crate::compaction::{CompactionPolicy, CompactionReason};
 use crate::error::CoreError;
 use crate::hash::sha256_hex;
 use crate::ids::{
-    CheckpointId, EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId,
-    ThreadId, ToolCallId,
+    EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId, ThreadId,
+    ToolCallId,
 };
 use crate::protocol::{ApprovalRejectionAction, ApprovalResolutionOutcome, RunOutcome};
-use crate::snapshot::RuntimeSnapshot;
 
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
-pub const DEFAULT_PERSIST_RETRY_INITIAL_BACKOFF_MS: u64 = 100;
-pub const DEFAULT_PERSIST_RETRY_MAX_BACKOFF_MS: u64 = 5_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PersistenceMode {
-    Durable,
-    Ephemeral,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,21 +24,17 @@ pub enum ToolAuthorizationMode {
     SkipInTests,
 }
 
-/// Twelve explicit `Thread` lifecycle states defined by the runtime contract.
+/// Eight explicit `Thread` lifecycle states defined by the runtime contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ThreadStatus {
-    PendingCreate,
-    Loading,
     Idle,
     Running,
     WaitingApproval,
     WaitingAgents,
     WaitingInput,
     Compacting,
-    Closing,
-    OrphanCleanupPending,
     Closed,
     Errored,
 }
@@ -62,7 +47,6 @@ pub enum RunPhase {
     AwaitModel,
     AwaitAuthorize,
     AwaitTools,
-    AwaitingWal,
     AwaitingSlot,
     RetryWait,
 }
@@ -78,7 +62,7 @@ pub enum DurabilityClass {
 }
 
 /// Content-addressed blob reference reserved from Phase 0 so large binary/tool payloads stay
-/// outside `DirtyCut`s and snapshots.
+/// outside transcripts and checkpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BlobRef {
@@ -596,13 +580,6 @@ pub struct RuntimeConfig {
     pub tools: Vec<ToolSpec>,
     pub max_active_main_runs: usize,
     pub max_active_sub_runs: usize,
-    pub max_persist_retries: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persist_retry_initial_backoff_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persist_retry_max_backoff_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closing_persist_timeout_ms: Option<u64>,
     #[serde(default)]
     pub enable_collab_tools: bool,
     #[serde(default = "default_max_depth")]
@@ -638,10 +615,6 @@ impl RuntimeConfig {
             tools: Vec::new(),
             max_active_main_runs: 4,
             max_active_sub_runs: 4,
-            max_persist_retries: 3,
-            persist_retry_initial_backoff_ms: None,
-            persist_retry_max_backoff_ms: None,
-            closing_persist_timeout_ms: None,
             enable_collab_tools: false,
             max_depth: DEFAULT_MAX_DEPTH,
             max_children_per_parent: DEFAULT_MAX_CHILDREN_PER_PARENT,
@@ -707,26 +680,6 @@ impl RuntimeConfig {
         self
     }
 
-    pub fn with_max_persist_retries(mut self, retries: u32) -> Self {
-        self.max_persist_retries = retries;
-        self
-    }
-
-    pub fn with_persist_retry_initial_backoff_ms(mut self, backoff_ms: u64) -> Self {
-        self.persist_retry_initial_backoff_ms = Some(backoff_ms);
-        self
-    }
-
-    pub fn with_persist_retry_max_backoff_ms(mut self, backoff_ms: u64) -> Self {
-        self.persist_retry_max_backoff_ms = Some(backoff_ms);
-        self
-    }
-
-    pub fn with_closing_persist_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.closing_persist_timeout_ms = Some(timeout_ms);
-        self
-    }
-
     pub fn with_enable_collab_tools(mut self, enabled: bool) -> Self {
         self.enable_collab_tools = enabled;
         self
@@ -761,36 +714,12 @@ impl RuntimeConfig {
         self.compaction_policy = policy;
         self
     }
-
-    /// Computes deterministic exponential backoff delay in milliseconds for a failed
-    /// `PersistCommitBatch` attempt (1-based).
-    pub fn compute_persist_backoff_ms(
-        &self,
-        failed_attempt: u32,
-        retry_after_ms: Option<u64>,
-    ) -> u64 {
-        let initial = self
-            .persist_retry_initial_backoff_ms
-            .unwrap_or(DEFAULT_PERSIST_RETRY_INITIAL_BACKOFF_MS);
-        let max_ms = self
-            .persist_retry_max_backoff_ms
-            .unwrap_or(DEFAULT_PERSIST_RETRY_MAX_BACKOFF_MS)
-            .max(initial);
-        let exponent = failed_attempt.saturating_sub(1);
-        let factor = 2u64.saturating_pow(exponent);
-        let computed = initial.saturating_mul(factor).min(max_ms);
-        match retry_after_ms {
-            Some(hint) => computed.max(hint).min(max_ms),
-            None => computed,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AttachThreadSpec {
     pub thread_id: ThreadId,
-    pub persistence_mode: PersistenceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -798,58 +727,19 @@ pub struct AttachThreadSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_entries: Vec<TranscriptEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppress_parent_notify: Option<bool>,
 }
 
 impl AttachThreadSpec {
-    pub fn new(thread_id: ThreadId, persistence_mode: PersistenceMode) -> Self {
+    pub fn new(thread_id: ThreadId) -> Self {
         Self {
             thread_id,
-            persistence_mode,
             parent_thread_id: None,
             system_prompt: None,
             initial_entries: Vec::new(),
-            persisted_watermark: None,
             suppress_parent_notify: None,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ColdThreadSpec {
-    pub thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_thread_id: Option<ThreadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub leaf_id: Option<EntryId>,
-}
-
-/// Immutable contiguous slice of unpersisted log entries for a Durable `Thread`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct DirtyCut {
-    pub thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_watermark: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_watermark: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub leaf_id: Option<EntryId>,
-    pub entries: Vec<TranscriptEntry>,
-}
-
-/// Atomic persistence unit committed to the `Store` in a single transaction (ADR-0001).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct CommitBatch {
-    pub checkpoint_id: CheckpointId,
-    pub dirty_cuts: Vec<DirtyCut>,
-    pub snapshot: RuntimeSnapshot,
 }
 
 pub(crate) fn validate_thread_id(thread_id: &ThreadId) -> Result<(), CoreError> {
@@ -892,7 +782,10 @@ pub struct ThreadView {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<ThreadId>,
-    pub persistence_mode: PersistenceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<(ThreadId, EntryId)>,
+    pub depth: u32,
+    pub created_at: LogicalTime,
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_phase: Option<RunPhase>,
@@ -902,13 +795,16 @@ pub struct ThreadView {
     pub active_step_id: Option<StepId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<SystemPrompt>,
+    /// Start of the in-memory active context window; `None` means the window starts at the
+    /// first entry. Entries before it are superseded by the latest `Compaction` barrier and
+    /// remain readable only through the outer caller's storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_from_entry_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_id: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
+    /// Number of entries currently held in the in-memory active window (`transcript.len()`).
     pub entry_count: usize,
     pub transcript: Vec<TranscriptEntry>,
-    pub loaded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<PendingApprovalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,15 +821,15 @@ pub struct ThreadSummary {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<(ThreadId, EntryId)>,
+    pub depth: u32,
     pub child_thread_ids: Vec<ThreadId>,
-    pub persistence_mode: PersistenceMode,
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_id: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_version: Option<u64>,
 }
@@ -945,7 +841,6 @@ pub struct GraphView {
     pub session_id: SessionId,
     pub runtime_incarnation: RuntimeIncarnation,
     pub last_logical_time: LogicalTime,
-    pub owner_fenced: bool,
     pub threads: Vec<ThreadSummary>,
     pub active_main_runs: usize,
     pub active_sub_runs: usize,

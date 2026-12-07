@@ -6,8 +6,7 @@
       "durability": "durable",
       "thread_id": "root",
       "payload": {
-        "event_type": "thread_attached",
-        "persistence_mode": "durable"
+        "event_type": "thread_attached"
       }
     },
     {
@@ -99,11 +98,13 @@
       "runtime_incarnation": 1,
       "logical_time": 150,
       "durability": "durable",
-      "thread_id": "root",
+      "thread_id": "root/child-1",
+      "command_id": "cmd-spawn",
       "payload": {
-        "event_type": "commit_persisted",
-        "checkpoint_id": 1,
-        "persisted_watermark": 3
+        "event_type": "thread_spawned",
+        "parent_thread_id": "root",
+        "child_thread_id": "root/child-1",
+        "mode": "fork"
       }
     },
     {
@@ -111,9 +112,9 @@
       "logical_time": 160,
       "durability": "durable",
       "thread_id": "root",
+      "command_id": "cmd-close",
       "payload": {
-        "event_type": "owner_fenced",
-        "message": "stale owner epoch"
+        "event_type": "thread_closed"
       }
     },
     {
@@ -173,9 +174,6 @@
       "code": "non_monotonic_time",
       "previous": 500,
       "provided": 499
-    },
-    {
-      "code": "owner_fenced"
     },
     {
       "code": "thread_not_found",
@@ -298,11 +296,11 @@
     },
     {
       "code": "unsupported_schema_version",
-      "expected": 1,
-      "actual": 2
+      "expected": 2,
+      "actual": 3
     },
     {
-      "code": "corrupted_snapshot",
+      "code": "corrupted_checkpoint",
       "message": "cycle detected"
     },
     {

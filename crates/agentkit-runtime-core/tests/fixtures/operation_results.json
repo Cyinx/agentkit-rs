@@ -96,39 +96,5 @@
         }
       }
     }
-  },
-  {
-    "runtime_incarnation": 1,
-    "operation_id": 5,
-    "operation_kind": "persist_commit_batch",
-    "thread_id": "root",
-    "payload": {
-      "result_kind": "persist_commit_batch",
-      "checkpoint_id": 1,
-      "outcome": {
-        "ok": null
-      }
-    }
-  },
-  {
-    "runtime_incarnation": 1,
-    "operation_id": 6,
-    "operation_kind": "persist_commit_batch",
-    "thread_id": "root",
-    "payload": {
-      "result_kind": "persist_commit_batch",
-      "checkpoint_id": 2,
-      "outcome": {
-        "err": {
-          "code": "stale_owner_epoch",
-          "message": "lease superseded",
-          "kind": {
-            "category": "storage",
-            "failure_kind": "stale_owner_epoch"
-          },
-          "side_effect_status": "unknown"
-        }
-      }
-    }
   }
 ]

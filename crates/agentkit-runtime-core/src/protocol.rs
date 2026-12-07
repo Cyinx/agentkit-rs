@@ -5,17 +5,15 @@ use serde_json::Value;
 
 use crate::collab::{SpawnMode, WaitMode, WaitResult};
 use crate::compaction::{CompactionReason, CompactionSummary};
-use crate::error::{
-    CoreError, ModelFailureKind, OperationError, SideEffectStatus, StorageFailureKind,
-};
+use crate::error::{CoreError, ModelFailureKind, OperationError, SideEffectStatus};
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
 use crate::ids::{
-    CheckpointId, CommandId, EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId,
-    ThreadId, ToolCallId,
+    CommandId, EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId, ThreadId,
+    ToolCallId,
 };
 use crate::types::{
-    CanonicalMessage, CommitBatch, ContentBlock, DurabilityClass, MessageRole, ModelResponse,
-    PersistenceMode, SystemPrompt, ThreadStatus, ToolSpec, TranscriptEntry,
+    CanonicalMessage, ContentBlock, DurabilityClass, MessageRole, ModelResponse, SystemPrompt,
+    ThreadStatus, ToolSpec, TranscriptEntry,
 };
 
 // ---------------------------------------------------------------------------
@@ -149,16 +147,6 @@ pub struct CloseThreadCommand {
     pub thread_id: ThreadId,
 }
 
-/// Bounded shutdown convergence command: transitions all threads currently in
-/// `ThreadStatus::Closing` to `ThreadStatus::Closed` in strict parent-before-child order
-/// during the sole `Runtime::step(logical_time)` entry point while honestly preserving
-/// any uncommitted Durable watermarks for `ShutdownReport`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ConvergeClosingThreadsCommand {
-    pub command_id: CommandId,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CompactCommand {
@@ -190,7 +178,6 @@ pub enum RuntimeCommand {
     SetSystemPrompt(SetSystemPromptCommand),
     ResolveApproval(ResolveApprovalCommand),
     CloseThread(CloseThreadCommand),
-    ConvergeClosingThreads(ConvergeClosingThreadsCommand),
     Compact(CompactCommand),
     Wait(WaitCommand),
 }
@@ -205,24 +192,22 @@ impl RuntimeCommand {
             Self::SetSystemPrompt(c) => &c.command_id,
             Self::ResolveApproval(c) => &c.command_id,
             Self::CloseThread(c) => &c.command_id,
-            Self::ConvergeClosingThreads(c) => &c.command_id,
             Self::Compact(c) => &c.command_id,
             Self::Wait(c) => &c.command_id,
         }
     }
 
-    pub fn thread_id(&self) -> Option<&ThreadId> {
+    pub fn thread_id(&self) -> &ThreadId {
         match self {
-            Self::Prompt(c) => Some(&c.thread_id),
-            Self::Steer(c) => Some(&c.thread_id),
-            Self::FollowUp(c) => Some(&c.thread_id),
-            Self::Abort(c) => Some(&c.thread_id),
-            Self::SetSystemPrompt(c) => Some(&c.thread_id),
-            Self::ResolveApproval(c) => Some(&c.thread_id),
-            Self::CloseThread(c) => Some(&c.thread_id),
-            Self::ConvergeClosingThreads(_) => None,
-            Self::Compact(c) => Some(&c.thread_id),
-            Self::Wait(c) => Some(&c.thread_id),
+            Self::Prompt(c) => &c.thread_id,
+            Self::Steer(c) => &c.thread_id,
+            Self::FollowUp(c) => &c.thread_id,
+            Self::Abort(c) => &c.thread_id,
+            Self::SetSystemPrompt(c) => &c.thread_id,
+            Self::ResolveApproval(c) => &c.thread_id,
+            Self::CloseThread(c) => &c.thread_id,
+            Self::Compact(c) => &c.thread_id,
+            Self::Wait(c) => &c.thread_id,
         }
     }
 
@@ -235,7 +220,6 @@ impl RuntimeCommand {
             Self::SetSystemPrompt(_) => "set_system_prompt",
             Self::ResolveApproval(_) => "resolve_approval",
             Self::CloseThread(_) => "close_thread",
-            Self::ConvergeClosingThreads(_) => "converge_closing_threads",
             Self::Compact(_) => "compact",
             Self::Wait(_) => "wait",
         }
@@ -262,11 +246,6 @@ pub enum OperationKind {
     RequestApproval,
     RunTool,
     CompactContext,
-    PersistCommitBatch,
-    LoadThread,
-    CreateThread,
-    ForkThread,
-    DeleteThread,
     Cancel,
 }
 
@@ -362,56 +341,6 @@ pub struct CompactContextOperation {
     pub deadline: Option<LogicalTime>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct PersistCommitBatchOperation {
-    pub runtime_incarnation: RuntimeIncarnation,
-    pub operation_id: OperationId,
-    pub thread_id: ThreadId,
-    pub batch: CommitBatch,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct LoadThreadOperation {
-    pub runtime_incarnation: RuntimeIncarnation,
-    pub operation_id: OperationId,
-    pub thread_id: ThreadId,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct CreateThreadOperation {
-    pub runtime_incarnation: RuntimeIncarnation,
-    pub operation_id: OperationId,
-    pub thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_thread_id: Option<ThreadId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub initial_entries: Vec<TranscriptEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ForkThreadOperation {
-    pub runtime_incarnation: RuntimeIncarnation,
-    pub operation_id: OperationId,
-    pub thread_id: ThreadId,
-    pub source_thread_id: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_thread_id: Option<ThreadId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub seed_entries: Vec<TranscriptEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct DeleteThreadOperation {
-    pub runtime_incarnation: RuntimeIncarnation,
-    pub operation_id: OperationId,
-    pub thread_id: ThreadId,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CancelOperation {
@@ -434,11 +363,6 @@ pub enum Operation {
     RequestApproval(RequestApprovalOperation),
     RunTool(RunToolOperation),
     CompactContext(CompactContextOperation),
-    PersistCommitBatch(PersistCommitBatchOperation),
-    LoadThread(LoadThreadOperation),
-    CreateThread(CreateThreadOperation),
-    ForkThread(ForkThreadOperation),
-    DeleteThread(DeleteThreadOperation),
     Cancel(CancelOperation),
 }
 
@@ -450,11 +374,6 @@ impl Operation {
             Self::RequestApproval(_) => OperationKind::RequestApproval,
             Self::RunTool(_) => OperationKind::RunTool,
             Self::CompactContext(_) => OperationKind::CompactContext,
-            Self::PersistCommitBatch(_) => OperationKind::PersistCommitBatch,
-            Self::LoadThread(_) => OperationKind::LoadThread,
-            Self::CreateThread(_) => OperationKind::CreateThread,
-            Self::ForkThread(_) => OperationKind::ForkThread,
-            Self::DeleteThread(_) => OperationKind::DeleteThread,
             Self::Cancel(_) => OperationKind::Cancel,
         }
     }
@@ -466,11 +385,6 @@ impl Operation {
             Self::RequestApproval(op) => op.operation_id,
             Self::RunTool(op) => op.operation_id,
             Self::CompactContext(op) => op.operation_id,
-            Self::PersistCommitBatch(op) => op.operation_id,
-            Self::LoadThread(op) => op.operation_id,
-            Self::CreateThread(op) => op.operation_id,
-            Self::ForkThread(op) => op.operation_id,
-            Self::DeleteThread(op) => op.operation_id,
             Self::Cancel(op) => op.operation_id,
         }
     }
@@ -482,11 +396,6 @@ impl Operation {
             Self::RequestApproval(op) => op.runtime_incarnation,
             Self::RunTool(op) => op.runtime_incarnation,
             Self::CompactContext(op) => op.runtime_incarnation,
-            Self::PersistCommitBatch(op) => op.runtime_incarnation,
-            Self::LoadThread(op) => op.runtime_incarnation,
-            Self::CreateThread(op) => op.runtime_incarnation,
-            Self::ForkThread(op) => op.runtime_incarnation,
-            Self::DeleteThread(op) => op.runtime_incarnation,
             Self::Cancel(op) => op.runtime_incarnation,
         }
     }
@@ -498,11 +407,6 @@ impl Operation {
             Self::RequestApproval(op) => &op.thread_id,
             Self::RunTool(op) => &op.thread_id,
             Self::CompactContext(op) => &op.thread_id,
-            Self::PersistCommitBatch(op) => &op.thread_id,
-            Self::LoadThread(op) => &op.thread_id,
-            Self::CreateThread(op) => &op.thread_id,
-            Self::ForkThread(op) => &op.thread_id,
-            Self::DeleteThread(op) => &op.thread_id,
             Self::Cancel(op) => &op.thread_id,
         }
     }
@@ -555,14 +459,6 @@ pub struct ModelOperationResult {
     pub emitted_partial_output: bool,
     #[serde(with = "snake_case_result")]
     pub outcome: Result<ModelResponse, OperationError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct PersistCommitBatchResult {
-    pub checkpoint_id: CheckpointId,
-    #[serde(with = "snake_case_result")]
-    pub outcome: Result<(), OperationError>,
 }
 
 /// Pre-execution policy, hook, and argument-canonicalization decision returned by `Host`
@@ -739,44 +635,6 @@ pub struct ToolOperationResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct LoadedThreadPayload {
-    pub entries: Vec<TranscriptEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub leaf_id: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persisted_watermark: Option<EntryId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct LoadThreadOperationResult {
-    #[serde(with = "snake_case_result")]
-    pub outcome: Result<LoadedThreadPayload, OperationError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct CreateThreadOperationResult {
-    #[serde(with = "snake_case_result")]
-    pub outcome: Result<(), OperationError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ForkThreadOperationResult {
-    #[serde(with = "snake_case_result")]
-    pub outcome: Result<(), OperationError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct DeleteThreadOperationResult {
-    #[serde(with = "snake_case_result")]
-    pub outcome: Result<(), OperationError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub struct CompactionOperationResult {
     pub source_leaf_id: EntryId,
     pub context_hash: String,
@@ -792,11 +650,6 @@ pub enum OperationResultPayload {
     AuthorizeTool(AuthorizeToolOperationResult),
     RunTool(ToolOperationResult),
     Compaction(CompactionOperationResult),
-    PersistCommitBatch(PersistCommitBatchResult),
-    LoadThread(LoadThreadOperationResult),
-    CreateThread(CreateThreadOperationResult),
-    ForkThread(ForkThreadOperationResult),
-    DeleteThread(DeleteThreadOperationResult),
 }
 
 impl OperationResultPayload {
@@ -806,11 +659,6 @@ impl OperationResultPayload {
             Self::AuthorizeTool(_) => OperationKind::AuthorizeTool,
             Self::RunTool(_) => OperationKind::RunTool,
             Self::Compaction(_) => OperationKind::CompactContext,
-            Self::PersistCommitBatch(_) => OperationKind::PersistCommitBatch,
-            Self::LoadThread(_) => OperationKind::LoadThread,
-            Self::CreateThread(_) => OperationKind::CreateThread,
-            Self::ForkThread(_) => OperationKind::ForkThread,
-            Self::DeleteThread(_) => OperationKind::DeleteThread,
         }
     }
 }
@@ -884,51 +732,6 @@ impl OperationResult {
             attempt: Some(attempt),
             payload: OperationResultPayload::RunModel(ModelOperationResult {
                 emitted_partial_output,
-                outcome: Err(error),
-            }),
-        }
-    }
-
-    pub fn persist_ok(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        checkpoint_id: CheckpointId,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::PersistCommitBatch,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::PersistCommitBatch(PersistCommitBatchResult {
-                checkpoint_id,
-                outcome: Ok(()),
-            }),
-        }
-    }
-
-    pub fn persist_err(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        checkpoint_id: CheckpointId,
-        error: OperationError,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::PersistCommitBatch,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::PersistCommitBatch(PersistCommitBatchResult {
-                checkpoint_id,
                 outcome: Err(error),
             }),
         }
@@ -1025,177 +828,6 @@ impl OperationResult {
             call_id: Some(call_id),
             attempt: None,
             payload: OperationResultPayload::RunTool(ToolOperationResult {
-                outcome: Err(error),
-            }),
-        }
-    }
-
-    pub fn load_thread_ok(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        entries: Vec<TranscriptEntry>,
-        leaf_id: Option<EntryId>,
-        persisted_watermark: Option<EntryId>,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::LoadThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::LoadThread(LoadThreadOperationResult {
-                outcome: Ok(LoadedThreadPayload {
-                    entries,
-                    leaf_id,
-                    persisted_watermark,
-                }),
-            }),
-        }
-    }
-
-    pub fn load_thread_err(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        error: OperationError,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::LoadThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::LoadThread(LoadThreadOperationResult {
-                outcome: Err(error),
-            }),
-        }
-    }
-
-    pub fn create_thread_ok(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::CreateThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::CreateThread(CreateThreadOperationResult {
-                outcome: Ok(()),
-            }),
-        }
-    }
-
-    pub fn create_thread_err(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        error: OperationError,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::CreateThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::CreateThread(CreateThreadOperationResult {
-                outcome: Err(error),
-            }),
-        }
-    }
-
-    pub fn fork_thread_ok(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::ForkThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::ForkThread(ForkThreadOperationResult {
-                outcome: Ok(()),
-            }),
-        }
-    }
-
-    pub fn fork_thread_err(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        error: OperationError,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::ForkThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::ForkThread(ForkThreadOperationResult {
-                outcome: Err(error),
-            }),
-        }
-    }
-
-    pub fn delete_thread_ok(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::DeleteThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::DeleteThread(DeleteThreadOperationResult {
-                outcome: Ok(()),
-            }),
-        }
-    }
-
-    pub fn delete_thread_err(
-        runtime_incarnation: RuntimeIncarnation,
-        operation_id: OperationId,
-        thread_id: ThreadId,
-        error: OperationError,
-    ) -> Self {
-        Self {
-            runtime_incarnation,
-            operation_id,
-            operation_kind: OperationKind::DeleteThread,
-            thread_id,
-            run_id: None,
-            step_id: None,
-            call_id: None,
-            attempt: None,
-            payload: OperationResultPayload::DeleteThread(DeleteThreadOperationResult {
                 outcome: Err(error),
             }),
         }
@@ -1316,16 +948,7 @@ pub enum ApprovalResolutionOutcome {
 #[serde(tag = "event_type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RuntimeEventPayload {
-    ThreadAttached {
-        persistence_mode: PersistenceMode,
-    },
-    ThreadLoaded {
-        entry_count: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        leaf_id: Option<EntryId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        persisted_watermark: Option<EntryId>,
-    },
+    ThreadAttached,
     SystemPromptUpdated {
         version: u64,
         content_hash: String,
@@ -1406,25 +1029,11 @@ pub enum RuntimeEventPayload {
     RunSettled {
         outcome: RunOutcome,
     },
-    CommitPersisted {
-        checkpoint_id: CheckpointId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        persisted_watermark: Option<EntryId>,
-    },
-    PersistRetryScheduled {
-        checkpoint_id: CheckpointId,
-        failed_operation_id: OperationId,
-        failed_attempt: u32,
-        next_attempt: u32,
-        retry_at: LogicalTime,
-        failure_kind: StorageFailureKind,
-    },
     ThreadClosed,
     ThreadSpawned {
         parent_thread_id: ThreadId,
         child_thread_id: ThreadId,
         mode: SpawnMode,
-        persistence_mode: PersistenceMode,
     },
     WaitStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1481,9 +1090,6 @@ pub enum RuntimeEventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         abort_reason: Option<String>,
     },
-    OwnerFenced {
-        message: String,
-    },
     IgnoredOperationResult {
         operation_id: OperationId,
         operation_kind: OperationKind,
@@ -1509,9 +1115,89 @@ pub struct RuntimeEvent {
     pub payload: RuntimeEventPayload,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Terminal admission verdict for exactly one command drained by `Runtime::step`.
+///
+/// Every command accepted by `Runtime::ingest_command` produces exactly one outcome, in the
+/// deterministic order in which `step()` evaluated it. `Rejected` means the command changed
+/// no `Thread` state (for example, an `Abort` evaluated earlier in the same step already
+/// ended the Run a `Steer` was aiming at).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CommandOutcome {
+    Admitted {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    Rejected {
+        command_id: CommandId,
+        error: CoreError,
+    },
+}
+
+impl CommandOutcome {
+    pub fn command_id(&self) -> &CommandId {
+        match self {
+            Self::Admitted { command_id, .. } | Self::Rejected { command_id, .. } => command_id,
+        }
+    }
+}
+
+/// Immutable identity record for a `Thread` created inside `step()` (currently only a child
+/// spawned by the built-in `spawn_agent` tool). Root threads are attached outside `step()`
+/// through [`crate::Runtime::attach_thread`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ThreadHeader {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
+    /// `(parent_thread_id, fork_leaf_id)` when the thread was created by `spawn_agent(Fork)`;
+    /// `fork_leaf_id` is the parent entry the fork was cut at: the last copied entry when
+    /// the copied prefix is non-empty, otherwise the parent entry just before the
+    /// assistant message that issued the fork. `None` for Fresh threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<(ThreadId, EntryId)>,
+    /// `0` for root threads; `parent.depth + 1` for children.
+    pub depth: u32,
+    pub created_at: LogicalTime,
+}
+
+impl From<&crate::types::ThreadView> for ThreadHeader {
+    fn from(view: &crate::types::ThreadView) -> Self {
+        Self {
+            thread_id: view.thread_id.clone(),
+            parent_thread_id: view.parent_thread_id.clone(),
+            forked_from: view.forked_from.clone(),
+            depth: view.depth,
+            created_at: view.created_at,
+        }
+    }
+}
+
+/// One `TranscriptEntry` appended to a `Thread` during `step()`, in append order.
+///
+/// Entries copied into a `spawn_agent(Fork)` child keep their parent `entry_id` values, so
+/// `(thread_id, entry_id)` is the unique key and `entry_id` alone is not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ThreadEntryDelta {
+    pub thread_id: ThreadId,
+    pub entry: TranscriptEntry,
+}
+
+/// Explicit per-step handoff returned by `Runtime::step`.
+///
+/// `state_changed` summarizes whether any durable `Runtime` field moved during the step: it
+/// is `true` whenever the step admits a command, creates a `Thread`, appends an entry, emits
+/// a non-empty `operations` list, emits a non-`Diagnostic` event, or mutates any phase,
+/// deadline, counter, or queue. Steps that only ignored stale or late results report `false`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct StepOutput {
+    pub state_changed: bool,
+    pub command_outcomes: Vec<CommandOutcome>,
+    pub new_threads: Vec<ThreadHeader>,
+    pub new_entries: Vec<ThreadEntryDelta>,
     pub operations: Vec<Operation>,
     pub events: Vec<RuntimeEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

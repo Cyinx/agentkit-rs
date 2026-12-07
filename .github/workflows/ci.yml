@@ -22,33 +22,29 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Workspace Tests & Examples
+    name: Core Tests, Purity Audit & Preserve-Order Regression
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # `tests/workspace-audit` is a workspace member: this runs the agentkit-runtime-core
+      # suite, the Sans-I/O purity audit, the README/example sync check, and the excluded
+      # `tests/preserve-order-regression` crate against its own lockfile.
       - run: cargo test --workspace --locked
-      - run: cargo run -p agentkit-runtime --example basic_turn --locked
-      - run: cargo run -p agentkit-runtime --example human_approval --locked
-      - run: cargo run -p agentkit-runtime --example sqlite_crash_recovery --locked
 
-  feature-matrix:
-    name: Feature Matrix & Docs
+  docs-and-example:
+    name: Rustdoc & Example
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p agentkit-runtime-store --no-default-features --locked
-      - run: cargo check -p agentkit-runtime --no-default-features --locked
-      - run: cargo check -p agentkit-runtime --no-default-features --features store --locked
-      - run: cargo check -p agentkit-runtime --no-default-features --features host --locked
-      - run: cargo check -p agentkit-runtime-host --locked
       - name: Build Rustdoc cleanly
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --all-features --locked
+        run: cargo doc --workspace --no-deps --locked
+      - run: cargo run -p agentkit-runtime-core --example readme_quickstart --locked
 
   msrv:
     name: MSRV (1.88.0)
@@ -66,4 +62,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo package --workspace --exclude agentkit-runtime-workspace-audit --locked
+      - run: cargo package -p agentkit-runtime-core --locked

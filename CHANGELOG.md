@@ -4,6 +4,49 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The workspace version is already `0.2.0`; the tag is cut once downstream path integration has validated the seam. **Everything below is breaking relative to `0.1.1`.**
+
+### Removed
+
+- Crates `agentkit-runtime-store`, `agentkit-runtime-host`, and the `agentkit-runtime` umbrella facade, together with the `basic_turn`, `human_approval`, and `sqlite_crash_recovery` examples. The repository now contains the single crate `agentkit-runtime-core`.
+- Storage operations from `Operation`: `PersistCommitBatch`, `LoadThread`, `CreateThread`, `ForkThread`, `DeleteThread`, and their request and result types.
+- `ThreadStatus::{PendingCreate, Loading, Closing, OrphanCleanupPending}`, `RunPhase::AwaitingWal`, and `ToolCallItemState::AwaitingWalFor{Approval, RunTool, Fork}`.
+- `PersistenceMode` — including the second argument of `AttachThreadSpec::new` and the `persistence_mode` field of the `spawn_agent` arguments, `ThreadView`, `ThreadSummary`, `ThreadAttached`, and `ThreadSpawned`.
+- `DirtyCut`, `CommitBatch`, `CheckpointId`, `ColdThreadSpec`, `Runtime::register_cold_thread`, `Runtime::uncommitted_dirty_cuts`, `Runtime::has_pending_persist`, and `Runtime::has_uncommitted_durable_state`.
+- `StorageFailureKind`, `OperationErrorKind::Storage`, `CoreError::OwnerFenced`, `RuntimeCommand::ConvergeClosingThreads`, `RuntimeEventPayload::ThreadLoaded`, and the events `CommitPersisted`, `PersistRetryScheduled`, `OwnerFenced`.
+- `RuntimeConfig` fields `max_persist_retries`, `persist_retry_initial_backoff_ms`, `persist_retry_max_backoff_ms`, and `closing_persist_timeout_ms`, plus their `.with_*()` builders.
+- `ThreadView::{persistence_mode, persisted_watermark, loaded}`, `ThreadSummary::{persistence_mode, persisted_watermark}`, `GraphView::owner_fenced`, `IdCounters::next_checkpoint_id`, and the `owner_fenced` / `pending_orphan_deletions` fields of the runtime checkpoint.
+- The transcript audit entries `ToolStarted`, `ApprovalRequested`, and `ApprovalResolved` are no longer written. Their enum variants stay so that `0.1` transcripts still deserialize.
+
+### Changed
+
+- `Runtime` is a 5-phase pure loop that owns no storage and depends only on `serde`, `serde_json`, and `thiserror`. `StepOutput` gains `state_changed`, `command_outcomes`, `new_threads`, and `new_entries` on top of the `0.1` fields (`operations`, `events`, `next_wakeup`) and becomes the complete delta of the tick.
+- `Operation` has six variants: `RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `Cancel`. `ThreadStatus` has eight, `RunPhase` five.
+- Every command accepted by `ingest_command` reports exactly one `CommandOutcome` (`Admitted` or `Rejected`) in the step that evaluates it, so a command preempted later in the same step is reported instead of dropped. (An eager `ingest_command` rejection still returns `Err`, as in `0.1`.)
+- `Runtime::snapshot()` is `Runtime::checkpoint() -> CoreCheckpoint` with `SCHEMA_VERSION = 2`. It never inlines transcript bodies; each `ThreadCheckpoint` records `active_from_entry_id`, `leaf_id`, `forked_from`, `depth`, and `created_at`, and `ActiveRunCheckpoint::run_timeout` is a `RunTimeoutCheckpoint` (`None`, `Active { deadline }`, or `Paused { remaining_ms }`) instead of a remaining-milliseconds number. Checkpoints from `0.1` are rejected with `UnsupportedSchemaVersion`.
+- `Runtime::restore` and `Runtime::restore_with_orphans` are replaced by `Runtime::recover(config, checkpoint, active_entries, logical_time, policy) -> Result<(Runtime, StepOutput), CoreError>`. The active transcript windows are passed in and validated; the returned `StepOutput` always has `state_changed == true`.
+- All checkpoint types are renamed from `*Snapshot` to `*Checkpoint`, and `CoreError::CorruptedSnapshot` is `CoreError::CorruptedCheckpoint` (code `corrupted_checkpoint`).
+- `AttachThreadSpec::new(thread_id)` takes one argument; `parent_thread_id`, `system_prompt`, `initial_entries`, and `suppress_parent_notify` are optional struct fields.
+- `spawn_agent` creates the child synchronously inside the step: its `ThreadHeader` is in `StepOutput::new_threads`, and the seed entries of a Fork — the parent's active window cut to a safe prefix (the in-progress assistant message and any incomplete assistant-tool group excluded), with their original ids — are in `StepOutput::new_entries` under the child's id. `forked_from` is set on the child. The tool result payload is `{thread_id, parent_thread_id, mode, status, run_id}`.
+- `CloseThread` cancels in-flight operations and closes the target and all descendants parent-before-child inside the same step.
+- A successful `Compaction` trims the superseded prefix from memory and advances `active_from_entry_id`; the trimmed history stays with the embedding `Host`.
+- `RuntimeCommand::thread_id()` returns `&ThreadId` (every command now has a thread).
+- `ThreadView` gains `forked_from`, `depth`, `created_at`, and `active_from_entry_id`; `ThreadSummary` gains `forked_from` and `depth`; `ThreadAttached` carries no payload; `ThreadSpawned` no longer carries a persistence mode.
+- Vocabulary is aligned with `daemon-coding-agent/GLOSSARY.md`: the daemon-owned `CommitFrame` replaces `CommitBatch`, and `DirtyCut` and `OrphanCleanupPending` are retired. ADR-0001 is superseded by ADR-0004.
+
+### Added
+
+- `CommandOutcome`, `ThreadHeader`, `ThreadEntryDelta`, `RunTimeoutCheckpoint`, and the per-thread window bounds on `CoreCheckpoint`.
+- Golden fixtures for the `0.2` wire format (`tests/fixtures/{checkpoint,step_output,views}.json`) and the `UPDATE_GOLDEN=1` mode that rewrites them.
+- The `readme_quickstart` example, contract tests for `StepOutput`, the thread graph, and checkpoint/recovery, and a workspace audit that keeps the README quickstart identical to the compiled example.
+
+### Fixed
+
+- A command buffered behind a same-step `Abort` or `CloseThread` (for example a `Steer`) is reported as `CommandOutcome::Rejected` instead of being dropped silently.
+- `state_changed` is `false` only on pure no-op ticks; it is `true` whenever any durable field moved, including a slot grant that produces no other output, and no step that reports `false` carries a non-`Diagnostic` event.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

@@ -1,162 +1,177 @@
-# `agentkit-runtime`
+# `agentkit-runtime-core`
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-orange.svg)](Cargo.toml)
 
-A **deterministic, Sans-I/O, single-writer Rust agent runtime** with first-class human approval (`WaitingApproval`), Write-Ahead atomic SQLite (WAL) persistence, multi-agent collaboration, mid-run steering, context compaction, and honest crash recovery.
+A **deterministic, Sans-I/O, single-writer Rust agent loop**: a pure-data state machine with first-class human approval (`WaitingApproval`), an in-memory multi-agent `Thread` graph, mid-run steering, context compaction, and honest crash recovery. It owns **no storage, no threads, and no I/O**.
 
-## What `agentkit-runtime` Is — and Is Not
+## What It Is — and Is Not
 
-Think of `agentkit-runtime` like **`quinn-proto`** or **`raft-rs`**, but for long-running AI agents:
+Think of `agentkit-runtime-core` like **`quinn-proto`** or **`raft-rs`**, but for long-running AI agents:
 
-- **It IS** a transport-, provider-, and tool-agnostic **runtime kernel** that turns untrusted async I/O into a 100% deterministic, replayable state machine with strict tool pairing, frozen approval hashes (RFC 8785 JCS), atomic crash-safe checkpoints, and bounded concurrency.
-- **It is NOT** an LLM HTTP client SDK, a prompt-chaining framework, a built-in coding tool suite, a web daemon, or an OS/filesystem sandbox. Plug *any* LLM SDK (`async-openai`, `rig`, `genai`, custom gateways) and *any* tool stack (MCP, local tools, domain APIs) into five compact adapter traits plus `Store`.
+- **It IS** a transport-, provider-, and tool-agnostic **runtime kernel** that turns untrusted async I/O into a deterministic state machine with strict tool pairing, frozen approval hashes (RFC 8785 JCS), an explicit per-step delta, and bounded concurrency.
+- **It is NOT** an LLM client, a tool suite, a database, an OS/filesystem sandbox, or a daemon. The embedding `Host` dispatches `Operation`s, commits each step's delta to a store of its own choosing, and feeds `OperationResult` receipts back.
 
-## Why Sans-I/O + Atomic `CommitBatch`?
+The `Store` trait, the SQLite adapter, and the Tokio `Host` that shipped in `0.1` left this repository in `0.2`; see [ADR-0004](docs/adr/0004-pure-loop-core-persistence-belongs-to-the-host.md).
 
-- **Pure, callback-free core (`#![forbid(unsafe_code)]`)**: Zero Tokio, SQLite, filesystem, network, randomness, system clocks, locks, or user hook traits inside `agentkit-runtime-core`. Feed commands + `OperationResult` receipts + monotonic `LogicalTime` to replay any scenario byte-for-byte.
-- **Honest crash recovery**: Mandatory Write-Ahead persistence barriers before non-`read_only` `RunTool` and `RequestApproval` guarantee that interrupted tools surface with `SideEffectStatus::Unknown` (never silently replayed), while zero-side-effect `WaitingApproval` prompts survive restarts seamlessly while before `approval_deadline`.
-- **Single-entry human approvals**: `Operation::AuthorizeTool` handles policy, pre-tool hooks, and argument rewriting *before* freezing the RFC 8785 (JCS) `args_hash`; human decisions return exclusively through `RuntimeCommand::ResolveApproval` (pausing `run_timeout` and releasing concurrency slots while awaiting human action).
-- **Mid-run steering & collaboration**: `Prompt` / `Steer` / `FollowUp` matrix (skipping unstarted/unapproved tools with paired `skipped_by_steer` results), `RunInterruptingTool` → `WaitingInput`, built-in sequential `spawn_agent` / `wait_agents` / `close_agent`, cross-tick `OrphanCleanupPending` cleanup, and single-path `CompactContext`.
-- **Stream egress gating**: `Host` separates transient model stream deltas from authoritative `RuntimeEvent`s and transcript commits, deterministically dropping post-cancel, post-final, and stale-attempt deltas without requiring an external sequencer.
+## Why a Pure Loop
+
+- **Zero hidden dependencies (`#![forbid(unsafe_code)]`)**: no Tokio, SQLite, filesystem, network, randomness, system clocks, locks, or user callbacks. Feed commands, receipts, and a monotonic `LogicalTime` to replay any scenario byte-for-byte; the `tests/workspace-audit` crate enforces this on every `cargo test --workspace`.
+- **One step, one delta**: `Runtime::step` returns a `StepOutput` with everything that changed — `command_outcomes`, `new_threads`, `new_entries`, `operations`, `events`, `next_wakeup`, and `state_changed`. The caller decides how to make that delta durable.
+- **Exactly one outcome per command**: a command accepted by `ingest_command` always produces `CommandOutcome::Admitted` or `CommandOutcome::Rejected`, even when a same-step `Abort` or `CloseThread` preempts it.
+- **O(1) checkpoints**: `Runtime::checkpoint` never copies transcript bodies, and after a `Compaction` the superseded prefix is trimmed from memory. `Runtime::recover` rebuilds from a checkpoint plus the surviving windows without ever replaying a model call or a tool.
+- **Single-entry human approvals**: `Operation::AuthorizeTool` handles policy and argument rewriting before freezing the RFC 8785 (JCS) `args_hash`; human decisions return only through `RuntimeCommand::ResolveApproval`.
+- **Mid-run steering & collaboration**: the `Prompt` / `Steer` / `FollowUp` matrix, run-interrupting tools, and built-in sequential `spawn_agent` / `wait_agents` / `close_agent` on a pure in-memory thread graph.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Caller["Caller / Daemon / UI"] -->|RuntimeCommand| Host
-    Host -->|ingest_command / ingest_result| Runtime["Runtime (Sans-I/O Core)"]
+    Host -->|ingest_command / ingest_result| Runtime["Runtime (Sans-I/O loop)"]
     Runtime -->|"step(LogicalTime) -> StepOutput"| Host
+    Host -->|"commit when state_changed"| Store["Store of the Host's choice"]
     Host -->|Operation| Workers["Off-Loop Workers\n(Model / Authorize / Tool / Compactor)"]
     Workers -->|OperationResult| Host
-    Workers -.->|"Transient Stream Delta"| Gate["Stream Egress Gate"]
-    Gate -.-> Caller
-    Host -->|"Atomic CommitBatch + OwnerEpoch"| Store["Store\n(SqliteStore WAL / MemoryStore / Custom)"]
     Host -->|"RuntimeEvent (DurabilityClass)"| Caller
 ```
 
+This repository is the `Runtime` box only. `Host`, `Store`, and the workers belong to the embedder.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), and the Architecture Decision Records in [docs/adr/](docs/adr/).
 
-## Crates & Feature Flags
-
-Most applications only need the single umbrella crate **`agentkit-runtime`**:
+## Usage
 
 ```toml
-# Batteries included: core + MemoryStore + SqliteStore (WAL) + Tokio Host
 [dependencies]
-agentkit-runtime = "0.1"
+agentkit-runtime-core = "0.2"
 ```
-
-Pick only the layers you need via Cargo features (or depend on individual crates directly):
-
-| Configuration | Included | C / SQLite dep? | Tokio dep? |
-| --- | --- | --- | --- |
-| `agentkit-runtime` *(default: `host`, `sqlite`)* | `core` + `store` (`MemoryStore` + `SqliteStore`) + `host` | Yes (bundled) | Yes |
-| `default-features = false, features = ["host"]` | `core` + `store` (`MemoryStore` + `Store` trait) + `host` | **No** | Yes |
-| `default-features = false, features = ["store"]` | `core` + `store` (`MemoryStore` + `Store` trait) | **No** | **No** |
-| `default-features = false` | `core` only (pure Sans-I/O state machine) | **No** | **No** |
-
-Direct workspace crates:
-
-- **`agentkit-runtime-core`** — Pure Sans-I/O `Runtime`, protocol types, RFC 8785 (JCS) canonical hashing, and deterministic recovery.
-- **`agentkit-runtime-store`** — `Store` trait, `OwnerEpoch` lease fencing, `MemoryStore`, and optional `SqliteStore` (default feature `sqlite`).
-- **`agentkit-runtime-host`** — Single-writer Tokio `Host` driver, adapter traits (`ModelProvider`, `ToolAuthorizer`, `ToolRunner`, `ApprovalHandler`, `Compactor`), stream egress gate, and graceful/forced shutdown.
 
 ## Quickstart
 
 ```rust
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use agentkit_runtime::*;
-use serde_json::{Value, json};
+//! Minimal loop: attach a Thread, run one Prompt to completion, take a checkpoint.
+//!
+//! The "model" here is a stub that answers inline; a real caller dispatches
+//! `Operation::RunModel` to an LLM SDK off-loop and feeds the receipt back.
 
-struct EchoModel;
-impl ModelProvider for EchoModel {
-    fn run_model(
-        &self,
-        _op: agentkit_runtime::core::RunModelOperation,
-        _ctx: ModelExecutionContext,
-    ) -> BoxFuture<'_, ModelExecutionOutput> {
-        Box::pin(async {
-            ModelExecutionOutput {
-                emitted_partial_output: false,
-                outcome: Ok(ModelResponse::from_message(CanonicalMessage::text(
-                    MessageRole::Assistant,
-                    "Hello from agentkit-runtime!",
-                ))),
+use agentkit_runtime_core::{
+    AttachThreadSpec, CanonicalMessage, CommandId, LogicalTime, MessageRole, ModelResponse,
+    Operation, OperationResult, PromptCommand, Runtime, RuntimeCommand, RuntimeConfig, SessionId,
+    ThreadId,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = RuntimeConfig::new(SessionId::new("demo-session"));
+    let mut rt = Runtime::new(config, LogicalTime::from_millis(0))?;
+
+    // A Thread attached by the caller never shows up in `StepOutput::new_threads`:
+    // the caller persists `spec.initial_entries` itself.
+    let thread = ThreadId::new("main");
+    rt.attach_thread(AttachThreadSpec::new(thread.clone()))?;
+
+    // `ingest_*` only validates and buffers; `step` is the only per-tick
+    // state-advancing call. (`attach_thread` above already mutated state: a
+    // real caller persists the checkpoint and `spec.initial_entries`.)
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("cmd-1"),
+        thread.clone(),
+        "Say hello",
+    )))?;
+
+    let mut now = LogicalTime::from_millis(10);
+    loop {
+        // One step returns the whole delta of that tick. A durable caller commits it
+        // (when `state_changed`) before dispatching `operations` or releasing `events`.
+        let out = rt.step(now)?;
+        for operation in &out.operations {
+            match operation {
+                Operation::RunModel(op) => {
+                    rt.ingest_result(OperationResult::model_ok(
+                        op.runtime_incarnation,
+                        op.operation_id,
+                        op.thread_id.clone(),
+                        op.run_id,
+                        op.step_id,
+                        op.attempt,
+                        false,
+                        ModelResponse::from_message(CanonicalMessage::text(
+                            MessageRole::Assistant,
+                            "Hello from agentkit-runtime-core!",
+                        )),
+                    ))?;
+                }
+                other => return Err(format!("unexpected operation: {other:?}").into()),
             }
-        })
+        }
+        // Nothing in flight and no timer armed: the Run has settled.
+        if out.operations.is_empty() && out.next_wakeup.is_none() {
+            break;
+        }
+        now = now.saturating_add_millis(10);
     }
-}
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = Runtime::new(
-        RuntimeConfig::new(SessionId::new("demo-session")),
-        LogicalTime::from_millis(0),
-    )?;
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-    let host_config = HostConfig::new(OwnerEpoch::INITIAL)
-        .with_tool_authorizer(Arc::new(AllowAllAuthorizer)); // dev/demo only!
-
-    let handle = Host::spawn(runtime, store, Arc::new(EchoModel), host_config);
-    let thread_id = ThreadId::new("main");
-    handle
-        .attach_thread(AttachThreadSpec::new(thread_id.clone(), PersistenceMode::Durable))
-        .await?;
-
-    let outcome = handle
-        .prompt_and_wait(PromptCommand::text(
-            CommandId::new("cmd-1"),
-            thread_id,
-            "Say hello",
-        ))
-        .await?;
-    println!("Run outcome: {outcome:?}");
-
-    let report = handle.shutdown().await?;
-    assert!(report.all_durable_committed);
+    let view = rt.inspect_thread(&thread).expect("thread is attached");
+    println!("status: {:?}", view.status);
+    println!("transcript entries: {}", view.transcript.len());
+    println!(
+        "checkpoint bytes: {}",
+        serde_json::to_string(&rt.checkpoint())?.len()
+    );
     Ok(())
 }
 ```
 
-## Runnable Examples
+Run it with:
 
-| Example | Demonstrates | Command |
-| --- | --- | --- |
-| `basic_turn` | `Prompt` → `RunModel` → `AllowAllAuthorizer` → `RunTool` → final answer via `prompt_and_wait` | `cargo run -p agentkit-runtime --example basic_turn` |
-| `human_approval` | `AuthorizeTool::RequireApproval` → `WaitingApproval` → frozen JCS `args_hash` → `ResolveApproval` → `RunTool` | `cargo run -p agentkit-runtime --example human_approval` |
-| `sqlite_crash_recovery` | SQLite WAL persistence barrier → forced restart mid-`WaitingApproval` → `Host::restore` seamless resumption & follow-up turn | `cargo run -p agentkit-runtime --example sqlite_crash_recovery` |
+```bash
+cargo run -p agentkit-runtime-core --example readme_quickstart
+```
+
+## The Step Contract
+
+| Call | Role |
+| --- | --- |
+| `attach_thread(spec)` | Registers a root (or explicitly parented) `Thread` with optional pinned history and returns its `ThreadView`. It mutates durable state (the thread registry and possibly `next_entry_id`); the caller persists the checkpoint and `spec.initial_entries`. |
+| `ingest_command(cmd)` | Validates eagerly, then buffers. An `Err` means the command was never buffered. |
+| `ingest_result(result)` | Checks protocol integrity, then buffers. A receipt that merely lost an async race (stale, late, duplicate) is accepted and reported as a `Diagnostic` event in the next step. |
+| `step(logical_time)` | The only per-tick state-advancing call. Returns that tick's complete `StepOutput`. |
+| `inspect_thread` / `inspect_graph` / `pending_approvals` | Read-only views. |
+| `checkpoint()` | O(1) `CoreCheckpoint` without transcript bodies. |
+| `recover(config, checkpoint, active_entries, time, policy)` | Rebuilds a `Runtime` after a crash without replaying external work. |
+
+A durable `Host` commits the `StepOutput` of every step that reports `state_changed == true` before it dispatches `operations` or releases `events`.
 
 ## Documentation
 
-- [Architecture Guide](docs/ARCHITECTURE.md) — 6-phase `step()`, fencing, approvals, steering, multi-agent collaboration, compaction, WAL barriers, and crash recovery.
-- [Domain Glossary](GLOSSARY.md) — Canonical vocabulary across all crates.
+- [Architecture Guide](docs/ARCHITECTURE.md) — the 5-phase `step()`, admission, approvals, steering, the thread graph, compaction, checkpoints, and recovery.
+- [Domain Glossary](GLOSSARY.md) — canonical vocabulary, aligned with `daemon-coding-agent/GLOSSARY.md`.
 - [Architecture Decision Records](docs/adr/):
-  - [ADR-0001](docs/adr/0001-sqlite-atomic-commit-batch.md) — SQLite (WAL) with atomic `CommitBatch`
+  - [ADR-0001](docs/adr/0001-sqlite-atomic-commit-batch.md) — SQLite (WAL) with atomic `CommitBatch` *(superseded)*
   - [ADR-0002](docs/adr/0002-callback-free-pure-data-core.md) — Callback-free pure-data core with `Operation::AuthorizeTool`
   - [ADR-0003](docs/adr/0003-first-class-approval-and-command-seam.md) — First-class `WaitingApproval` and `RuntimeCommand::ResolveApproval`
+  - [ADR-0004](docs/adr/0004-pure-loop-core-persistence-belongs-to-the-host.md) — Pure loop; persistence belongs to the embedding `Host`
 - [Security Policy](SECURITY.md) — Trust boundaries (approval is not containment).
 - [Contributing Guide](CONTRIBUTING.md) — Test matrix, purity audits, and development rules.
-- [Changelog](CHANGELOG.md) — Release history.
+- [Changelog](CHANGELOG.md) — Release history and the `0.1` → `0.2` migration list.
 
 ## Releasing & Publishing (Maintainers)
 
-Releases are published automatically to crates.io via [`.github/workflows/release.yml`](.github/workflows/release.yml) using [crates.io Trusted Publishing (OIDC)](https://crates.io/docs/trusted-publishing) whenever a `v*` tag is pushed:
+Releases are published to crates.io via [`.github/workflows/release.yml`](.github/workflows/release.yml) using [crates.io Trusted Publishing (OIDC)](https://crates.io/docs/trusted-publishing) whenever a `v*` tag is pushed:
 
-1. Bump `[workspace.package].version` and the internal `[workspace.dependencies]` versions (`agentkit-runtime-core`, `agentkit-runtime-store`, `agentkit-runtime-host`) in root `Cargo.toml`.
-2. Update `CHANGELOG.md` and refresh both lockfiles: `cargo check --workspace --offline` and `cargo check --manifest-path tests/preserve-order-regression/Cargo.toml --target-dir target/preserve-order-regression --offline`.
+1. Set `[workspace.package].version` in the root `Cargo.toml` and update `CHANGELOG.md`.
+2. Refresh both lockfiles: `cargo check --workspace` and `cargo check --manifest-path tests/preserve-order-regression/Cargo.toml --target-dir target/preserve-order-regression`.
 3. Commit to `main`, create an annotated tag matching `v<version>`, and push both:
 
 ```bash
-git tag -a v0.1.1 -m "v0.1.1"
-git push origin main v0.1.1
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin main v0.2.0
 ```
 
 If publishing manually with a local Cargo token instead:
 
 ```bash
-cargo publish --workspace --exclude agentkit-runtime-workspace-audit --locked
+cargo publish -p agentkit-runtime-core --locked
 ```
 
 ## MSRV & License

@@ -1,7 +1,7 @@
 use agentkit_runtime_core::{
-    AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, DurabilityClass, EntryId,
-    IgnoredResultReason, LogicalTime, MessageRole, ModelResponse, Operation, OperationError,
-    OperationKind, OperationResult, PersistenceMode, PromptCommand, RunId, RunOutcome, Runtime,
+    AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, DurabilityClass,
+    EntryId, IgnoredResultReason, LogicalTime, MessageRole, ModelResponse, Operation,
+    OperationError, OperationKind, OperationResult, PromptCommand, RunId, RunOutcome, Runtime,
     RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId, SideEffectStatus, ThreadId,
     ThreadStatus,
 };
@@ -12,10 +12,7 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
     let mut runtime = Runtime::new(config, LogicalTime::from_millis(100)).expect("create runtime");
     let root = ThreadId::new("root");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Durable,
-        ))
+        .attach_thread(AttachThreadSpec::new(root.clone()))
         .expect("attach");
 
     let prompt1_cmd = CommandId::new("prompt-1");
@@ -36,13 +33,18 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
         })
         .expect("expected RunModel");
 
-    // Durable thread has uncommitted dirty cut containing EntryId(1) before Persist ack.
-    let uncommitted = runtime.uncommitted_dirty_cuts();
-    assert_eq!(uncommitted.len(), 1);
-    assert_eq!(uncommitted[0].thread_id, root);
-    assert_eq!(uncommitted[0].previous_watermark, None);
-    assert_eq!(uncommitted[0].new_watermark, Some(EntryId(1)));
-    assert_eq!(uncommitted[0].entries.len(), 1);
+    // The prompt entry travels in the step delta the caller commits.
+    assert!(s1.state_changed);
+    assert_eq!(
+        s1.command_outcomes,
+        vec![CommandOutcome::Admitted {
+            command_id: prompt1_cmd.clone(),
+            thread_id: root.clone(),
+        }]
+    );
+    assert_eq!(s1.new_entries.len(), 1);
+    assert_eq!(s1.new_entries[0].thread_id, root);
+    assert_eq!(s1.new_entries[0].entry.entry_id, EntryId(1));
 
     // Abort while RunModel is still in flight.
     runtime
@@ -81,6 +83,15 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
                 } if reason.as_deref() == Some("user pressed stop")
             )
     }));
+
+    // The Abort is reported Admitted in the very step that performed it.
+    assert_eq!(
+        s2.command_outcomes,
+        vec![CommandOutcome::Admitted {
+            command_id: CommandId::new("abort-1"),
+            thread_id: root.clone(),
+        }]
+    );
 
     // Thread is immediately Idle without waiting for hung worker!
     let after_abort = runtime.inspect_thread(&root).expect("inspect");
@@ -126,6 +137,11 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
         ))
         .expect("late result accepted as async race");
     let s4 = runtime.step(LogicalTime::from_millis(140)).expect("step 4");
+    // A tick whose only output is the Diagnostic ignore event is a pure no-op.
+    assert!(!s4.state_changed);
+    assert!(s4.command_outcomes.is_empty());
+    assert!(s4.new_entries.is_empty());
+    assert!(s4.operations.is_empty());
     assert!(s4.events.iter().any(|ev| {
         ev.durability == DurabilityClass::Diagnostic
             && matches!(
@@ -153,10 +169,7 @@ fn cancelled_model_operation_result_settles_as_aborted_without_retry() {
     let mut runtime = Runtime::new(config, LogicalTime::from_millis(10)).expect("runtime");
     let root = ThreadId::new("root");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root.clone()))
         .expect("attach");
 
     let prompt_cmd = CommandId::new("prompt-cancel-op");

@@ -6,25 +6,38 @@ impl Runtime {
         cmd: CompactCommand,
         now: LogicalTime,
         output: &mut StepOutput,
-    ) {
+    ) -> Result<(), CoreError> {
         let can_start = self.threads.get(&cmd.thread_id).is_some_and(|t| {
-            t.loaded
-                && matches!(
-                    t.status,
-                    ThreadStatus::Idle | ThreadStatus::WaitingInput | ThreadStatus::Errored
-                )
+            matches!(
+                t.status,
+                ThreadStatus::Idle | ThreadStatus::WaitingInput | ThreadStatus::Errored
+            )
         });
         if !can_start {
-            return;
+            let status = self
+                .threads
+                .get(&cmd.thread_id)
+                .map_or(ThreadStatus::Closed, |t| t.status);
+            return Err(CoreError::ThreadBusy {
+                thread_id: cmd.thread_id,
+                status,
+            });
         }
-        let _ = self.start_compaction(
-            cmd.thread_id,
+        // Admission already proved a plan exists, so this cannot fail; a vanished thread is
+        // the only way here and is reported as not found.
+        if !self.start_compaction(
+            cmd.thread_id.clone(),
             CompactionReason::Manual,
             Some(cmd.command_id),
-            None,
+            &mut None,
             now,
             output,
-        );
+        ) {
+            return Err(CoreError::ThreadNotFound {
+                thread_id: cmd.thread_id,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn start_compaction(
@@ -32,7 +45,7 @@ impl Runtime {
         thread_id: ThreadId,
         reason: CompactionReason,
         trigger_command_id: Option<CommandId>,
-        suspended_run: Option<ActiveRun>,
+        suspended_run: &mut Option<ActiveRun>,
         now: LogicalTime,
         output: &mut StepOutput,
     ) -> bool {
@@ -40,9 +53,6 @@ impl Runtime {
             let Some(thread) = self.threads.get(&thread_id) else {
                 return false;
             };
-            if !thread.loaded {
-                return false;
-            }
             let Ok(Some(plan)) = plan_compaction(
                 &thread.transcript,
                 thread.leaf_id,
@@ -87,7 +97,9 @@ impl Runtime {
             pinned_system_prompt: plan.pinned_system_prompt.clone(),
             trigger_command_id: trigger_command_id.clone(),
             deadline,
-            suspended_run,
+            // Take ownership of the suspended run only once the compaction really starts, so
+            // the caller can put it back when this returns `false`.
+            suspended_run: suspended_run.take(),
             queued_prompts,
             return_status_on_idle,
         });
@@ -228,32 +240,31 @@ impl Runtime {
             metadata.insert("usage".to_string(), val);
         }
 
-        let barrier_entry_id = self.counters.alloc_entry_id();
-        let is_sub = {
-            let Some(thread) = self.threads.get_mut(&thread_id) else {
-                return;
-            };
-            let parent_entry_id = thread.leaf_id;
-            let pinned_system_prompt = thread.system_prompt.clone().or(comp.pinned_system_prompt);
-            thread.transcript.push(TranscriptEntry {
-                entry_id: barrier_entry_id,
-                parent_entry_id,
-                logical_time: now,
-                run_id: None,
-                step_id: None,
-                kind: TranscriptEntryKind::Compaction {
-                    source_leaf_id: comp.source_leaf_id,
-                    context_hash: comp.context_hash.clone(),
-                    reason: comp.reason,
-                    pinned_system_prompt,
-                    summary_messages: summary.summary_messages,
-                    first_kept_entry_id: comp.first_kept_entry_id,
-                    metadata,
-                },
-            });
-            thread.leaf_id = Some(barrier_entry_id);
-            thread.parent_thread_id.is_some()
+        let pinned_system_prompt = self
+            .threads
+            .get(&thread_id)
+            .and_then(|t| t.system_prompt.clone())
+            .or_else(|| comp.pinned_system_prompt.clone());
+        let Some(barrier_entry_id) = self.append_entry(
+            &thread_id,
+            None,
+            None,
+            TranscriptEntryKind::Compaction {
+                source_leaf_id: comp.source_leaf_id,
+                context_hash: comp.context_hash.clone(),
+                reason: comp.reason,
+                pinned_system_prompt,
+                summary_messages: summary.summary_messages,
+                first_kept_entry_id: comp.first_kept_entry_id,
+                metadata,
+            },
+            now,
+            output,
+        ) else {
+            return;
         };
+        let is_sub =
+            self.trim_superseded_entries(&thread_id, comp.first_kept_entry_id, barrier_entry_id);
 
         output.events.push(RuntimeEvent {
             runtime_incarnation: self.runtime_incarnation,
@@ -298,9 +309,7 @@ impl Runtime {
                 thread.status = ThreadStatus::Idle;
                 thread.queued_prompts.extend(queued_prompts);
             }
-            if !self.owner_fenced {
-                self.start_prompt_run(first_prompt, now, output);
-            }
+            self.start_or_settle_prompt(first_prompt, now, output);
         } else {
             if let Some(thread) = self.threads.get_mut(&thread_id) {
                 thread.status = comp.return_status_on_idle;
@@ -369,7 +378,6 @@ impl Runtime {
 
         // CRITICAL: Never drop pending_child_notices, and NEVER blindly start queued Prompts!
         // Settle every queued Prompt immediately with explicit Failed(CompactionFailed) terminal outcome.
-        self.mark_thread_snapshot_dirty(thread_id);
         for prompt in comp.queued_prompts {
             output.events.push(RuntimeEvent {
                 runtime_incarnation: self.runtime_incarnation,
@@ -460,7 +468,6 @@ impl Runtime {
         };
 
         // Retain pending_child_notices untouched; immediately settle every queued Prompt as Aborted.
-        self.mark_thread_snapshot_dirty(thread_id);
         for prompt in comp.queued_prompts {
             output.events.push(RuntimeEvent {
                 runtime_incarnation: self.runtime_incarnation,
@@ -550,31 +557,26 @@ impl Runtime {
         }
     }
 
-    pub(super) fn settle_thread_queued_prompts(
+    /// Drops every entry the just-appended `Compaction` barrier superseded. The active window
+    /// becomes the trailing entries the plan preserved plus the barrier itself; when the plan
+    /// kept nothing, the barrier is the whole window. The pinned `SystemPrompt` lives on the
+    /// `Thread`, not only in the transcript, so trimming never loses it. Advances
+    /// `active_from_entry_id` to the first surviving entry. Returns whether the thread is a
+    /// child.
+    fn trim_superseded_entries(
         &mut self,
         thread_id: &ThreadId,
-        outcome: RunOutcome,
-        now: LogicalTime,
-        output: &mut StepOutput,
-    ) {
-        let drained: Vec<PromptCommand> = self
-            .threads
-            .get_mut(thread_id)
-            .map(|t| t.queued_prompts.drain(..).collect())
-            .unwrap_or_default();
-        for prompt in drained {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(prompt.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                },
-            });
-        }
+        first_kept_entry_id: Option<EntryId>,
+        barrier_entry_id: EntryId,
+    ) -> bool {
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return false;
+        };
+        let active_from = first_kept_entry_id.unwrap_or(barrier_entry_id);
+        thread
+            .transcript
+            .retain(|entry| entry.entry_id >= active_from);
+        thread.active_from_entry_id = Some(active_from);
+        thread.parent_thread_id.is_some()
     }
 }

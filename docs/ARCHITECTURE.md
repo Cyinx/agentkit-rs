@@ -1,11 +1,8 @@
 # Architecture Guide
 
-`agentkit-runtime` separates deterministic agent orchestration from asynchronous I/O and durable storage using a **three-layer architecture** wrapped by a thin umbrella crate:
+This repository contains one library crate, **`agentkit-runtime-core`**: a pure Sans-I/O, callback-free, single-writer agent loop (`#![forbid(unsafe_code)]`). It depends only on `serde`, `serde_json`, and `thiserror`.
 
-1. **`agentkit-runtime-core`**: Pure Sans-I/O, callback-free, single-writer state machine (`#![forbid(unsafe_code)]`).
-2. **`agentkit-runtime-store`**: Atomic `CommitBatch` persistence seam (`Store` trait, `MemoryStore`, and optional `SqliteStore` in WAL mode).
-3. **`agentkit-runtime-host`**: Single-writer Tokio driver owning `Runtime`, executing off-loop workers, gating transient streams, and coordinating shutdown and recovery.
-4. **`agentkit-runtime`**: Thin umbrella facade re-exporting all layers behind Cargo feature flags (`default = ["host", "sqlite"]`).
+Everything that touches the outside world belongs to the embedding `Host`: dispatching `Operation`s to model providers, authorizers, tools, and compactors; making each step durable; and serving transcripts to UIs. The `Store` trait, the SQLite adapter, and the Tokio `Host` that shipped inside `agentkit-runtime` `0.1` were removed in `0.2` ([ADR-0004](adr/0004-pure-loop-core-persistence-belongs-to-the-host.md)).
 
 All domain terms follow [GLOSSARY.md](../GLOSSARY.md).
 
@@ -15,38 +12,57 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md).
 
 Every interaction with `Runtime` uses four directional pure-data concepts:
 
-- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `Compact`, `Wait`, `CloseThread`, `ConvergeClosingThreads`).
-- **`Operation`** (`Runtime` → `Host`): pure-data request for external work (`RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `PersistCommitBatch`, `LoadThread`, `CreateThread`, `ForkThread`, `DeleteThread`, `Cancel`).
-- **`OperationResult`** (`Host` → `Runtime`): authoritative completion receipt for an `Operation` (except `RequestApproval`, which resolves exclusively via `RuntimeCommand::ResolveApproval`; see [ADR-0003](adr/0003-first-class-approval-and-command-seam.md)).
+- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `Compact`, `Wait`, `CloseThread`).
+- **`Operation`** (`Runtime` → caller): pure-data request for external work, in exactly six variants: `RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `Cancel`.
+- **`OperationResult`** (caller → `Runtime`): authoritative completion receipt for the operations that have one — `RunModel`, `AuthorizeTool`, `RunTool`, and `CompactContext`. `RequestApproval` resolves exclusively via `RuntimeCommand::ResolveApproval` (see [ADR-0003](adr/0003-first-class-approval-and-command-seam.md)), and `Cancel` is fire-and-forget with no result variant.
 - **`RuntimeEvent`** (`Runtime` → observers): authoritative state fact tagged with `DurabilityClass`.
 
-### Canonical 6-Phase `step(logical_time)`
+### `StepOutput`: one step, one delta
 
-`ingest_command` and `ingest_result` perform synchronous validation and buffer inputs without advancing state. `Runtime::step(logical_time)` is the **sole** public state-advancing entry point and runs six deterministic phases:
+`ingest_command` and `ingest_result` validate synchronously and buffer inputs without advancing state. `Runtime::step(logical_time)` is the only per-tick state-advancing entry point; it returns everything the step changed. (`attach_thread` also mutates durable state — it registers the thread and may advance `next_entry_id` — so a caller persists the checkpoint after it.)
+
+| Field | Meaning |
+| --- | --- |
+| `state_changed` | `true` whenever any durable `Runtime` field moved: an admitted command, a new thread, a new entry, any `Operation`, any non-`Diagnostic` event, or a phase/deadline/counter/queue change. The logical clock alone does not count, so a pure no-op tick (for example only an ignored stale receipt) reports `false`. |
+| `command_outcomes` | Exactly one `CommandOutcome` (`Admitted` / `Rejected`) per command buffered by `ingest_command` and evaluated in this step, in processing order. |
+| `new_threads` | `ThreadHeader` of every child created by `spawn_agent` in this step. Threads attached by the caller are not listed here. |
+| `new_entries` | Every transcript entry appended in this step, keyed by owning thread, in append order. |
+| `operations` | Outbound `Operation` requests. A durable caller dispatches them only after the step is committed. |
+| `events` | `RuntimeEvent` facts of the step. |
+| `next_wakeup` | Earliest deadline the caller must arm a timer for, if any. |
+
+### Canonical 5-phase `step(logical_time)`
 
 1. **Monotonic time guard**: `now < last_logical_time` returns `CoreError::NonMonotonicTime` with zero state mutation.
-2. **Deadline expiration**: `now == deadline` is treated as expired across run timeouts, approval deadlines, wait timeouts, compaction deadlines, model retry backoff, and persist retry backoff.
-3. **Known `ToolResult` settlement first**: Any `ToolResult` arriving in the same logical tick as `Abort` is recorded first so confirmed side effects are never discarded as `SideEffectStatus::Unknown`.
-4. **Control commands & remaining receipts**: Applies `CloseThread` / `ConvergeClosingThreads` / `Abort`, then `ResolveApproval`, then remaining buffered `OperationResult` receipts and admitted commands.
-5. **Thread advancement**: Advances each `Thread` in deterministic order, emitting outbound `Operation` requests and `RuntimeEvent` records.
-6. **Persistence assembly & wakeup**: Assembles atomic `PersistCommitBatch` operations (both for non-empty `DirtyCut`s and snapshot-only durable state changes such as clean close, abort, failure, or restore) and computes the earliest `next_wakeup`.
+2. **Deadline expiration**: `now >= deadline` is due — run timeouts, approval deadlines, wait timeouts, compaction deadlines, and model retry backoff.
+3. **Same-tick `ToolResult` settlement first**: a `ToolResult` arriving in the same tick as an `Abort` is recorded first, so confirmed side effects are never downgraded to `SideEffectStatus::Unknown`.
+4. **Priority commands, then the rest**: `Abort` / `CloseThread` / `ResolveApproval` first, then the remaining buffered receipts and commands.
+5. **Thread advancement & wakeup**: advances each `Thread` in deterministic order, emitting `Operation`s and `RuntimeEvent`s, then computes the earliest `next_wakeup`.
+
+### Admission: eager rejection vs. step outcomes
+
+`ingest_command` validates against the current state of the thread. An `Err` is an **eager rejection**: nothing was buffered, and the caller can report it immediately. An accepted command is buffered and **re-validated** when `step()` evaluates it, because something earlier in the same step — an `Abort`, a `CloseThread`, an expired deadline — may have invalidated it. Re-validation yields `CommandOutcome::Rejected { command_id, error }` in `command_outcomes`; a command is never dropped silently.
+
+Two commands decide their own fate inside their handlers instead of the generic re-validation:
+
+- `Prompt`: a `Prompt` buffered while the thread is `Compacting` queues and is admitted when the compaction settles.
+- `ResolveApproval`: a resolution whose approval no longer exists is `Rejected` by the handler, which also emits an `ApprovalResolutionRejected` diagnostic.
 
 ### Protocol Errors vs. Async Races
 
-- **Host protocol violations** (`wrong_kind`, unknown `OperationId`, mismatched `ThreadId`/`RunId`/`StepId`/`CallId`/`attempt`, future `RuntimeIncarnation`) fail loudly with `CoreError`.
-- **Expected async races** (stale `RuntimeIncarnation`, late receipts after cancel/timeout, duplicate receipts) are idempotently ignored with a diagnostic `RuntimeEvent` and zero transcript writes — except late `CreateThread` / `ForkThread` successes matching `OrphanCleanupPending`, which trigger `Operation::DeleteThread`.
+- **Protocol violations** (`wrong_kind`, unknown `OperationId`, mismatched `ThreadId`/`RunId`/`StepId`/`CallId`/`attempt`, future `RuntimeIncarnation`) fail loudly with `CoreError`.
+- **Expected async races** (stale `RuntimeIncarnation`, late receipts after cancel/timeout, duplicate receipts) are accepted by `ingest_result`, idempotently ignored during `step()`, and reported as `Diagnostic` events with zero transcript writes.
 
 ---
 
-## 2. Minimal Orthogonal Fencing & Canonical Hashing
+## 2. Fencing & Canonical Hashing
 
-Instead of proliferation of overlapping per-subsystem generation counters, `agentkit-runtime` uses **three core fencing primitives**:
+`Runtime` carries two fencing primitives. The third, `OwnerEpoch`, is a service-layer lease on a storage session and lives in the embedding daemon:
 
-1. **`OwnerEpoch`** *(strictly outside `agentkit-runtime-core`)*: Monotonic service-layer lease token attached by `Host` and verified atomically by `Store` on every write. A `StaleOwnerEpoch` failure immediately transitions `Runtime` into the halted `OwnerFenced` state without retry.
-2. **`(RuntimeIncarnation, OperationId)`** *(inside `agentkit-runtime-core`)*: Every `Runtime::restore` increments `RuntimeIncarnation`, and `OperationId` (along with `RunId`, `StepId`, `EntryId`, `CheckpointId`, and child `ThreadId`) is derived from persisted monotonic `IdCounters`.
-3. **Non-reusable `ThreadId`**: Once registered or spawned within a `Session`, a `ThreadId` can never be reused, preventing stale workers from updating recreated children.
+1. **`(RuntimeIncarnation, OperationId)`**: every `Runtime::recover` increments `RuntimeIncarnation`, and `OperationId` (along with `RunId`, `StepId`, `EntryId`, and child `ThreadId`) is derived from the monotonic `IdCounters` carried in the checkpoint. A receipt from a previous process life can never complete new work.
+2. **Non-reusable `ThreadId`**: once attached or spawned within a `Session`, a `ThreadId` can never be reused, preventing stale workers from updating recreated threads.
 
-Canonical tool arguments (`args_hash`) and compaction inputs (`context_hash`) use an independent **RFC 8785 (JCS)** serializer and FIPS 180-4 SHA-256 implementation (UTF-16 code-unit key ordering, ECMAScript `Number::toString`, lowercase `\u00xx` escaping). This remains byte-identical even if another crate in a downstream workspace enables `serde_json/preserve_order`.
+Canonical tool arguments (`args_hash`) and compaction inputs (`context_hash`) use an independent **RFC 8785 (JCS)** serializer and FIPS 180-4 SHA-256 implementation (UTF-16 code-unit key ordering, ECMAScript `Number::toString`, lowercase `\u00xx` escaping). The result stays byte-identical even if another crate in a downstream workspace enables `serde_json/preserve_order`; `tests/preserve-order-regression` pins that property.
 
 ---
 
@@ -54,11 +70,13 @@ Canonical tool arguments (`args_hash`) and compaction inputs (`context_hash`) us
 
 See [ADR-0002](adr/0002-callback-free-pure-data-core.md) and [ADR-0003](adr/0003-first-class-approval-and-command-seam.md).
 
-- Every non-collab tool call first emits `Operation::AuthorizeTool` (configurable via `ToolAuthorizationMode::Always | SkipInTests`; default `Always`). Policy checks, pre-tool hooks, and argument rewriting happen exclusively here.
-- If authorized with `RequireApproval`, `Runtime` freezes `(canonical_arguments, args_hash, schema_version, target_scope, policy_version, approval_deadline)`, commits the WAL barrier (for Durable threads), enters `ThreadStatus::WaitingApproval`, pauses `run_timeout`, releases the active run concurrency slot, and emits `Operation::RequestApproval`.
+- Every recognized, well-formed non-collab tool call first emits `Operation::AuthorizeTool` (configurable via `ToolAuthorizationMode::Always | SkipInTests`; the default is `Always`). Policy checks, pre-tool hooks, and argument rewriting happen exclusively here. Unknown tools, empty or duplicate `call_id`s, and malformed (non-object) arguments are settled in-core as errors without an authorization operation.
+- If authorized with `RequireApproval`, `Runtime` freezes `(canonical_arguments, args_hash, schema_version, target_scope, policy_version, approval_deadline)` and emits `Operation::RequestApproval`. Once the batch is quiescent — no sibling call authorizing or executing — the thread enters `ThreadStatus::WaitingApproval`, pauses `run_timeout`, and releases its concurrency slot. In an all-`shared` batch an approval can be pending while the thread is still `Running` and keeps its slot.
 - Human decisions arrive solely via `RuntimeCommand::ResolveApproval` (with `#[serde(deny_unknown_fields)]` preventing argument smuggling). If the concurrency pool is full on approval, the thread enters `ThreadStatus::Running` with internal `RunPhase::AwaitingSlot` (FIFO resumption, `run_timeout` still paused).
-- **Batch ordering**: Any batch containing a `sequential` tool, `RunInterruptingTool` (`interrupts_run = true`), unknown tool, or built-in collab tool runs strictly sequentially; all-`shared` batches authorize and execute concurrently (including parallel `WaitingApproval` requests). All `ToolResult` entries commit in strict assistant call order.
-- **`RunInterruptingTool`**: Clean completion settles the `Run` with `RunOutcome::InputRequired` and transitions to `ThreadStatus::WaitingInput`. Errors return to the model normally.
+- **Batch ordering**: any batch containing a `sequential` tool, a `RunInterruptingTool` (`interrupts_run = true`), an unknown tool, or a built-in collab tool runs strictly sequentially; all-`shared` batches authorize and execute concurrently (including parallel `WaitingApproval` requests). All `ToolResult` entries commit in strict assistant call order.
+- **`RunInterruptingTool`**: clean completion settles the `Run` with `RunOutcome::InputRequired` and transitions to `ThreadStatus::WaitingInput`, unless a `Steer` is already pending on the same `Run`, in which case the `Run` continues with the steer. Errors return to the model normally.
+
+The loop has no write-ahead barrier. An approval exists durably only once the `Host` commits the step that requested it; that commit is what makes a `WaitingApproval` pause survive a crash (Section 6).
 
 ---
 
@@ -67,46 +85,49 @@ See [ADR-0002](adr/0002-callback-free-pure-data-core.md) and [ADR-0003](adr/0003
 | `ThreadStatus` | `Prompt` (new `RunId`) | `Steer` (same `RunId`) | `FollowUp` (same `RunId`) |
 | --- | --- | --- | --- |
 | `Idle` / `WaitingInput` / `Errored` | Admitted (starts `Run`) | Rejected | Rejected |
-| `PendingCreate` | Queues 1st prompt if no opening task | Rejected | Rejected |
-| `Running(AwaitModel)` | Rejected (`busy`) | Admitted (waits for `ModelResult`, skips any tool calls with `skipped_by_steer`) | Admitted (FIFO) |
-| `Running(AwaitAuthorize / AwaitTools)` | Rejected (`busy`) | Admitted (cancels pending auth, skips unstarted tools, waits for in-flight `RunTool`) | Admitted (FIFO) |
-| `WaitingApproval` | Rejected (`busy`) | Admitted (exits approval, skips pending/unstarted tools with `SideEffectStatus::None`) | Admitted (FIFO) |
-| `WaitingAgents` | Rejected (`busy`) | Admitted (settles `Wait` with `interrupted_by_steer`, keeps children running) | Admitted (FIFO) |
-| `Compacting` | Queued | Rejected | Rejected |
-| `Closing` / `OrphanCleanupPending` / `Closed` / `OwnerFenced` | Rejected | Rejected | Rejected |
+| `Running(AwaitModel)` | Rejected (`ThreadBusy`) | Admitted (waits for `ModelResult`, skips any returned tool calls with `skipped_by_steer`) | Admitted (FIFO) |
+| `Running(AwaitAuthorize / AwaitTools / AwaitingSlot)` | Rejected (`ThreadBusy`) | Admitted (cancels pending authorization, skips unstarted tools, waits for in-flight `RunTool`) | Admitted (FIFO) |
+| `WaitingApproval` | Rejected (`ThreadBusy`) | Admitted (exits approval, skips pending/unstarted tools with `SideEffectStatus::None`) | Admitted (FIFO) |
+| `WaitingAgents` | Rejected (`ThreadBusy`) | Admitted for a `wait_agents` tool-call wait (settles the `Wait` with `interrupted_by_steer`, keeps the children running); a standalone `Wait` command waiter has no active run and rejects Steer/FollowUp with `InvalidStateForCommand` | Admitted for a `wait_agents` tool-call wait; rejected for a standalone `Wait` command waiter |
+| `Compacting` | Queued; `Admitted` is reported in the step that evaluates it, and it starts when the compaction succeeds (or settles with the compaction's terminal outcome on failure/timeout/abort) | Rejected | Rejected |
+| `Closed` | Rejected | Rejected | Rejected |
+
+Only one of `Prompt` / `Wait` / `Compact` may be buffered per thread per step; a second one is rejected with `ThreadBusy` (status `Compacting` when a `Compact` is queued, otherwise `Running`). All threads share this one lifecycle; there is no per-thread persistence mode.
 
 ---
 
-## 5. Multi-Agent Collaboration, Teardown & `Compaction`
+## 5. Multi-Agent `Thread` Graph, Teardown & `Compaction`
 
-- Built-in sequential tools (`spawn_agent`, `wait_agents`, `close_agent`) are intercepted inside `Runtime` (never emitted as `RunTool`) and governed by `enable_collab_tools`, `max_depth`, `max_children_per_parent`, independent main/sub run pools, and optional `require_approval_for_spawn`.
-- `Fork` seeds capture complete atomic assistant-tool groups without dangling tool calls.
+- Built-in sequential tools (`spawn_agent`, `wait_agents`, `close_agent`) are intercepted inside `Runtime` (never emitted as `RunTool`) and governed by `enable_collab_tools`, `max_depth`, `max_children_per_parent`, independent main/sub run slot pools, and optional `require_approval_for_spawn`.
+- **Synchronous child creation**: `spawn_agent` (Fresh or Fork) creates the child `Thread` inside the same `step()`. The child's `ThreadHeader` is in `new_threads`, and the seed entries of a Fork are in `new_entries` under the child's id. The parent's step and the child's existence therefore commit atomically, and a half-created orphan is structurally impossible.
+- **Fork** copies the safe prefix of the parent's active window — its in-memory transcript after the latest `Compaction` barrier — excluding the in-progress assistant message (the batch that issued the fork) and any incomplete assistant-tool group, so the child never starts with a dangling tool call. `forked_from = Some((parent_id, fork_leaf_id))` is recorded on the `ThreadHeader` and in the `ThreadCheckpoint`.
 - `Wait` validates descendant-only targets, deduplicates while preserving caller order, wakes only on `Idle` / `WaitingInput` / `Errored` / `Closed` (never on `WaitingApproval` or `AwaitingSlot`), settles only the waiter on timeout, and delivers background `subagent_completed` notices according to `suppress_parent_notify`.
-- Parent-before-child `CloseThread` preserves Durable history (`DeleteThread` is used only for orphan scrubbing). In-flight `CreateThread` / `ForkThread` operations transition to `OrphanCleanupPending` and remain tracked across ticks so late creation successes always emit `DeleteThread`.
-- `Compaction` uses a single `Operation::CompactContext` path (backed by either model summarization or a dedicated remote endpoint via `Compactor`). On failure, timeout, or `Abort`, queued child notices are retained while queued `Prompt`s settle immediately with `Failed(CompactionFailed)` or `Aborted` to prevent overflow loops.
+- `CloseThread` cancels in-flight operations and closes the target and every descendant strictly parent-before-child, all inside the same `step()`. What happens to their history is the `Host`'s decision.
+- `Compaction` uses a single `Operation::CompactContext` path. On success the barrier entry carrying the `CompactionSummary` is appended and every entry before the kept tail is trimmed from memory, moving `active_from_entry_id` to the first surviving entry. The trimmed entries stay readable in the `Host`'s store. On failure, timeout, or `Abort`, queued child notices are retained while queued `Prompt`s settle immediately with `Failed(CompactionFailed)` or `Aborted`, preventing overflow loops.
 
 ---
 
-## 6. Atomic Persistence, WAL Barriers & Crash Recovery
+## 6. Checkpoints & Crash Recovery
 
-See [ADR-0001](adr/0001-sqlite-atomic-commit-batch.md).
-
-- **`CommitBatch`**: Atomically commits multi-thread `DirtyCut`s, the matching `RuntimeSnapshot` (with updated `persisted_watermark`, `RuntimeIncarnation`, and `IdCounters`), and optional `CommitExtension` inside one SQLite `BEGIN IMMEDIATE` WAL transaction. Snapshot-only `CommitBatch`es persist transcript-clean transitions (clean close, abort, fatal error, restore).
-- **Write-Ahead barrier**: For Durable threads, `Runtime` appends audit entries (`ToolStarted`, `ApprovalRequested`, `ApprovalResolved`) and waits in `RunPhase::AwaitingWal` for the `CommitBatch` ack before emitting any non-`read_only` `RunTool` or `RequestApproval`.
-- **Bounded retries**: Transient persist failures pause affected Durable threads and retry with exponential backoff up to `max_persist_retries` (allowing `Abort` and `CloseThread` penetration). Exhaustion settles the active `Run` with `Failed(PersistenceFailed)` and transitions to `Errored` while preserving uncommitted `DirtyCut`s.
-- **Restore policy (`Runtime::restore` / `Host::restore`)**:
-  - Zero external replay (`RunModel`, `AuthorizeTool`, and `RunTool` are never auto-re-emitted).
-  - Unclosed `RunModel` and `AuthorizeTool` settle with `SideEffectStatus::None`; unclosed `RunTool` and committed `ToolStarted` settle with `SideEffectStatus::Unknown`.
-  - Purely quiescent `WaitingApproval` with `now < approval_deadline` is preserved seamlessly under `RestorePolicy::PreserveValidApprovals` (re-emitting `RequestApproval` under the new `RuntimeIncarnation`); half-crashed mixed `shared` batches settle cleanly as `interrupted` (`SideEffectStatus::None`).
-  - `Store::scan_orphan_threads` scans only unattached Durable child threads (`parent_thread_id IS NOT NULL`), never deleting root threads.
+- **`Runtime::checkpoint() -> CoreCheckpoint`** is O(1) in transcript size. It holds `schema_version` (`SCHEMA_VERSION = 2`), `session_id`, `runtime_incarnation`, `last_logical_time`, `counters`, `known_thread_ids`, the two slot queues, and one `ThreadCheckpoint` per thread: window bounds (`active_from_entry_id`, `leaf_id`), `forked_from`, the pinned `SystemPrompt`, status, active run / wait / compaction, queues and notices, and the last run outcome. No `TranscriptEntry` body is inlined.
+- **`Runtime::recover(config, checkpoint, active_entries, logical_time, policy)`** rebuilds a `Runtime` from a checkpoint plus the complete active window of every thread and returns `(Runtime, StepOutput)`:
+  - Structural checkpoint and window violations return `CoreError::CorruptedCheckpoint`: entry ids must be strictly increasing and below `counters.next_entry_id`, and each window must start at its `active_from_entry_id` and end exactly at its `leaf_id`. A schema version other than `2` returns `UnsupportedSchemaVersion`, and malformed thread ids return `InvalidThreadId`.
+  - `RuntimeIncarnation` is incremented and every monotonic counter is preserved. Slot queues start empty; the next `step()` re-grants slots.
+  - **Zero external replay**: `RunModel`, `AuthorizeTool`, and `RunTool` are never re-emitted. An unfinished `RunTool` settles as `interrupted` with `SideEffectStatus::Unknown`; `RunModel` and `AuthorizeTool` settle with `SideEffectStatus::None`. Every synthesized entry is reported in `new_entries`.
+  - A purely quiescent `WaitingApproval` whose deadline is still ahead is preserved under `RestorePolicy::PreserveValidApprovals` and re-issues `Operation::RequestApproval` under fresh `OperationId`s. Otherwise the approval expires: `RestorePolicy::ExpireApprovals` or `now >= approval_deadline` settles the run as `Interrupted` and the thread as `Errored`.
+  - Any other thread with an in-flight run settles to `Errored`, as does a thread whose compaction was interrupted (`CompactionFailed`). A `WaitingAgents` waiter never resumes: it receives a `WaitCompleted` result marked `Recovered`.
+  - Threads that were `Idle`, `WaitingInput`, `Errored`, or `Closed` keep their status.
+  - The returned `state_changed` is always `true`. The caller commits the recovery `StepOutput` before dispatching its `Operation`s or releasing its `events`.
 
 ---
 
 ## 7. Service / Daemon Extension Seams
 
-To build a multi-client HTTP/WebSocket daemon on top of `agentkit-runtime` without modifying the core:
+To build a durable daemon on top of `agentkit-runtime-core` without modifying it:
 
-1. **`DurabilityClass`** on every `RuntimeEvent` for wrapping into cursor-indexed event journals.
-2. **`CommandId`** correlation on `RuntimeCommand` for outer idempotency mapping.
-3. **`OwnerEpoch` + `CommitExtension`** (`idempotency_key`, `outbox_payload`) committed atomically inside every `Store::commit_batch` transaction.
-4. **Opaque `target_scope`, `policy_version`, and `metadata`** preserved end-to-end across `AuthorizeTool`, `RequestApproval`, and `RunTool`.
+1. **`StepOutput` is the unit of work.** When `state_changed` is `true`, commit `new_threads`, `new_entries`, `events`, the admitted commands, and the `CoreCheckpoint` in one transaction of your own store.
+2. **`DurabilityClass`** on every `RuntimeEvent` tells the caller which events are facts and which are diagnostics.
+3. **`CommandId`** correlation on `RuntimeCommand` and `CommandOutcome` supports outer idempotency mapping.
+4. **Opaque `target_scope`, `policy_version`, and `metadata`** are preserved end-to-end across `AuthorizeTool`, `RequestApproval`, and `RunTool`.
+
+Authentication, multi-tenancy, `OwnerEpoch` fencing, and the storage schema belong to the daemon. See [SECURITY.md](../SECURITY.md).

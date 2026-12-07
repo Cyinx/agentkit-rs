@@ -11,15 +11,15 @@ The deterministic, single-writer state machine that governs thread lifecycles, a
 _Avoid_: Agent, Executor, Engine
 
 **Host**:
-The owner that drives a Runtime's step loop, executes external work off-loop, and delivers completion receipts and events.
-_Avoid_: Runner, Supervisor
+The owner that drives a Runtime's step loop, commits each state transition to the SessionStore before dispatching external work or releasing events, and delivers completion receipts.
+_Avoid_: Runner, Supervisor, SessionDriver
 
 **Session**:
 The service-level ownership, authorization, and persistence boundary containing one root agent thread graph.
 _Avoid_: Thread, Conversation
 
 **Thread**:
-One conversation lineage inside a Runtime—either a root thread or a spawned child—with its own transcript log, persistence mode, and lifecycle status.
+One conversation lineage inside a Runtime—either a root thread or a spawned child—with its own transcript log and lifecycle status.
 _Avoid_: Session, Agent, Sub-session
 
 **Run**:
@@ -63,7 +63,7 @@ A tool whose clean completion intentionally settles the active Run into WaitingI
 _Avoid_: InterruptibleTool, BlockingTool
 
 **Prompt**:
-A user input that starts a new Run on an idle, errored, or input-waiting Thread, or queues behind a pending creation or Compaction.
+A user input that starts a new Run on an idle, errored, or input-waiting Thread, or queues behind an active Compaction.
 _Avoid_: Steer, FollowUp, Turn
 
 **Steer**:
@@ -82,24 +82,38 @@ _Avoid_: ToolGate, BeforeToolHook
 A logical context barrier that summarizes prior conversation history while preserving pinned prompts and complete trailing assistant-tool groups.
 _Avoid_: Truncation, Summarization
 
-**OrphanCleanupPending**:
-The closing state of a Durable child Thread whose parent closed while durable creation was in flight, retained until creation either fails or succeeds and triggers durable deletion.
-_Avoid_: Closed, Canceling
+### Step Handoff & Recovery
+
+**StepOutput**:
+The complete delta of one Runtime step—command outcomes, new threads, new transcript entries, Operations, RuntimeEvents, the next wakeup, and whether durable state changed—returned to the Host as the unit it commits.
+_Avoid_: StepResult, Diff, CommitBatch
+
+**CommandOutcome**:
+The Admitted or Rejected verdict a Runtime reports for exactly one RuntimeCommand evaluated in a step.
+_Avoid_: Admission, Verdict
+
+**CoreCheckpoint**:
+The O(1) snapshot of every durable Runtime field, carrying per-thread window bounds instead of transcript bodies, from which a Runtime is recovered together with the active transcript windows.
+_Avoid_: Snapshot, CommitBatch, CommitFrame
+
+**Recovery**:
+The act of rebuilding a Runtime from a CoreCheckpoint and the active transcript windows without replaying external work.
+_Avoid_: Restore, Replay, Resume
 
 ### Persistence & Fencing
 
-**DirtyCut**:
-An immutable contiguous slice of unpersisted log entries for a Durable Thread, bounded by its persisted watermark and leaf pointer.
-_Avoid_: Diff, FlushChunk, Patch
+**SessionStore**:
+The pluggable persistence seam that owns atomic per-Session commits, monotonic OwnerEpoch fencing, and paged history reads behind an injected adapter.
+_Avoid_: Database, Repository, PersistenceTool
 
-**CommitBatch**:
-The atomic persistence unit committed to the Store, binding one or more DirtyCuts with Runtime checkpoint state in a single transaction.
-_Avoid_: Flush, SaveSnapshot
+**CommitFrame**:
+The atomic per-step persistence unit written to the SessionStore, binding opaque Runtime checkpoint state, Session summary metadata, transcript deltas, journaled RuntimeEvents, and admitted command records in one transaction.
+_Avoid_: CommitBatch, Flush, SaveSnapshot
 
 **OwnerEpoch**:
-The monotonic service-layer lease generation identifying the sole writer authorized to commit changes to a durable Session's Store.
+The monotonic service-layer lease generation identifying the sole writer authorized to commit changes to a Session in the SessionStore.
 _Avoid_: LogicalGeneration, RuntimeIncarnation, SessionGeneration
 
 **RuntimeIncarnation**:
-The monotonic logical generation incremented on every Runtime restore to fence all in-flight operations from prior process lives.
+The monotonic logical generation incremented on every Runtime recovery to fence all in-flight operations from prior process lives.
 _Avoid_: OwnerEpoch, OperationGeneration, RunGeneration

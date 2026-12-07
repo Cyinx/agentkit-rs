@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use agentkit_runtime_core::{
     AbortCommand, ApprovalDecision, ApprovalResolutionOutcome, AttachThreadSpec, CanonicalMessage,
-    CloseThreadCommand, ColdThreadSpec, CommandId, CompactCommand, ContentBlock, CoreError,
-    DurabilityClass, EntryId, FollowUpCommand, IgnoredResultReason, LogicalTime, MessageRole,
-    ModelFailureKind, ModelResponse, Operation, OperationError, OperationKind, OperationResult,
-    PersistenceMode, PromptCommand, ResolveApprovalCommand, RunId, RunOutcome, RunPhase, Runtime,
-    RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId, SideEffectStatus, SteerCommand,
-    StepId, TOOL_SPAWN_AGENT, ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolCall,
-    ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind,
+    CloseThreadCommand, CommandId, CompactCommand, ContentBlock, CoreError, DurabilityClass,
+    EntryId, FollowUpCommand, IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind,
+    ModelResponse, Operation, OperationError, OperationKind, OperationResult, PromptCommand,
+    ResolveApprovalCommand, RunId, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
+    RuntimeEventPayload, SessionId, SideEffectStatus, SteerCommand, StepId, ThreadId, ThreadStatus,
+    ToolAuthorizationDecision, ToolCall, ToolCallId, ToolSpec, TranscriptEntry,
+    TranscriptEntryKind,
 };
 use serde_json::{Value, json};
 
@@ -110,29 +110,8 @@ fn runtime_with_restored_status(status: ThreadStatus) -> (Runtime, ThreadId) {
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
 
     match status {
-        ThreadStatus::Loading => {
-            rt.register_cold_thread(ColdThreadSpec {
-                thread_id: root.clone(),
-                parent_thread_id: None,
-                persisted_watermark: Some(EntryId(1)),
-                leaf_id: Some(EntryId(1)),
-            })
-            .expect("register cold");
-            rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                CommandId::new("p-trigger-load"),
-                root.clone(),
-                "hydrate",
-            )))
-            .expect("prompt cold");
-            rt.step(LogicalTime::from_millis(10)).expect("step load");
-            assert_eq!(
-                rt.inspect_thread(&root).unwrap().status,
-                ThreadStatus::Loading
-            );
-            (rt, root)
-        }
         ThreadStatus::Compacting => {
-            let mut spec = AttachThreadSpec::new(root.clone(), PersistenceMode::Ephemeral);
+            let mut spec = AttachThreadSpec::new(root.clone());
             spec.initial_entries = vec![
                 TranscriptEntry {
                     entry_id: EntryId(1),
@@ -168,101 +147,9 @@ fn runtime_with_restored_status(status: ThreadStatus) -> (Runtime, ThreadId) {
             );
             (rt, root)
         }
-        ThreadStatus::PendingCreate | ThreadStatus::OrphanCleanupPending => {
-            rt.attach_thread(AttachThreadSpec::new(
-                root.clone(),
-                PersistenceMode::Durable,
-            ))
-            .expect("attach root");
-            rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                CommandId::new("p-spawn"),
-                root.clone(),
-                "spawn durable child",
-            )))
-            .expect("prompt");
-            let s1 = rt.step(LogicalTime::from_millis(10)).expect("s1");
-            let m1 = s1
-                .operations
-                .iter()
-                .find_map(|op| match op {
-                    Operation::RunModel(m) => Some(m.clone()),
-                    _ => None,
-                })
-                .expect("RunModel");
-            rt.ingest_result(OperationResult::model_ok(
-                m1.runtime_incarnation,
-                m1.operation_id,
-                root.clone(),
-                m1.run_id,
-                m1.step_id,
-                m1.attempt,
-                false,
-                assistant_tool_calls(vec![ToolCall {
-                    call_id: ToolCallId::new("call-spawn"),
-                    name: TOOL_SPAWN_AGENT.to_string(),
-                    arguments: json!({"mode": "fresh", "persistence_mode": "durable"}),
-                    extra: BTreeMap::new(),
-                }]),
-            ))
-            .expect("model ok");
-            let s2 = rt.step(LogicalTime::from_millis(20)).expect("s2");
-            let child = s2
-                .operations
-                .iter()
-                .find_map(|op| match op {
-                    Operation::CreateThread(c) => Some(c.thread_id.clone()),
-                    _ => None,
-                })
-                .expect("CreateThread");
-            assert_eq!(
-                rt.inspect_thread(&child).unwrap().status,
-                ThreadStatus::PendingCreate
-            );
-            if status == ThreadStatus::OrphanCleanupPending {
-                rt.ingest_command(RuntimeCommand::CloseThread(CloseThreadCommand {
-                    command_id: CommandId::new("cmd-close-parent"),
-                    thread_id: root,
-                }))
-                .expect("close parent");
-                rt.step(LogicalTime::from_millis(30)).expect("step orphan");
-                assert_eq!(
-                    rt.inspect_thread(&child).unwrap().status,
-                    ThreadStatus::OrphanCleanupPending
-                );
-            }
-            (rt, child)
-        }
-        ThreadStatus::Closing => {
-            let mut spec = AttachThreadSpec::new(root.clone(), PersistenceMode::Durable);
-            spec.initial_entries = vec![TranscriptEntry {
-                entry_id: EntryId(1),
-                parent_entry_id: None,
-                logical_time: LogicalTime::from_millis(1),
-                run_id: None,
-                step_id: None,
-                kind: TranscriptEntryKind::Message {
-                    message: CanonicalMessage::text(MessageRole::User, "dirty"),
-                },
-            }];
-            rt.attach_thread(spec).expect("attach");
-            rt.ingest_command(RuntimeCommand::CloseThread(CloseThreadCommand {
-                command_id: CommandId::new("cmd-close-dirty"),
-                thread_id: root.clone(),
-            }))
-            .expect("close");
-            rt.step(LogicalTime::from_millis(10)).expect("step closing");
-            assert_eq!(
-                rt.inspect_thread(&root).unwrap().status,
-                ThreadStatus::Closing
-            );
-            (rt, root)
-        }
         ThreadStatus::Closed => {
-            rt.attach_thread(AttachThreadSpec::new(
-                root.clone(),
-                PersistenceMode::Ephemeral,
-            ))
-            .expect("attach");
+            rt.attach_thread(AttachThreadSpec::new(root.clone()))
+                .expect("attach");
             rt.ingest_command(RuntimeCommand::CloseThread(CloseThreadCommand {
                 command_id: CommandId::new("cmd-close"),
                 thread_id: root.clone(),
@@ -301,11 +188,8 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
         config.tools = vec![interrupting_tool_spec("ask_user")];
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         // State: Idle
         assert_eq!(rt.inspect_thread(&root).unwrap().status, ThreadStatus::Idle);
@@ -533,11 +417,8 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
         config.tools = vec![write_tool_spec("shell")];
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),
@@ -604,139 +485,83 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
         );
     }
 
-    // 3. Loading state -> reject Prompt (busy), reject Steer & FollowUp (InvalidStateForCommand)
-    {
-        let (mut rt, root) = runtime_with_restored_status(ThreadStatus::Loading);
-        let err_busy = rt
-            .ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                CommandId::new("p-loading"),
-                root.clone(),
-                "busy",
-            )))
-            .unwrap_err();
-        assert_eq!(err_busy.code(), "busy");
-        assert_eq!(
-            err_busy,
-            CoreError::ThreadBusy {
-                thread_id: root.clone(),
-                status: ThreadStatus::Loading,
-            }
-        );
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::Steer(
-                agentkit_runtime_core::SteerCommand::text(
-                    CommandId::new("s-loading"),
-                    root.clone(),
-                    "no",
-                )
-            ))
-            .unwrap_err(),
-            CoreError::InvalidStateForCommand {
-                thread_id: root.clone(),
-                status: ThreadStatus::Loading,
-                command: "steer".to_string(),
-            }
-        );
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::FollowUp(
-                agentkit_runtime_core::FollowUpCommand::text(
-                    CommandId::new("f-loading"),
-                    root.clone(),
-                    "no",
-                ),
-            ))
-            .unwrap_err(),
-            CoreError::InvalidStateForCommand {
-                thread_id: root.clone(),
-                status: ThreadStatus::Loading,
-                command: "follow_up".to_string(),
-            }
-        );
-    }
-
-    // 4. Compacting & PendingCreate states -> reject Steer & FollowUp
-    for status in [ThreadStatus::Compacting, ThreadStatus::PendingCreate] {
-        let (mut rt, root) = runtime_with_restored_status(status);
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::Steer(
-                agentkit_runtime_core::SteerCommand::text(
-                    CommandId::new("s-nonrun"),
-                    root.clone(),
-                    "no",
-                )
-            ))
-            .unwrap_err(),
-            CoreError::InvalidStateForCommand {
-                thread_id: root.clone(),
-                status,
-                command: "steer".to_string(),
-            }
-        );
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::FollowUp(
-                agentkit_runtime_core::FollowUpCommand::text(
-                    CommandId::new("f-nonrun"),
-                    root.clone(),
-                    "no",
-                ),
-            ))
-            .unwrap_err(),
-            CoreError::InvalidStateForCommand {
-                thread_id: root.clone(),
-                status,
-                command: "follow_up".to_string(),
-            }
-        );
-    }
-
-    // 5. Closing, Closed, OrphanCleanupPending -> reject Prompt, Steer, FollowUp with ThreadClosed
-    for status in [
-        ThreadStatus::Closing,
-        ThreadStatus::Closed,
-        ThreadStatus::OrphanCleanupPending,
-    ] {
-        let (mut rt, root) = runtime_with_restored_status(status);
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-                CommandId::new("p-closed"),
+    // 3. Compacting state -> reject Steer & FollowUp (InvalidStateForCommand)
+    let status = ThreadStatus::Compacting;
+    let (mut rt, root) = runtime_with_restored_status(status);
+    assert_eq!(
+        rt.ingest_command(RuntimeCommand::Steer(
+            agentkit_runtime_core::SteerCommand::text(
+                CommandId::new("s-nonrun"),
                 root.clone(),
                 "no",
-            )))
-            .unwrap_err(),
-            CoreError::ThreadClosed {
-                thread_id: root.clone(),
-                status,
-            }
-        );
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::Steer(
-                agentkit_runtime_core::SteerCommand::text(
-                    CommandId::new("s-closed"),
-                    root.clone(),
-                    "no",
-                )
-            ))
-            .unwrap_err(),
-            CoreError::ThreadClosed {
-                thread_id: root.clone(),
-                status,
-            }
-        );
-        assert_eq!(
-            rt.ingest_command(RuntimeCommand::FollowUp(
-                agentkit_runtime_core::FollowUpCommand::text(
-                    CommandId::new("f-closed"),
-                    root.clone(),
-                    "no",
-                ),
-            ))
-            .unwrap_err(),
-            CoreError::ThreadClosed {
-                thread_id: root.clone(),
-                status,
-            }
-        );
-    }
+            )
+        ))
+        .unwrap_err(),
+        CoreError::InvalidStateForCommand {
+            thread_id: root.clone(),
+            status,
+            command: "steer".to_string(),
+        }
+    );
+    assert_eq!(
+        rt.ingest_command(RuntimeCommand::FollowUp(
+            agentkit_runtime_core::FollowUpCommand::text(
+                CommandId::new("f-nonrun"),
+                root.clone(),
+                "no",
+            ),
+        ))
+        .unwrap_err(),
+        CoreError::InvalidStateForCommand {
+            thread_id: root.clone(),
+            status,
+            command: "follow_up".to_string(),
+        }
+    );
+
+    // 4. Closed -> reject Prompt, Steer, FollowUp with ThreadClosed
+    let status = ThreadStatus::Closed;
+    let (mut rt, root) = runtime_with_restored_status(status);
+    assert_eq!(
+        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+            CommandId::new("p-closed"),
+            root.clone(),
+            "no",
+        )))
+        .unwrap_err(),
+        CoreError::ThreadClosed {
+            thread_id: root.clone(),
+            status,
+        }
+    );
+    assert_eq!(
+        rt.ingest_command(RuntimeCommand::Steer(
+            agentkit_runtime_core::SteerCommand::text(
+                CommandId::new("s-closed"),
+                root.clone(),
+                "no",
+            )
+        ))
+        .unwrap_err(),
+        CoreError::ThreadClosed {
+            thread_id: root.clone(),
+            status,
+        }
+    );
+    assert_eq!(
+        rt.ingest_command(RuntimeCommand::FollowUp(
+            agentkit_runtime_core::FollowUpCommand::text(
+                CommandId::new("f-closed"),
+                root.clone(),
+                "no",
+            ),
+        ))
+        .unwrap_err(),
+        CoreError::ThreadClosed {
+            thread_id: root.clone(),
+            status,
+        }
+    );
 
     let _ = read_tool_spec("unused");
 }
@@ -748,11 +573,8 @@ fn steer_in_await_model_does_not_cancel_run_model_skips_all_returned_tool_calls_
     config.tools = vec![read_tool_spec("read_file"), write_tool_spec("write_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("cmd-prompt-1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -955,11 +777,8 @@ fn steer_same_tick_with_tool_free_model_result_and_multiple_steers_preserve_fifo
     let config = RuntimeConfig::new(SessionId::new("sess-steer-same-tick-model"));
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1042,11 +861,8 @@ fn steer_in_await_authorize_cancels_in_flight_authorize_tool_skips_unstarted_bat
     config.tools = vec![write_tool_spec("write_file"), read_tool_spec("read_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1180,11 +996,8 @@ fn steer_in_await_tools_waits_for_in_flight_run_tool_skips_remaining_sequential_
     config.tools = vec![write_tool_spec("write_file"), read_tool_spec("read_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1321,11 +1134,8 @@ fn steer_in_mixed_shared_batch_and_same_tick_tool_result_preserves_completed_wai
     config.tools = vec![read_tool_spec("read_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1547,11 +1357,8 @@ fn steer_in_waiting_approval_exits_approval_immediately_skips_unstarted_batch_re
     config.tools = vec![read_tool_spec("read_file"), write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1750,16 +1557,10 @@ fn steer_in_waiting_approval_when_slot_pool_is_full_exits_approval_immediately_a
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let thread_a = ThreadId::new("thread-a");
     let thread_b = ThreadId::new("thread-b");
-    rt.attach_thread(AttachThreadSpec::new(
-        thread_a.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach a");
-    rt.attach_thread(AttachThreadSpec::new(
-        thread_b.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach b");
+    rt.attach_thread(AttachThreadSpec::new(thread_a.clone()))
+        .expect("attach a");
+    rt.attach_thread(AttachThreadSpec::new(thread_b.clone()))
+        .expect("attach b");
 
     // Drive Thread A into WaitingApproval at t=30 (releases main slot!).
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1906,16 +1707,10 @@ fn steer_in_awaiting_slot_after_approval_skips_approved_ready_to_run_tool_before
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let thread_a = ThreadId::new("thread-a");
     let thread_b = ThreadId::new("thread-b");
-    rt.attach_thread(AttachThreadSpec::new(
-        thread_a.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach a");
-    rt.attach_thread(AttachThreadSpec::new(
-        thread_b.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach b");
+    rt.attach_thread(AttachThreadSpec::new(thread_a.clone()))
+        .expect("attach a");
+    rt.attach_thread(AttachThreadSpec::new(thread_b.clone()))
+        .expect("attach b");
 
     // Thread A -> WaitingApproval (t0 awaiting approval, t1 pending).
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2061,11 +1856,8 @@ fn follow_up_in_running_and_waiting_approval_never_interrupts_and_drains_fifo_on
     config.tools = vec![read_tool_spec("read_file"), write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2404,11 +2196,8 @@ fn follow_up_same_tick_with_tool_free_model_result_is_not_dropped_and_continues_
     let config = RuntimeConfig::new(SessionId::new("sess-followup-same-tick"));
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2470,11 +2259,8 @@ fn steer_takes_priority_over_queued_follow_ups_without_losing_follow_up_fifo_ord
     config.tools = vec![write_tool_spec("write_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("p1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2657,11 +2443,8 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         let config = RuntimeConfig::new(SessionId::new("sess-edge-abort-steer"));
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),
@@ -2713,11 +2496,8 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         config.tools = vec![write_tool_spec("shell")];
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),
@@ -2795,11 +2575,8 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         let config = RuntimeConfig::new(SessionId::new("sess-edge-retry-wait"));
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),
@@ -2896,11 +2673,8 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         ];
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),

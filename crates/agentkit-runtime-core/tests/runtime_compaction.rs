@@ -5,11 +5,10 @@ use agentkit_runtime_core::{
     CompactCommand, CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreError,
     EntryId, IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind, ModelResponse,
     Operation, OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
-    PersistenceMode, PromptCommand, RestorePolicy, RunModelOperation, RunOutcome, RunPhase,
-    Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId,
-    SetSystemPromptCommand, SideEffectStatus, SteerCommand, ThreadId, ThreadStatus, TokenUsage,
-    ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec, TranscriptEntryKind,
-    compute_compaction_context_hash,
+    PromptCommand, RestorePolicy, RunModelOperation, RunOutcome, RunPhase, Runtime, RuntimeCommand,
+    RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId, SetSystemPromptCommand,
+    SideEffectStatus, SteerCommand, ThreadId, ThreadStatus, TokenUsage, ToolAuthorizationMode,
+    ToolCall, ToolCallId, ToolSpec, TranscriptEntryKind, compute_compaction_context_hash,
 };
 use serde_json::json;
 
@@ -49,23 +48,6 @@ fn assistant_tool_calls(calls: Vec<ToolCall>) -> ModelResponse {
     }
 }
 
-fn ack_all_persists(rt: &mut Runtime, ops: &[Operation]) -> bool {
-    let mut acked = false;
-    for op in ops {
-        if let Operation::PersistCommitBatch(p) = op {
-            rt.ingest_result(OperationResult::persist_ok(
-                p.runtime_incarnation,
-                p.operation_id,
-                p.thread_id.clone(),
-                p.batch.checkpoint_id,
-            ))
-            .expect("ingest persist ok");
-            acked = true;
-        }
-    }
-    acked
-}
-
 fn find_run_model(ops: &[Operation], thread_id: &ThreadId) -> RunModelOperation {
     ops.iter()
         .find_map(|op| match op {
@@ -100,26 +82,21 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach root");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach root");
 
     // Set SystemPrompt v1 then v2 so versioned pin is verified across Compaction.
     rt.ingest_command(RuntimeCommand::SetSystemPrompt(
         SetSystemPromptCommand::new(CommandId::new("sp-1"), root.clone(), "System v1"),
     ))
     .expect("sp1");
-    let s = rt.step(LogicalTime::from_millis(10)).expect("step sp1");
-    ack_all_persists(&mut rt, &s.operations);
+    rt.step(LogicalTime::from_millis(10)).expect("step sp1");
 
     rt.ingest_command(RuntimeCommand::SetSystemPrompt(
         SetSystemPromptCommand::new(CommandId::new("sp-2"), root.clone(), "System v2 pinned"),
     ))
     .expect("sp2");
-    let s = rt.step(LogicalTime::from_millis(20)).expect("step sp2");
-    ack_all_persists(&mut rt, &s.operations);
+    rt.step(LogicalTime::from_millis(20)).expect("step sp2");
 
     // Turn 1: User -> Assistant text.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -130,7 +107,6 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
     .expect("p1");
     let s = rt.step(LogicalTime::from_millis(30)).expect("step p1");
     let m1 = find_run_model(&s.operations, &root);
-    ack_all_persists(&mut rt, &s.operations);
 
     rt.ingest_result(OperationResult::model_ok(
         m1.runtime_incarnation,
@@ -146,8 +122,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         )),
     ))
     .expect("m1 ok");
-    let s = rt.step(LogicalTime::from_millis(40)).expect("step m1");
-    ack_all_persists(&mut rt, &s.operations);
+    rt.step(LogicalTime::from_millis(40)).expect("step m1");
 
     // Turn 2: User -> Assistant([ToolUse(c1), ToolUse(c2)]) -> WAL ToolStarted -> ToolResults -> Assistant final?
     // Actually end Turn 2 with a 2-tool atomic group followed by a final assistant message on Turn 2,
@@ -164,7 +139,6 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
     .expect("p2");
     let s = rt.step(LogicalTime::from_millis(50)).expect("step p2");
     let m2 = find_run_model(&s.operations, &root);
-    ack_all_persists(&mut rt, &s.operations);
 
     rt.ingest_result(OperationResult::model_ok(
         m2.runtime_incarnation,
@@ -190,10 +164,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         ]),
     ))
     .expect("m2 tool calls");
-    // Step emits WAL persist before non-read-only RunTool(c1).
-    let s = rt.step(LogicalTime::from_millis(60)).expect("wal c1");
-    assert!(ack_all_persists(&mut rt, &s.operations));
-    let s = rt.step(LogicalTime::from_millis(70)).expect("run c1");
+    let s = rt.step(LogicalTime::from_millis(60)).expect("run c1");
     let t1 = s
         .operations
         .iter()
@@ -212,9 +183,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         json!({"ok": "patched a.rs"}),
     ))
     .expect("t1 ok");
-    let s = rt.step(LogicalTime::from_millis(80)).expect("wal c2");
-    assert!(ack_all_persists(&mut rt, &s.operations));
-    let s = rt.step(LogicalTime::from_millis(90)).expect("run c2");
+    let s = rt.step(LogicalTime::from_millis(70)).expect("run c2");
     let t2 = s
         .operations
         .iter()
@@ -235,7 +204,6 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
     .expect("t2 ok");
     let s = rt.step(LogicalTime::from_millis(100)).expect("m3 dispatch");
     let _m3 = find_run_model(&s.operations, &root);
-    ack_all_persists(&mut rt, &s.operations);
 
     // Abort m3? No, let's settle m3 with NO extra message? Actually let's Abort m3 so the
     // transcript ends RIGHT ON the trailing atomic assistant+tool group [Assistant([c1, c2]), Tool(c1), Tool(c2)]!
@@ -245,8 +213,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         reason: Some("stop after tool group".to_string()),
     }))
     .expect("abort m3");
-    let s = rt.step(LogicalTime::from_millis(110)).expect("step abort");
-    ack_all_persists(&mut rt, &s.operations);
+    rt.step(LogicalTime::from_millis(110)).expect("step abort");
     let view_before = rt.inspect_thread(&root).expect("thread view");
     assert_eq!(view_before.status, ThreadStatus::Idle);
     let source_leaf_before = view_before.leaf_id.expect("non-empty leaf");
@@ -360,8 +327,6 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
             && *source_leaf_id == source_leaf_before
             && *first_kept_entry_id == Some(trailing_assistant_entry_id)
     )));
-    // Compaction barrier entry must be appended to transcript and emitted in PersistCommitBatch.
-    assert!(ack_all_persists(&mut rt, &s_done.operations));
     let view_after = rt.inspect_thread(&root).unwrap();
     assert!(matches!(
         view_after.transcript.last().map(|e| &e.kind),
@@ -428,7 +393,6 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
 
     // Settle m4 and run a SECOND compaction to prove multi-compaction barrier composition
     // never duplicates preserved tail entries!
-    ack_all_persists(&mut rt, &s_p3.operations);
     rt.ingest_result(OperationResult::model_ok(
         m4.runtime_incarnation,
         m4.operation_id,
@@ -443,8 +407,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         )),
     ))
     .expect("m4 ok");
-    let s = rt.step(LogicalTime::from_millis(150)).expect("step m4");
-    ack_all_persists(&mut rt, &s.operations);
+    rt.step(LogicalTime::from_millis(150)).expect("step m4");
 
     rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
         command_id: CommandId::new("cmd-compact-2"),
@@ -486,10 +449,8 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
         CompactionSummary::from_text("[compaction_summary_2] consolidated summary"),
     ))
     .expect("compact 2 ok");
-    let s = rt
-        .step(LogicalTime::from_millis(170))
+    rt.step(LogicalTime::from_millis(170))
         .expect("step c2 done");
-    ack_all_persists(&mut rt, &s.operations);
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p4"),
@@ -532,7 +493,6 @@ fn seed_two_turn_thread(rt: &mut Runtime, tid: &ThreadId, start_ms: u64) -> (u64
         let s = rt.step(LogicalTime::from_millis(now)).expect("step prompt");
         let m = find_run_model(&s.operations, tid);
         last_model_op_id = m.operation_id;
-        ack_all_persists(rt, &s.operations);
         now += 10;
 
         rt.ingest_result(OperationResult::model_ok(
@@ -549,8 +509,7 @@ fn seed_two_turn_thread(rt: &mut Runtime, tid: &ThreadId, start_ms: u64) -> (u64
             )),
         ))
         .expect("seed model ok");
-        let s = rt.step(LogicalTime::from_millis(now)).expect("step reply");
-        ack_all_persists(rt, &s.operations);
+        rt.step(LogicalTime::from_millis(now)).expect("step reply");
         now += 10;
     }
     (now, last_model_op_id)
@@ -562,15 +521,13 @@ fn stale_and_mismatched_compaction_results_are_rejected_or_ignored_without_branc
     config.compaction_policy.keep_recent_messages = 1;
     let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let (mut now, prior_model_op_id) = seed_two_turn_thread(&mut rt, &root, 10);
     let leaf_before = rt.inspect_thread(&root).unwrap().leaf_id.unwrap();
     let entry_count_before = rt.inspect_thread(&root).unwrap().entry_count;
+    let window_before = rt.inspect_thread(&root).unwrap().transcript;
 
     // Trigger compaction O1.
     rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
@@ -697,10 +654,27 @@ fn stale_and_mismatched_compaction_results_are_rejected_or_ignored_without_branc
         .expect("step genuine");
     now += 10;
     let leaf_after_c1 = rt.inspect_thread(&root).unwrap().leaf_id.unwrap();
+    // The barrier lands and the superseded prefix leaves memory: what stays is the kept
+    // tail (entries at or after `first_kept_entry_id`) followed by the barrier itself.
+    let mut expected_window: Vec<EntryId> = window_before
+        .iter()
+        .filter(|e| {
+            op1.first_kept_entry_id
+                .is_none_or(|kept| e.entry_id >= kept)
+        })
+        .map(|e| e.entry_id)
+        .collect();
+    expected_window.push(leaf_after_c1);
+    let view_after = rt.inspect_thread(&root).unwrap();
     assert_eq!(
-        rt.inspect_thread(&root).unwrap().entry_count,
-        entry_count_before + 1
+        view_after
+            .transcript
+            .iter()
+            .map(|e| e.entry_id)
+            .collect::<Vec<_>>(),
+        expected_window
     );
+    assert_eq!(view_after.active_from_entry_id, Some(expected_window[0]));
 
     // 6. Duplicate receipt for op1 -> idempotently ignored (Duplicate), zero extra barrier.
     rt.ingest_result(OperationResult::compaction_ok(
@@ -780,9 +754,9 @@ fn stale_and_mismatched_compaction_results_are_rejected_or_ignored_without_branc
     );
 
     // 8. Stale RuntimeIncarnation after restore -> idempotently ignored (StaleIncarnation), zero mutation.
-    let snapshot = rt.snapshot();
+    let snapshot = rt.checkpoint();
     let transcript = rt.inspect_thread(&root).unwrap().transcript;
-    let (mut restored, _) = Runtime::restore(
+    let (mut restored, _) = Runtime::recover(
         config,
         snapshot,
         BTreeMap::from([(root.clone(), transcript)]),
@@ -829,11 +803,8 @@ fn live_branch_drift_during_compacting_and_empty_summary_fail_closed_without_pol
     config.compaction_policy.keep_recent_messages = 1;
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let (mut now, _) = seed_two_turn_thread(&mut rt, &root, 10);
 
@@ -957,12 +928,9 @@ fn compacting_admission_queues_prompts_and_child_notices_rejects_steer_followup_
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
     let child = ThreadId::new("root/child-1");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach root");
-    let mut child_spec = AttachThreadSpec::new(child.clone(), PersistenceMode::Ephemeral);
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach root");
+    let mut child_spec = AttachThreadSpec::new(child.clone());
     child_spec.parent_thread_id = Some(root.clone());
     rt.attach_thread(child_spec).expect("attach child");
 
@@ -1173,11 +1141,8 @@ fn threshold_and_overflow_auto_compaction_release_slot_recover_once_and_prevent_
         config.compaction_policy.keep_recent_messages = 1;
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("rt");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         // Turn 1: usage 500 < 1000 -> settles to Idle, no compaction.
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1265,10 +1230,8 @@ fn threshold_and_overflow_auto_compaction_release_slot_recover_once_and_prevent_
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("rt");
         let a = ThreadId::new("thread-a");
         let b = ThreadId::new("thread-b");
-        rt.attach_thread(AttachThreadSpec::new(a.clone(), PersistenceMode::Ephemeral))
-            .unwrap();
-        rt.attach_thread(AttachThreadSpec::new(b.clone(), PersistenceMode::Ephemeral))
-            .unwrap();
+        rt.attach_thread(AttachThreadSpec::new(a.clone())).unwrap();
+        rt.attach_thread(AttachThreadSpec::new(b.clone())).unwrap();
 
         let (mut now, _) = seed_two_turn_thread(&mut rt, &a, 10);
 
@@ -1457,12 +1420,9 @@ fn compaction_failure_timeout_and_abort_closure_retains_child_notices_and_settle
             let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
             let root = ThreadId::new("root");
             let child = ThreadId::new("root/child-1");
-            rt.attach_thread(AttachThreadSpec::new(
-                root.clone(),
-                PersistenceMode::Ephemeral,
-            ))
-            .unwrap();
-            let mut child_spec = AttachThreadSpec::new(child.clone(), PersistenceMode::Ephemeral);
+            rt.attach_thread(AttachThreadSpec::new(root.clone()))
+                .unwrap();
+            let mut child_spec = AttachThreadSpec::new(child.clone());
             child_spec.parent_thread_id = Some(root.clone());
             rt.attach_thread(child_spec).unwrap();
 
@@ -1782,11 +1742,8 @@ fn same_tick_prompt_collision_with_compaction_termination_and_close_thread_durin
         config.compaction_policy.keep_recent_messages = 1;
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).unwrap();
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .unwrap();
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .unwrap();
         let (mut now, _) = seed_two_turn_thread(&mut rt, &root, 10);
 
         rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
@@ -1844,11 +1801,8 @@ fn same_tick_prompt_collision_with_compaction_termination_and_close_thread_durin
         config.compaction_policy.keep_recent_messages = 1;
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).unwrap();
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .unwrap();
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .unwrap();
         let (mut now, _) = seed_two_turn_thread(&mut rt, &root, 10);
 
         rt.ingest_command(RuntimeCommand::Compact(CompactCommand {

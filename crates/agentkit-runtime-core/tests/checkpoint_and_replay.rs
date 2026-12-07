@@ -1,24 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agentkit_runtime_core::{
-    AbortCommand, AttachThreadSpec, BlobRef, CanonicalMessage, ColdThreadSpec, CommandId,
-    ContentBlock, CoreError, EntryId, IdCounters, LogicalTime, MessageRole, ModelFailureKind,
-    ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationResult, PersistenceMode,
-    PromptCommand, RestorePolicy, Runtime, RuntimeCommand, RuntimeConfig, RuntimeIncarnation,
-    RuntimeSnapshot, SCHEMA_VERSION, SessionId, SetSystemPromptCommand, SideEffectStatus,
-    SystemPrompt, ThreadId, ThreadSnapshot, ThreadStatus, TokenUsage, ToolSpec, TranscriptEntry,
+    AbortCommand, AttachThreadSpec, BlobRef, CanonicalMessage, CommandId, ContentBlock,
+    CoreCheckpoint, CoreError, EntryId, IdCounters, LogicalTime, MessageRole, ModelFailureKind,
+    ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationResult, PromptCommand,
+    RestorePolicy, RunId, Runtime, RuntimeCommand, RuntimeConfig, RuntimeIncarnation,
+    SCHEMA_VERSION, SessionId, SetSystemPromptCommand, SideEffectStatus, SystemPrompt,
+    ThreadCheckpoint, ThreadId, ThreadStatus, TokenUsage, ToolSpec, TranscriptEntry,
     TranscriptEntryKind, jcs_canonicalize, jcs_sha256_hex,
 };
 use serde_json::json;
 
-fn valid_snapshot() -> RuntimeSnapshot {
-    let root = ThreadId::new("root");
-    let mut known_thread_ids = BTreeSet::new();
-    known_thread_ids.insert(root.clone());
+const SESSION_ID: &str = "session-snap";
+const ROOT_ID: &str = "root";
 
-    RuntimeSnapshot {
+fn valid_checkpoint() -> CoreCheckpoint {
+    let root = ThreadId::new(ROOT_ID);
+    CoreCheckpoint {
         schema_version: SCHEMA_VERSION,
-        session_id: SessionId::new("session-snap"),
+        session_id: SessionId::new(SESSION_ID),
         runtime_incarnation: RuntimeIncarnation(1),
         last_logical_time: LogicalTime::from_millis(100),
         counters: IdCounters {
@@ -27,17 +27,38 @@ fn valid_snapshot() -> RuntimeSnapshot {
             next_step_id: 2,
             next_entry_id: 3,
             next_thread_seq: 1,
-            next_checkpoint_id: 2,
         },
-        known_thread_ids,
-        threads: vec![ThreadSnapshot {
+        known_thread_ids: BTreeSet::from([root.clone()]),
+        main_slot_queue: Vec::new(),
+        sub_slot_queue: Vec::new(),
+        threads: vec![ThreadCheckpoint {
             leaf_id: Some(EntryId(2)),
-            persisted_watermark: Some(EntryId(2)),
-            ..ThreadSnapshot::new(root, PersistenceMode::Durable, ThreadStatus::Idle)
+            ..ThreadCheckpoint::new(root, ThreadStatus::Idle)
         }],
-        owner_fenced: false,
-        pending_orphan_deletions: Vec::new(),
     }
+}
+
+/// The complete active window of the single thread in [`valid_checkpoint`].
+fn valid_active_entries() -> BTreeMap<ThreadId, Vec<TranscriptEntry>> {
+    BTreeMap::from([(
+        ThreadId::new(ROOT_ID),
+        vec![entry(1, None, "first"), entry(2, Some(1), "second")],
+    )])
+}
+
+/// Runs `Runtime::recover` on `checkpoint` and returns the error it must fail with.
+fn recover_error(
+    checkpoint: CoreCheckpoint,
+    active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
+) -> CoreError {
+    Runtime::recover(
+        RuntimeConfig::new(SessionId::new(SESSION_ID)),
+        checkpoint,
+        active_entries,
+        LogicalTime::from_millis(200),
+        RestorePolicy::PreserveValidApprovals,
+    )
+    .expect_err("recover must reject this input")
 }
 
 fn entry(id: u64, parent: Option<u64>, text: &str) -> TranscriptEntry {
@@ -55,20 +76,11 @@ fn entry(id: u64, parent: Option<u64>, text: &str) -> TranscriptEntry {
 
 #[test]
 fn unsupported_schema_version_returns_machine_readable_core_error_without_silent_downgrade() {
-    let config = RuntimeConfig::new(SessionId::new("session-snap"));
+    for bad_version in [0u32, 1, 99, u32::MAX] {
+        let mut checkpoint = valid_checkpoint();
+        checkpoint.schema_version = bad_version;
 
-    for bad_version in [0u32, 2, 99, u32::MAX] {
-        let mut snap = valid_snapshot();
-        snap.schema_version = bad_version;
-
-        let err = Runtime::restore(
-            config.clone(),
-            snap,
-            BTreeMap::new(),
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("unsupported schema version must fail restore");
+        let err = recover_error(checkpoint, valid_active_entries());
 
         assert_eq!(
             err,
@@ -81,326 +93,228 @@ fn unsupported_schema_version_returns_machine_readable_core_error_without_silent
         assert_eq!(err.side_effect_status(), SideEffectStatus::None);
     }
 
-    // Even when a future v2 JSON snapshot changes field layout completely,
-    // `RuntimeSnapshot::from_json_str` MUST surface `UnsupportedSchemaVersion` first.
-    let breaking_v2_json = r#"{"schema_version": 2, "threads_v2": [{"id": "root"}]}"#;
-    let err = RuntimeSnapshot::from_json_str(breaking_v2_json)
-        .expect_err("breaking v2 JSON must return UnsupportedSchemaVersion");
+    // Even when a future schema changes the field layout completely,
+    // `CoreCheckpoint::from_json_str` MUST surface `UnsupportedSchemaVersion` first.
+    let breaking_future_json = r#"{"schema_version": 3, "threads_v2": [{"id": "root"}]}"#;
+    let err = CoreCheckpoint::from_json_str(breaking_future_json)
+        .expect_err("breaking future JSON must return UnsupportedSchemaVersion");
     assert_eq!(
         err,
         CoreError::UnsupportedSchemaVersion {
             expected: SCHEMA_VERSION,
-            actual: 2,
+            actual: 3,
         }
     );
     assert_eq!(err.code(), "unsupported_schema_version");
 
-    // Missing, null, wrong-typed schema_version, or broken JSON -> CorruptedSnapshot.
+    // The current version with an unknown layout is simply corrupted.
+    let err = CoreCheckpoint::from_json_str(r#"{"schema_version": 2, "threads_v2": []}"#)
+        .expect_err("current version with unknown layout must be corrupted");
+    assert_eq!(err.code(), "corrupted_checkpoint");
+
+    // Missing, null, wrong-typed schema_version, or broken JSON -> CorruptedCheckpoint.
     for broken_json in [
         "{not valid json",
         r#"{"session_id": "s1"}"#,
         r#"{"schema_version": null}"#,
-        r#"{"schema_version": "1"}"#,
+        r#"{"schema_version": "2"}"#,
         r#"{"schema_version": -1}"#,
-        r#"[]"#,
+        r#"{"schema_version": 2.5}"#,
+        "[]",
     ] {
-        let err = RuntimeSnapshot::from_json_str(broken_json)
-            .expect_err("corrupted snapshot JSON must fail");
+        let err = CoreCheckpoint::from_json_str(broken_json)
+            .expect_err("corrupted checkpoint JSON must fail");
         assert!(
-            matches!(err, CoreError::CorruptedSnapshot { .. }),
-            "expected CorruptedSnapshot for `{broken_json}`, got {err:?}"
+            matches!(err, CoreError::CorruptedCheckpoint { .. }),
+            "expected CorruptedCheckpoint for `{broken_json}`, got {err:?}"
         );
-        assert_eq!(err.code(), "corrupted_snapshot");
+        assert_eq!(err.code(), "corrupted_checkpoint");
     }
+
+    // A well-formed v0.2.0 checkpoint round-trips losslessly through JSON.
+    let checkpoint = valid_checkpoint();
+    let serialized = serde_json::to_string(&checkpoint).unwrap();
+    assert_eq!(
+        CoreCheckpoint::from_json_str(&serialized).unwrap(),
+        checkpoint
+    );
 }
 
 #[test]
-fn corrupted_thread_ids_and_duplicates_are_rejected_across_attach_cold_and_restore() {
-    let config = RuntimeConfig::new(SessionId::new("session-snap"));
-    let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).unwrap();
+fn invalid_thread_ids_and_duplicates_are_rejected_across_attach_and_recover() {
+    let mut rt = Runtime::new(
+        RuntimeConfig::new(SessionId::new(SESSION_ID)),
+        LogicalTime::from_millis(0),
+    )
+    .unwrap();
 
-    // 1. Empty and whitespace ThreadIds rejected on attach_thread and register_cold_thread.
+    // 1. Empty and whitespace ThreadIds are rejected on attach_thread.
     for bad_id in ["", "   ", "\t\n"] {
         let err = rt
-            .attach_thread(AttachThreadSpec::new(
-                ThreadId::new(bad_id),
-                PersistenceMode::Durable,
-            ))
+            .attach_thread(AttachThreadSpec::new(ThreadId::new(bad_id)))
             .expect_err("empty/whitespace thread_id must fail");
-        assert_eq!(err.code(), "invalid_thread_id");
-
-        let err = rt
-            .register_cold_thread(ColdThreadSpec {
-                thread_id: ThreadId::new(bad_id),
-                parent_thread_id: None,
-                persisted_watermark: None,
-                leaf_id: None,
-            })
-            .expect_err("empty/whitespace cold thread_id must fail");
         assert_eq!(err.code(), "invalid_thread_id");
     }
 
-    // 2. Self-parent and dangling parent rejected on attach_thread and register_cold_thread.
-    let mut self_parent_spec =
-        AttachThreadSpec::new(ThreadId::new("self-root"), PersistenceMode::Durable);
+    // 2. Self-parent, dangling parent, and empty parent are rejected on attach_thread.
+    let mut self_parent_spec = AttachThreadSpec::new(ThreadId::new("self-root"));
     self_parent_spec.parent_thread_id = Some(ThreadId::new("self-root"));
     let err = rt
         .attach_thread(self_parent_spec)
         .expect_err("self-parent must fail");
     assert_eq!(err.code(), "invalid_thread_id");
 
-    let mut dangling_spec =
-        AttachThreadSpec::new(ThreadId::new("orphan-child"), PersistenceMode::Durable);
+    let mut dangling_spec = AttachThreadSpec::new(ThreadId::new("orphan-child"));
     dangling_spec.parent_thread_id = Some(ThreadId::new("nonexistent-parent"));
     let err = rt
         .attach_thread(dangling_spec)
         .expect_err("dangling parent must fail");
     assert_eq!(err.code(), "thread_not_found");
 
-    let mut empty_parent_spec = AttachThreadSpec::new(
-        ThreadId::new("empty-parent-child"),
-        PersistenceMode::Durable,
-    );
+    let mut empty_parent_spec = AttachThreadSpec::new(ThreadId::new("empty-parent-child"));
     empty_parent_spec.parent_thread_id = Some(ThreadId::new("  "));
     let err = rt
         .attach_thread(empty_parent_spec)
         .expect_err("empty parent must fail");
     assert_eq!(err.code(), "invalid_thread_id");
 
-    let err = rt
-        .register_cold_thread(ColdThreadSpec {
-            thread_id: ThreadId::new("cold-self"),
-            parent_thread_id: Some(ThreadId::new("cold-self")),
-            persisted_watermark: None,
-            leaf_id: None,
-        })
-        .expect_err("cold self-parent must fail");
-    assert_eq!(err.code(), "invalid_thread_id");
-
-    let err = rt
-        .register_cold_thread(ColdThreadSpec {
-            thread_id: ThreadId::new("cold-orphan"),
-            parent_thread_id: Some(ThreadId::new("missing-parent")),
-            persisted_watermark: None,
-            leaf_id: None,
-        })
-        .expect_err("cold dangling parent must fail");
-    assert_eq!(err.code(), "thread_not_found");
-
-    // 3. Duplicate ThreadId rejected across attach_thread and register_cold_thread.
-    rt.attach_thread(AttachThreadSpec::new(
-        ThreadId::new("root"),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
+    // 3. Duplicate ThreadId is rejected on attach_thread.
+    rt.attach_thread(AttachThreadSpec::new(ThreadId::new(ROOT_ID)))
+        .unwrap();
     let dup_err = rt
-        .attach_thread(AttachThreadSpec::new(
-            ThreadId::new("root"),
-            PersistenceMode::Durable,
-        ))
+        .attach_thread(AttachThreadSpec::new(ThreadId::new(ROOT_ID)))
         .expect_err("duplicate attach must fail");
     assert_eq!(dup_err.code(), "duplicate_thread_id");
 
-    let cold_dup_err = rt
-        .register_cold_thread(ColdThreadSpec {
-            thread_id: ThreadId::new("root"),
-            parent_thread_id: None,
-            persisted_watermark: None,
-            leaf_id: None,
-        })
-        .expect_err("duplicate cold register must fail");
-    assert_eq!(cold_dup_err.code(), "duplicate_thread_id");
-
-    // 4. Restore rejects duplicate ThreadId, empty ThreadId in threads, known_thread_ids,
-    //    parent_thread_id, and attached_transcripts.
-    let mut dup_snap = valid_snapshot();
-    dup_snap.threads.push(dup_snap.threads[0].clone());
-    let err = Runtime::restore(
-        config.clone(),
-        dup_snap.clone(),
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("duplicate thread in snapshot must fail");
+    // 4. recover rejects a duplicate ThreadId, both directly and through JSON.
+    let mut duplicate = valid_checkpoint();
+    duplicate.threads.push(duplicate.threads[0].clone());
+    let err = recover_error(duplicate.clone(), valid_active_entries());
     assert_eq!(err.code(), "duplicate_thread_id");
-
-    let dup_json = serde_json::to_string(&dup_snap).unwrap();
-    let err = RuntimeSnapshot::from_json_str(&dup_json)
+    let err = CoreCheckpoint::from_json_str(&serde_json::to_string(&duplicate).unwrap())
         .expect_err("from_json_str must also reject duplicate thread_id");
     assert_eq!(err.code(), "duplicate_thread_id");
 
-    let mut empty_tid_snap = valid_snapshot();
-    empty_tid_snap.threads[0].thread_id = ThreadId::new("  ");
-    let err = Runtime::restore(
-        config.clone(),
-        empty_tid_snap,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("empty thread_id in snapshot must fail");
-    assert_eq!(err.code(), "invalid_thread_id");
+    // 5. recover rejects empty ThreadIds wherever a checkpoint can reference one.
+    let mut empty_thread = valid_checkpoint();
+    empty_thread.threads[0].thread_id = ThreadId::new("  ");
+    assert_eq!(
+        recover_error(empty_thread, valid_active_entries()).code(),
+        "invalid_thread_id"
+    );
 
-    let mut empty_known_snap = valid_snapshot();
-    empty_known_snap.known_thread_ids.insert(ThreadId::new(""));
-    let err = Runtime::restore(
-        config.clone(),
-        empty_known_snap,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("empty thread_id in known_thread_ids must fail");
-    assert_eq!(err.code(), "invalid_thread_id");
+    let mut empty_known = valid_checkpoint();
+    empty_known.known_thread_ids.insert(ThreadId::new(""));
+    assert_eq!(
+        recover_error(empty_known, valid_active_entries()).code(),
+        "invalid_thread_id"
+    );
 
-    let mut empty_parent_snap = valid_snapshot();
-    empty_parent_snap.threads[0].parent_thread_id = Some(ThreadId::new(" "));
-    let err = Runtime::restore(
-        config.clone(),
-        empty_parent_snap,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("empty parent_thread_id in snapshot must fail");
-    assert_eq!(err.code(), "invalid_thread_id");
+    let mut empty_parent = valid_checkpoint();
+    empty_parent.threads[0].parent_thread_id = Some(ThreadId::new(" "));
+    assert_eq!(
+        recover_error(empty_parent, valid_active_entries()).code(),
+        "invalid_thread_id"
+    );
 
-    let mut transcripts_with_empty_key = BTreeMap::new();
-    transcripts_with_empty_key.insert(ThreadId::new(""), vec![]);
-    let err = Runtime::restore(
-        config,
-        valid_snapshot(),
-        transcripts_with_empty_key,
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("empty key in attached_transcripts must fail");
-    assert_eq!(err.code(), "invalid_thread_id");
+    let mut empty_slot_waiter = valid_checkpoint();
+    empty_slot_waiter.main_slot_queue = vec![ThreadId::new("\t")];
+    assert_eq!(
+        recover_error(empty_slot_waiter, valid_active_entries()).code(),
+        "invalid_thread_id"
+    );
+
+    // 6. recover rejects an empty key in `active_entries`.
+    let mut empty_key = BTreeMap::new();
+    empty_key.insert(ThreadId::new(""), Vec::new());
+    assert_eq!(
+        recover_error(valid_checkpoint(), empty_key).code(),
+        "invalid_thread_id"
+    );
 }
 
 #[test]
-fn corrupted_snapshot_graph_and_invariants_return_corrupted_snapshot_error() {
-    let config = RuntimeConfig::new(SessionId::new("session-snap"));
+fn corrupted_checkpoint_graph_and_window_invariants_return_corrupted_checkpoint_error() {
+    let code_of =
+        |checkpoint: CoreCheckpoint| recover_error(checkpoint, valid_active_entries()).code();
 
-    // 1. Self-parent cycle (root -> root)
-    let mut self_cycle = valid_snapshot();
-    self_cycle.threads[0].parent_thread_id = Some(ThreadId::new("root"));
-    let err = Runtime::restore(
-        config.clone(),
-        self_cycle,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("self-parent in snapshot must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
+    // 1. Self-parent cycle (root -> root).
+    let mut self_cycle = valid_checkpoint();
+    self_cycle.threads[0].parent_thread_id = Some(ThreadId::new(ROOT_ID));
+    assert_eq!(code_of(self_cycle), "corrupted_checkpoint");
 
-    // 2. Multi-node parent cycle (a -> b -> c -> a)
-    let mut multi_cycle = valid_snapshot();
+    // 2. Multi-node parent cycle (a -> b -> c -> a).
+    let mut multi_cycle = valid_checkpoint();
     multi_cycle.known_thread_ids = ["a", "b", "c"].into_iter().map(ThreadId::new).collect();
     multi_cycle.threads = vec![
-        ThreadSnapshot {
+        ThreadCheckpoint {
             parent_thread_id: Some(ThreadId::new("c")),
-            ..ThreadSnapshot::new(
-                ThreadId::new("a"),
-                PersistenceMode::Durable,
-                ThreadStatus::Idle,
-            )
+            ..ThreadCheckpoint::new(ThreadId::new("a"), ThreadStatus::Idle)
         },
-        ThreadSnapshot {
+        ThreadCheckpoint {
             parent_thread_id: Some(ThreadId::new("a")),
-            ..ThreadSnapshot::new(
-                ThreadId::new("b"),
-                PersistenceMode::Durable,
-                ThreadStatus::Idle,
-            )
+            ..ThreadCheckpoint::new(ThreadId::new("b"), ThreadStatus::Idle)
         },
-        ThreadSnapshot {
+        ThreadCheckpoint {
             parent_thread_id: Some(ThreadId::new("b")),
-            ..ThreadSnapshot::new(
-                ThreadId::new("c"),
-                PersistenceMode::Durable,
-                ThreadStatus::Idle,
-            )
+            ..ThreadCheckpoint::new(ThreadId::new("c"), ThreadStatus::Idle)
         },
     ];
-    let err = Runtime::restore(
-        config.clone(),
-        multi_cycle.clone(),
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("parent cycle must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
+    assert_eq!(code_of(multi_cycle), "corrupted_checkpoint");
+
+    // 3. Dangling parent reference.
+    let mut dangling_parent = valid_checkpoint();
+    dangling_parent.threads[0].parent_thread_id = Some(ThreadId::new("missing"));
+    assert_eq!(code_of(dangling_parent), "corrupted_checkpoint");
+
+    // 4. `depth` must match the parent chain, and `forked_from` must name the parent thread.
+    let (child, child_entries) = child_of_root();
+    let mut wrong_depth = child.clone();
+    wrong_depth.threads[1].depth = 2;
     assert_eq!(
-        RuntimeSnapshot::from_json_value(serde_json::to_value(&multi_cycle).unwrap())
-            .expect_err("from_json_value must reject cycle")
-            .code(),
-        "corrupted_snapshot"
+        recover_error(wrong_depth, child_entries.clone()).code(),
+        "corrupted_checkpoint"
     );
 
-    // 3. Dangling parent reference
-    let mut dangling_parent = valid_snapshot();
-    dangling_parent.threads[0].parent_thread_id = Some(ThreadId::new("ghost"));
-    let err = Runtime::restore(
-        config.clone(),
-        dangling_parent,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("dangling parent must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
-
-    // 4. Thread present in `threads` but absent from `known_thread_ids`
-    let mut missing_known = valid_snapshot();
-    missing_known.known_thread_ids.clear();
-    let err = Runtime::restore(
-        config.clone(),
-        missing_known,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("thread missing from known_thread_ids must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
-
-    // 5. Mismatched session_id and empty session_id
-    let mut wrong_session = valid_snapshot();
-    wrong_session.session_id = SessionId::new("other-session");
-    let err = Runtime::restore(
-        config.clone(),
-        wrong_session,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("mismatched session_id must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
-
-    let mut empty_session = valid_snapshot();
-    empty_session.session_id = SessionId::new("  ");
+    let mut wrong_fork_parent = child.clone();
+    wrong_fork_parent.threads[1].forked_from = Some((ThreadId::new("someone-else"), EntryId(1)));
     assert_eq!(
-        RuntimeSnapshot::from_json_value(serde_json::to_value(&empty_session).unwrap())
-            .expect_err("empty session_id must fail")
-            .code(),
-        "corrupted_snapshot"
+        recover_error(wrong_fork_parent, child_entries.clone()).code(),
+        "corrupted_checkpoint"
     );
 
-    // 6. Zero runtime_incarnation or zero IdCounters
-    let mut zero_inc = valid_snapshot();
+    let mut fork_leaf_out_of_range = child.clone();
+    fork_leaf_out_of_range.threads[1].forked_from = Some((ThreadId::new(ROOT_ID), EntryId(9)));
+    assert_eq!(
+        recover_error(fork_leaf_out_of_range, child_entries.clone()).code(),
+        "corrupted_checkpoint"
+    );
+
+    // A consistent parent/child checkpoint recovers.
+    let forked = child.clone();
+    Runtime::recover(
+        RuntimeConfig::new(SessionId::new(SESSION_ID)),
+        forked,
+        child_entries,
+        LogicalTime::from_millis(200),
+        RestorePolicy::PreserveValidApprovals,
+    )
+    .expect("consistent parent/child checkpoint must recover");
+
+    // 5. Thread present in `threads` but missing from `known_thread_ids`.
+    let mut unlisted = valid_checkpoint();
+    unlisted.known_thread_ids.clear();
+    assert_eq!(code_of(unlisted), "corrupted_checkpoint");
+
+    // 6. Slot queue referencing a thread outside `known_thread_ids`.
+    let mut queued_stranger = valid_checkpoint();
+    queued_stranger.sub_slot_queue = vec![ThreadId::new("stranger")];
+    assert_eq!(code_of(queued_stranger), "corrupted_checkpoint");
+
+    // 7. Zero incarnation and zero monotonic counters.
+    let mut zero_inc = valid_checkpoint();
     zero_inc.runtime_incarnation = RuntimeIncarnation(0);
-    let err = Runtime::restore(
-        config.clone(),
-        zero_inc,
-        BTreeMap::new(),
-        LogicalTime::from_millis(200),
-        RestorePolicy::PreserveValidApprovals,
-    )
-    .expect_err("zero runtime_incarnation must fail");
-    assert_eq!(err.code(), "corrupted_snapshot");
+    assert_eq!(code_of(zero_inc), "corrupted_checkpoint");
 
     for field in [
         "next_operation_id",
@@ -408,97 +322,147 @@ fn corrupted_snapshot_graph_and_invariants_return_corrupted_snapshot_error() {
         "next_step_id",
         "next_entry_id",
         "next_thread_seq",
-        "next_checkpoint_id",
     ] {
-        let mut snap_val = serde_json::to_value(valid_snapshot()).unwrap();
-        snap_val["counters"][field] = json!(0);
-        let err = RuntimeSnapshot::from_json_value(snap_val)
-            .expect_err("zero counter must fail snapshot validation");
-        assert_eq!(err.code(), "corrupted_snapshot", "for counter `{field}`");
+        let mut value = serde_json::to_value(valid_checkpoint()).unwrap();
+        value["counters"][field] = json!(0);
+        let err = CoreCheckpoint::from_json_value(value)
+            .expect_err("zero counter must fail checkpoint validation");
+        assert_eq!(err.code(), "corrupted_checkpoint", "for counter `{field}`");
     }
 
-    // 7. Corrupted watermarks & entry counter bounds
-    let mut wm_gt_leaf = valid_snapshot();
-    wm_gt_leaf.threads[0].leaf_id = Some(EntryId(1));
-    wm_gt_leaf.threads[0].persisted_watermark = Some(EntryId(2));
-    assert_eq!(
-        Runtime::restore(
-            config.clone(),
-            wm_gt_leaf,
-            BTreeMap::new(),
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("watermark > leaf_id must fail")
-        .code(),
-        "corrupted_snapshot"
-    );
+    // 8. Window bounds: `active_from_entry_id` never exceeds or outlives `leaf_id`, and ids
+    //    stay below the monotonic counters.
+    let mut from_without_leaf = valid_checkpoint();
+    from_without_leaf.threads[0].leaf_id = None;
+    from_without_leaf.threads[0].active_from_entry_id = Some(EntryId(1));
+    assert_eq!(code_of(from_without_leaf), "corrupted_checkpoint");
 
-    let mut wm_without_leaf = valid_snapshot();
-    wm_without_leaf.threads[0].leaf_id = None;
-    wm_without_leaf.threads[0].persisted_watermark = Some(EntryId(1));
-    assert_eq!(
-        Runtime::restore(
-            config.clone(),
-            wm_without_leaf,
-            BTreeMap::new(),
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("watermark without leaf_id must fail")
-        .code(),
-        "corrupted_snapshot"
-    );
+    let mut from_past_leaf = valid_checkpoint();
+    from_past_leaf.threads[0].active_from_entry_id = Some(EntryId(3));
+    assert_eq!(code_of(from_past_leaf), "corrupted_checkpoint");
 
-    let mut leaf_ge_next = valid_snapshot();
+    let mut leaf_ge_next = valid_checkpoint();
     leaf_ge_next.threads[0].leaf_id = Some(EntryId(3)); // counters.next_entry_id is 3
-    leaf_ge_next.threads[0].persisted_watermark = Some(EntryId(3));
+    assert_eq!(code_of(leaf_ge_next), "corrupted_checkpoint");
+
+    let mut run_ge_next = valid_checkpoint();
+    run_ge_next.threads[0].last_run_id = Some(RunId(2)); // counters.next_run_id is 2
+    assert_eq!(code_of(run_ge_next), "corrupted_checkpoint");
+
+    // 9. The checkpoint must belong to the session being recovered, and time may not go back.
+    let err = Runtime::recover(
+        RuntimeConfig::new(SessionId::new("another-session")),
+        valid_checkpoint(),
+        valid_active_entries(),
+        LogicalTime::from_millis(200),
+        RestorePolicy::PreserveValidApprovals,
+    )
+    .expect_err("session mismatch must fail");
+    assert_eq!(err.code(), "corrupted_checkpoint");
+
+    let err = Runtime::recover(
+        RuntimeConfig::new(SessionId::new(SESSION_ID)),
+        valid_checkpoint(),
+        valid_active_entries(),
+        LogicalTime::from_millis(99), // checkpoint.last_logical_time is 100
+        RestorePolicy::PreserveValidApprovals,
+    )
+    .expect_err("time going backwards must fail");
+    assert_eq!(err.code(), "non_monotonic_time");
+
+    // 10. `active_entries` must be exactly the window the checkpoint describes.
+    let unknown_thread =
+        BTreeMap::from([(ThreadId::new("unlisted-thread"), vec![entry(1, None, "x")])]);
     assert_eq!(
-        Runtime::restore(
-            config.clone(),
-            leaf_ge_next,
-            BTreeMap::new(),
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("leaf_id >= next_entry_id must fail")
-        .code(),
-        "corrupted_snapshot"
+        recover_error(valid_checkpoint(), unknown_thread).code(),
+        "corrupted_checkpoint"
     );
 
-    // 8. Attached transcripts with unknown thread_id or non-increasing entry_ids
-    let mut unknown_tx = BTreeMap::new();
-    unknown_tx.insert(ThreadId::new("unlisted-thread"), vec![entry(1, None, "hi")]);
-    assert_eq!(
-        Runtime::restore(
-            config.clone(),
-            valid_snapshot(),
-            unknown_tx,
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("transcript for unlisted thread must fail")
-        .code(),
-        "corrupted_snapshot"
-    );
-
-    let mut dup_entries = BTreeMap::new();
-    dup_entries.insert(
-        ThreadId::new("root"),
+    let mut non_increasing = valid_active_entries();
+    non_increasing.insert(
+        ThreadId::new(ROOT_ID),
         vec![entry(1, None, "a"), entry(1, Some(1), "dup")],
     );
     assert_eq!(
-        Runtime::restore(
-            config,
-            valid_snapshot(),
-            dup_entries,
-            LogicalTime::from_millis(200),
-            RestorePolicy::PreserveValidApprovals,
-        )
-        .expect_err("non-increasing entry_ids in transcript must fail")
-        .code(),
-        "corrupted_snapshot"
+        recover_error(valid_checkpoint(), non_increasing).code(),
+        "corrupted_checkpoint"
     );
+
+    let mut entry_past_counter = valid_active_entries();
+    entry_past_counter.insert(
+        ThreadId::new(ROOT_ID),
+        vec![entry(2, None, "b"), entry(3, Some(2), "past next_entry_id")],
+    );
+    assert_eq!(
+        recover_error(valid_checkpoint(), entry_past_counter).code(),
+        "corrupted_checkpoint"
+    );
+
+    // A thread that has a `leaf_id` must supply its window, and nothing else: absent is
+    // rejected, and so is a window that does not end exactly at that leaf.
+    assert_eq!(
+        recover_error(valid_checkpoint(), BTreeMap::new()).code(),
+        "corrupted_checkpoint"
+    );
+    for (name, entries) in [
+        ("empty", Vec::new()),
+        ("truncated", vec![entry(1, None, "first")]),
+        (
+            "overshooting",
+            vec![
+                entry(1, None, "first"),
+                entry(2, Some(1), "second"),
+                entry(2, Some(2), "x"),
+            ],
+        ),
+    ] {
+        let active_entries = BTreeMap::from([(ThreadId::new(ROOT_ID), entries)]);
+        assert_eq!(
+            recover_error(valid_checkpoint(), active_entries).code(),
+            "corrupted_checkpoint",
+            "window `{name}` must be rejected"
+        );
+    }
+
+    // ... and starting exactly at `active_from_entry_id` once the thread has been compacted.
+    let mut compacted = valid_checkpoint();
+    compacted.threads[0].active_from_entry_id = Some(EntryId(2));
+    let err = recover_error(compacted, valid_active_entries());
+    assert_eq!(err.code(), "corrupted_checkpoint");
+
+    // A thread without any entry must not be handed some.
+    let mut empty_thread = valid_checkpoint();
+    empty_thread.threads[0].leaf_id = None;
+    assert_eq!(
+        recover_error(empty_thread, valid_active_entries()).code(),
+        "corrupted_checkpoint"
+    );
+}
+
+/// A two-thread checkpoint: `root` plus one forked child of `root`, with matching windows.
+fn child_of_root() -> (CoreCheckpoint, BTreeMap<ThreadId, Vec<TranscriptEntry>>) {
+    let mut checkpoint = valid_checkpoint();
+    checkpoint
+        .known_thread_ids
+        .insert(ThreadId::new("root/child-1"));
+    checkpoint.counters.next_entry_id = 4;
+    checkpoint.threads.push(ThreadCheckpoint {
+        parent_thread_id: Some(ThreadId::new(ROOT_ID)),
+        forked_from: Some((ThreadId::new(ROOT_ID), EntryId(2))),
+        depth: 1,
+        leaf_id: Some(EntryId(3)),
+        ..ThreadCheckpoint::new(ThreadId::new("root/child-1"), ThreadStatus::Idle)
+    });
+    let mut active_entries = valid_active_entries();
+    active_entries.insert(
+        ThreadId::new("root/child-1"),
+        vec![
+            entry(1, None, "first"),
+            entry(2, Some(1), "second"),
+            entry(3, Some(2), "child"),
+        ],
+    );
+    (checkpoint, active_entries)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -538,21 +502,15 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
     let child_id = ThreadId::new("root/child-1");
     let scratch_id = ThreadId::new("scratch");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        root_id.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root_id.clone()))
+        .unwrap();
 
-    let mut child_spec = AttachThreadSpec::new(child_id.clone(), PersistenceMode::Durable);
+    let mut child_spec = AttachThreadSpec::new(child_id.clone());
     child_spec.parent_thread_id = Some(root_id.clone());
     rt.attach_thread(child_spec).unwrap();
 
-    rt.attach_thread(AttachThreadSpec::new(
-        scratch_id.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(scratch_id.clone()))
+        .unwrap();
 
     let mut step_outputs_jcs = Vec::new();
     let mut step_outputs_sha256 = Vec::new();
@@ -567,11 +525,11 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
         }
         let step_jcs = jcs_canonicalize(step_out).expect("JCS step output");
         let step_hash = jcs_sha256_hex(step_out).expect("JCS sha256 step output");
-        let snap = rt.snapshot();
+        let snap = rt.checkpoint();
         let snap_jcs = jcs_canonicalize(&snap).expect("JCS snapshot");
         let snap_hash = jcs_sha256_hex(&snap).expect("JCS sha256 snapshot");
         // Verify snapshot JCS round-trips cleanly through `from_json_str` with identical digest.
-        let reparsed = RuntimeSnapshot::from_json_str(&snap_jcs).expect("reparse JCS snapshot");
+        let reparsed = CoreCheckpoint::from_json_str(&snap_jcs).expect("reparse JCS snapshot");
         assert_eq!(reparsed, snap);
         assert_eq!(jcs_sha256_hex(&reparsed).unwrap(), snap_hash);
 
@@ -652,23 +610,8 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
             _ => None,
         })
         .expect("scratch RunModel op");
-    let persist_op1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("initial PersistCommitBatch for durable root");
 
-    // Tick 2 (120ms): Persist ok, root rate-limited (schedules retry at 520ms), scratch settles.
-    rt.ingest_result(OperationResult::persist_ok(
-        persist_op1.runtime_incarnation,
-        persist_op1.operation_id,
-        persist_op1.thread_id.clone(),
-        persist_op1.batch.checkpoint_id,
-    ))
-    .unwrap();
+    // Tick 2 (120ms): root rate-limited (schedules retry at 520ms), scratch settles.
     rt.ingest_result(OperationResult::model_err(
         root_model_op1.runtime_incarnation,
         root_model_op1.operation_id,
@@ -762,23 +705,8 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
 
     let s4 = rt.step(LogicalTime::from_millis(550)).unwrap();
     record(&rt, &s4);
-    let persist_op2 = s4
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("second PersistCommitBatch");
 
-    // Tick 5 (560ms): Persist ok + start prompt on child thread, then abort at 580ms + late result at 590ms.
-    rt.ingest_result(OperationResult::persist_ok(
-        persist_op2.runtime_incarnation,
-        persist_op2.operation_id,
-        persist_op2.thread_id.clone(),
-        persist_op2.batch.checkpoint_id,
-    ))
-    .unwrap();
+    // Tick 5 (560ms): start prompt on child thread, then abort at 580ms + late result at 590ms.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("cmd-child-1"),
         child_id.clone(),
@@ -821,15 +749,15 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
 
     // Tick 6 (restore at 650ms): Serialize snapshot via JCS, restore into fresh Runtime,
     // ingest stale incarnation-1 receipt, and complete one more prompt in incarnation 2.
-    let pre_restore_snap = rt.snapshot();
+    let pre_restore_snap = rt.checkpoint();
     let snap_json = jcs_canonicalize(&pre_restore_snap).unwrap();
-    let decoded_snap = RuntimeSnapshot::from_json_str(&snap_json).unwrap();
+    let decoded_snap = CoreCheckpoint::from_json_str(&snap_json).unwrap();
     let mut transcripts = BTreeMap::new();
     for tid in [&root_id, &child_id, &scratch_id] {
         transcripts.insert(tid.clone(), rt.inspect_thread(tid).unwrap().transcript);
     }
 
-    let (mut restored, restore_out) = Runtime::restore(
+    let (mut restored, restore_out) = Runtime::recover(
         config,
         decoded_snap,
         transcripts,
@@ -887,7 +815,7 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
     let s9 = restored.step(LogicalTime::from_millis(700)).unwrap();
     record(&restored, &s9);
 
-    let final_snap = restored.snapshot();
+    let final_snap = restored.checkpoint();
     ReplayTranscript {
         step_outputs_jcs,
         step_outputs_sha256,

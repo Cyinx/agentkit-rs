@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
 use agentkit_runtime_core::{
-    AbortCommand, AttachThreadSpec, CanonicalMessage, CheckpointId, CommandId, ContentBlock,
+    AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, ContentBlock,
     CoreError, DurabilityClass, EntryId, IgnoredResultReason, LogicalTime, MessageRole,
     ModelFailureKind, ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationId,
-    OperationKind, OperationResult, OperationResultPayload, PersistenceMode, PromptCommand,
-    RestorePolicy, RunId, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
-    RuntimeEventPayload, RuntimeIncarnation, SessionId, SetSystemPromptCommand, SideEffectStatus,
-    StepId, SystemPrompt, ThreadId, ThreadStatus, ToolOperationResult,
+    OperationKind, OperationResult, OperationResultPayload, PromptCommand, RestorePolicy, RunId,
+    RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    RuntimeIncarnation, SessionId, SetSystemPromptCommand, SideEffectStatus, StepId, SystemPrompt,
+    ThreadId, ThreadStatus, ToolOperationResult,
 };
 
 fn make_text_message(role: MessageRole, text: &str) -> CanonicalMessage {
@@ -21,10 +21,7 @@ fn prompt_to_run_model_to_settled_with_deterministic_ids_and_durable_events() {
 
     let root_id = ThreadId::new("root");
     let attached = runtime
-        .attach_thread(AttachThreadSpec::new(
-            root_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root_id.clone()))
         .expect("attach root thread");
     assert_eq!(attached.status, ThreadStatus::Idle);
     assert_eq!(attached.leaf_id, None);
@@ -169,10 +166,7 @@ fn versioned_system_prompt_from_config_and_command_pins_at_top_and_exposes_reado
     let mut runtime = Runtime::new(config, LogicalTime::from_millis(0)).expect("create runtime");
     let root_id = ThreadId::new("root");
     let view0 = runtime
-        .attach_thread(AttachThreadSpec::new(
-            root_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root_id.clone()))
         .expect("attach root");
 
     let sp0 = view0
@@ -287,10 +281,7 @@ fn non_monotonic_logical_time_returns_error_with_zero_state_mutation() {
     let mut runtime = Runtime::new(config, LogicalTime::from_millis(500)).expect("create runtime");
     let root_id = ThreadId::new("root");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            root_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root_id.clone()))
         .expect("attach");
 
     // Ingest a prompt, then attempt to step backward in time.
@@ -302,7 +293,7 @@ fn non_monotonic_logical_time_returns_error_with_zero_state_mutation() {
         )))
         .expect("ingest");
 
-    let snap_before = runtime.snapshot();
+    let snap_before = runtime.checkpoint();
     let thread_before = runtime.inspect_thread(&root_id).unwrap();
     let graph_before = runtime.inspect_graph();
 
@@ -320,7 +311,7 @@ fn non_monotonic_logical_time_returns_error_with_zero_state_mutation() {
     assert_eq!(err.side_effect_status(), SideEffectStatus::None);
 
     // Zero state mutation verified across snapshot and projections.
-    assert_eq!(runtime.snapshot(), snap_before);
+    assert_eq!(runtime.checkpoint(), snap_before);
     assert_eq!(runtime.inspect_thread(&root_id).unwrap(), thread_before);
     assert_eq!(runtime.inspect_graph(), graph_before);
 
@@ -345,10 +336,7 @@ fn deadline_boundary_before_equal_after_on_model_timeout_and_retry_backoff() {
     let mut runtime = Runtime::new(config, LogicalTime::from_millis(1_000)).expect("create");
     let root_id = ThreadId::new("root");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            root_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root_id.clone()))
         .expect("attach");
 
     // 1. Model timeout boundary: start at 1000 -> deadline 1100.
@@ -498,16 +486,10 @@ fn operation_result_protocol_errors_return_core_error_while_async_races_are_idem
     let root_id = ThreadId::new("root");
     let other_id = ThreadId::new("other");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            root_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(root_id.clone()))
         .expect("attach root");
     runtime
-        .attach_thread(AttachThreadSpec::new(
-            other_id.clone(),
-            PersistenceMode::Ephemeral,
-        ))
+        .attach_thread(AttachThreadSpec::new(other_id.clone()))
         .expect("attach other");
 
     runtime
@@ -697,13 +679,13 @@ fn operation_result_protocol_errors_return_core_error_while_async_races_are_idem
     );
 
     // 8. Stale RuntimeIncarnation (after restore bumps 1 -> 2) -> Diagnostic event + ZERO transcript write.
-    let snap = runtime.snapshot();
+    let snap = runtime.checkpoint();
     let mut transcripts = BTreeMap::new();
     transcripts.insert(
         root_id.clone(),
         runtime.inspect_thread(&root_id).unwrap().transcript,
     );
-    let (mut restored, _) = Runtime::restore(
+    let (mut restored, _) = Runtime::recover(
         config,
         snap,
         transcripts,
@@ -759,11 +741,8 @@ fn model_failure_retry_backoff_exhaustion_and_partial_output_forbids_retry_for_a
         .with_backoff_multiplier(2);
     let mut rt = Runtime::new(config.clone(), LogicalTime::from_millis(0)).expect("rt");
     let tid = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        tid.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(tid.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -954,71 +933,52 @@ fn model_failure_retry_backoff_exhaustion_and_partial_output_forbids_retry_for_a
 }
 
 #[test]
-fn durable_thread_emits_commit_batch_and_advances_watermark_while_ephemeral_emits_none() {
-    let config = RuntimeConfig::new(SessionId::new("session-persist"));
+fn every_thread_reports_its_step_delta_and_never_emits_storage_operations() {
+    // The Runtime owns no storage: every thread behaves the same. A Prompt's step reports the
+    // Admitted outcome, the appended entry, and the RunModel operation — nothing else.
+    let config = RuntimeConfig::new(SessionId::new("session-step-delta"));
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("rt");
-    let durable_id = ThreadId::new("durable-root");
-    let eph_id = ThreadId::new("ephemeral-root");
+    let first_id = ThreadId::new("root-a");
+    let second_id = ThreadId::new("root-b");
+    rt.attach_thread(AttachThreadSpec::new(first_id.clone()))
+        .expect("attach first");
+    rt.attach_thread(AttachThreadSpec::new(second_id.clone()))
+        .expect("attach second");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        durable_id.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach durable");
-    rt.attach_thread(AttachThreadSpec::new(
-        eph_id.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach ephemeral");
+    for (idx, tid) in [&first_id, &second_id].into_iter().enumerate() {
+        let cmd_id = CommandId::new(format!("prompt-{idx}"));
+        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+            cmd_id.clone(),
+            tid.clone(),
+            "hello",
+        )))
+        .expect("ingest prompt");
+        let out = rt
+            .step(LogicalTime::from_millis(10 * (idx as u64 + 1)))
+            .expect("step");
 
-    // Prompt on ephemeral thread produces ZERO PersistCommitBatch.
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("eph-1"),
-        eph_id.clone(),
-        "ephemeral prompt",
-    )))
-    .expect("ingest eph");
-    let s_eph = rt.step(LogicalTime::from_millis(10)).expect("step eph");
-    assert!(
-        !s_eph
-            .operations
-            .iter()
-            .any(|op| matches!(op, Operation::PersistCommitBatch(_)))
-    );
+        assert!(out.state_changed);
+        assert_eq!(
+            out.command_outcomes,
+            vec![CommandOutcome::Admitted {
+                command_id: cmd_id,
+                thread_id: tid.clone(),
+            }]
+        );
+        assert_eq!(out.new_threads.len(), 0);
+        assert_eq!(out.new_entries.len(), 1);
+        assert_eq!(out.new_entries[0].thread_id, *tid);
+        assert_eq!(out.new_entries[0].entry.entry_id, EntryId(idx as u64 + 1));
+        let [Operation::RunModel(op)] = out.operations.as_slice() else {
+            panic!("expected exactly one RunModel, got {:?}", out.operations);
+        };
+        assert_eq!(&op.thread_id, tid);
 
-    // Prompt on durable thread emits RunModel + PersistCommitBatch(CheckpointId(1)).
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("dur-1"),
-        durable_id.clone(),
-        "durable prompt",
-    )))
-    .expect("ingest dur");
-    let s_dur = rt.step(LogicalTime::from_millis(20)).expect("step dur");
-    let persist_op = s_dur
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("expected PersistCommitBatch for Durable thread");
-    assert_eq!(persist_op.batch.checkpoint_id, CheckpointId(1));
-    assert_eq!(persist_op.batch.dirty_cuts.len(), 1);
-    assert_eq!(persist_op.batch.dirty_cuts[0].thread_id, durable_id);
-    assert_eq!(persist_op.batch.dirty_cuts[0].entries.len(), 1);
-
-    // Acknowledge persist -> persisted_watermark advances to leaf_id.
-    rt.ingest_result(OperationResult::persist_ok(
-        persist_op.runtime_incarnation,
-        persist_op.operation_id,
-        persist_op.thread_id,
-        persist_op.batch.checkpoint_id,
-    ))
-    .expect("ingest persist ok");
-    let s_ack = rt.step(LogicalTime::from_millis(30)).expect("step ack");
-    assert!(s_ack.operations.is_empty());
-    let view = rt.inspect_thread(&durable_id).unwrap();
-    assert_eq!(view.persisted_watermark, view.leaf_id);
+        let view = rt.inspect_thread(tid).unwrap();
+        assert_eq!(view.status, ThreadStatus::Running);
+        assert_eq!(view.leaf_id, Some(EntryId(idx as u64 + 1)));
+        assert_eq!(view.active_from_entry_id, None);
+    }
 }
 
 #[test]
@@ -1031,11 +991,8 @@ fn retry_exhaustion_settles_as_failed_with_exponential_backoff_and_allows_fresh_
         .with_backoff_multiplier(2);
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("rt");
     let tid = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        tid.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(tid.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("exhaust-1"),

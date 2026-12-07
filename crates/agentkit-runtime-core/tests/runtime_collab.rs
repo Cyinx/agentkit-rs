@@ -3,12 +3,11 @@ use std::collections::BTreeMap;
 use agentkit_runtime_core::{
     AbortCommand, ApprovalDecision, AttachThreadSpec, CanonicalMessage, CloseThreadCommand,
     CommandId, ContentBlock, CoreError, FollowUpCommand, LogicalTime, MessageRole,
-    ModelFailureKind, ModelResponse, Operation, OperationError, OperationKind, OperationResult,
-    PersistenceMode, PromptCommand, ResolveApprovalCommand, RunOutcome, RunPhase, Runtime,
-    RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId, SideEffectStatus, SpawnMode,
-    SteerCommand, StorageFailureKind, ThreadId, ThreadStatus, ToolAuthorizationDecision,
-    ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind,
-    WaitCommand, WaitMode, WaitOutcomeStatus,
+    ModelFailureKind, ModelResponse, Operation, OperationError, OperationResult, PromptCommand,
+    ResolveApprovalCommand, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
+    RuntimeEventPayload, SessionId, SideEffectStatus, SpawnMode, SteerCommand, ThreadEntryDelta,
+    ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationMode, ToolCall, ToolCallId,
+    ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitCommand, WaitMode, WaitOutcomeStatus,
 };
 use serde_json::{Value, json};
 
@@ -90,11 +89,8 @@ fn collab_tools_disabled_blocks_spawn_and_wait_without_emitting_authorize_or_run
 
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -171,11 +167,8 @@ fn collab_tools_disabled_blocks_spawn_and_wait_without_emitting_authorize_or_run
 fn mixed_batch_with_collab_tool_runs_strictly_sequentially_and_never_emits_run_tool() {
     let mut rt = Runtime::new(collab_config(), LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -219,7 +212,7 @@ fn mixed_batch_with_collab_tool_runs_strictly_sequentially_and_never_emits_run_t
             ToolCall {
                 call_id: ToolCallId::new("c_spawn"),
                 name: "spawn_agent".to_string(),
-                arguments: json!({"mode": "fresh", "persistence_mode": "ephemeral"}),
+                arguments: json!({"mode": "fresh"}),
                 extra: BTreeMap::new(),
             },
             ToolCall {
@@ -299,20 +292,17 @@ fn mixed_batch_with_collab_tool_runs_strictly_sequentially_and_never_emits_run_t
 }
 
 #[test]
-fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_thread_id_reuse() {
+fn spawn_agent_fresh_and_fork_create_children_synchronously_with_atomic_fork_seed_and_no_thread_id_reuse()
+ {
     let mut cfg = collab_config();
     cfg.tool_authorization_mode = ToolAuthorizationMode::SkipInTests;
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
 
     // Manually attach `root/child-1` first to verify spawn_agent skips colliding IDs cleanly.
-    let mut preattached =
-        AttachThreadSpec::new(ThreadId::new("root/child-1"), PersistenceMode::Ephemeral);
+    let mut preattached = AttachThreadSpec::new(ThreadId::new("root/child-1"));
     preattached.parent_thread_id = Some(root.clone());
     rt.attach_thread(preattached).unwrap();
 
@@ -365,7 +355,7 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
         other => panic!("expected RunModel step 2, got {other:?}"),
     };
 
-    // Step 2 on root: spawn one Ephemeral Fork child and one Ephemeral Fresh child in one batch.
+    // Step 2 on root: spawn one Fork child and one Fresh child in one batch.
     // The parent transcript at this point ends with the in-progress Assistant(ToolUse c_fork, c_fresh)
     // which MUST NOT leak into the forked child!
     rt.ingest_result(OperationResult::model_ok(
@@ -382,7 +372,6 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
                 name: "spawn_agent".to_string(),
                 arguments: json!({
                     "mode": "fork",
-                    "persistence_mode": "ephemeral",
                     "task": "continue from fork"
                 }),
                 extra: BTreeMap::new(),
@@ -391,8 +380,7 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
                 call_id: ToolCallId::new("c_fresh"),
                 name: "spawn_agent".to_string(),
                 arguments: json!({
-                    "mode": "fresh",
-                    "persistence_mode": "ephemeral"
+                    "mode": "fresh"
                 }),
                 extra: BTreeMap::new(),
             },
@@ -401,17 +389,9 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
     .unwrap();
 
     let s4 = rt.step(LogicalTime::from_millis(40)).unwrap();
-
-    // ZERO storage ops emitted for Ephemeral children!
     assert!(
-        !s4.operations.iter().any(|op| matches!(
-            op,
-            Operation::CreateThread(_)
-                | Operation::ForkThread(_)
-                | Operation::PersistCommitBatch(_)
-        )),
-        "ephemeral spawn must emit zero storage operations, got {:?}",
-        s4.operations
+        s4.state_changed,
+        "synchronous spawn must move durable state"
     );
 
     let root_view = rt.inspect_thread(&root).unwrap();
@@ -426,10 +406,100 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
     let fresh_tid = ThreadId::new(fresh_res["thread_id"].as_str().unwrap());
     assert_eq!(fresh_tid, ThreadId::new("root/child-3"));
 
+    // Both children are created synchronously inside this step: their ThreadHeaders are in
+    // StepOutput.new_threads and a ThreadSpawned event is emitted per child.
+    assert_eq!(
+        s4.new_threads.len(),
+        2,
+        "both spawn_agent calls must create their child Thread inside the same step: {:?}",
+        s4.new_threads
+    );
+    let fork_header = s4
+        .new_threads
+        .iter()
+        .find(|h| h.thread_id == fork_tid)
+        .expect("fork child ThreadHeader must be in new_threads");
+    let fresh_header = s4
+        .new_threads
+        .iter()
+        .find(|h| h.thread_id == fresh_tid)
+        .expect("fresh child ThreadHeader must be in new_threads");
+    assert_eq!(fork_header.parent_thread_id, Some(root.clone()));
+    assert_eq!(fork_header.depth, 1);
+    assert_eq!(fresh_header.parent_thread_id, Some(root.clone()));
+    assert_eq!(fresh_header.depth, 1);
+    assert_eq!(fresh_header.forked_from, None);
+    for (child, mode) in [(&fork_tid, SpawnMode::Fork), (&fresh_tid, SpawnMode::Fresh)] {
+        assert!(
+            s4.events.iter().any(|e| matches!(
+                &e.payload,
+                RuntimeEventPayload::ThreadSpawned {
+                    parent_thread_id,
+                    child_thread_id,
+                    mode: m,
+                } if parent_thread_id == &root
+                    && child_thread_id == child
+                    && *m == mode
+            )),
+            "expected ThreadSpawned event for {child} with mode {mode:?}, got {:?}",
+            s4.events
+        );
+    }
+
+    // Fork seed entries are reported in StepOutput.new_entries under the child id, keeping
+    // their ORIGINAL parent entry ids: the complete atomic group [User, Assistant(c_read),
+    // Tool(c_read)] followed by the child's own opening task User message.
+    let stop_idx = root_view
+        .transcript
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                TranscriptEntryKind::Message { message }
+                    if message.content.iter().any(|b| matches!(
+                        b,
+                        ContentBlock::ToolUse { call_id, .. } if call_id.as_str() == "c_fork"
+                    ))
+            )
+        })
+        .expect("in-progress Assistant(c_fork, c_fresh) entry in root transcript");
+    let parent_seed_ids: Vec<_> = root_view.transcript[..stop_idx]
+        .iter()
+        .map(|e| e.entry_id)
+        .collect();
+    assert_eq!(
+        parent_seed_ids.len(),
+        3,
+        "safe fork prefix must be exactly [User, Assistant(c_read), Tool(c_read)]"
+    );
+    let fork_deltas: Vec<&ThreadEntryDelta> = s4
+        .new_entries
+        .iter()
+        .filter(|d| d.thread_id == fork_tid)
+        .collect();
+    assert_eq!(
+        fork_deltas.len(),
+        4,
+        "fork child must receive 3 seed entries + its opening task User message: {:?}",
+        s4.new_entries
+    );
+    let fork_seed_ids: Vec<_> = fork_deltas[..3].iter().map(|d| d.entry.entry_id).collect();
+    assert_eq!(
+        fork_seed_ids, parent_seed_ids,
+        "fork seed entries must keep their original parent entry ids under the child id"
+    );
+    let fork_leaf_id = fork_deltas[2].entry.entry_id;
+    let expected_forked_from = Some((root.clone(), fork_leaf_id));
+    assert_eq!(
+        fork_header.forked_from, expected_forked_from,
+        "fork child header must record (parent_thread_id, fork_leaf_id)"
+    );
+
     // Verify Fork seed contains exact complete atomic assistant+tool group [User, Assistant(c_read), Tool(c_read)]
     // plus the child's own opening task User message, and ZERO dangling ToolUse(c_fork / c_fresh)!
     let fork_view = rt.inspect_thread(&fork_tid).unwrap();
-    assert_eq!(fork_view.persistence_mode, PersistenceMode::Ephemeral);
+    assert_eq!(fork_view.parent_thread_id, Some(root.clone()));
+    assert_eq!(fork_view.forked_from, expected_forked_from);
     assert_eq!(fork_view.status, ThreadStatus::Running);
     let fork_roles: Vec<MessageRole> = fork_view
         .transcript
@@ -464,19 +534,21 @@ fn ephemeral_fresh_and_fork_spawn_zero_storage_ops_atomic_fork_seed_and_no_threa
         .collect();
     assert_eq!(fork_tool_uses, vec!["c_read"]);
 
-    // Verify Fresh child has zero inherited entries and is Idle (no opening task).
+    // Verify Fresh child has zero inherited entries (nothing in new_entries either) and is
+    // Idle (no opening task).
     let fresh_view = rt.inspect_thread(&fresh_tid).unwrap();
-    assert_eq!(fresh_view.persistence_mode, PersistenceMode::Ephemeral);
     assert_eq!(fresh_view.status, ThreadStatus::Idle);
+    assert_eq!(fresh_view.forked_from, None);
     assert!(fresh_view.transcript.is_empty());
+    assert!(
+        s4.new_entries.iter().all(|d| d.thread_id != fresh_tid),
+        "Fresh child must inherit zero entries"
+    );
 
     // Attempting to reuse any spawned ThreadId in the same Session fails with DuplicateThreadId.
     assert_eq!(
-        rt.attach_thread(AttachThreadSpec::new(
-            fork_tid.clone(),
-            PersistenceMode::Ephemeral
-        ))
-        .unwrap_err(),
+        rt.attach_thread(AttachThreadSpec::new(fork_tid.clone()))
+            .unwrap_err(),
         CoreError::DuplicateThreadId {
             thread_id: fork_tid
         }
@@ -491,11 +563,8 @@ fn spawn_quotas_enforce_max_depth_and_max_children_per_parent() {
 
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
 
     // Root (depth 0) spawns 3 children in a batch -> first 2 succeed, 3rd hits max_children_exceeded!
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -596,11 +665,8 @@ fn require_approval_for_spawn_routes_through_waiting_approval_and_resolve_approv
 
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -726,551 +792,10 @@ fn require_approval_for_spawn_routes_through_waiting_approval_and_resolve_approv
             RuntimeEventPayload::ThreadSpawned {
                 child_thread_id,
                 mode: SpawnMode::Fresh,
-                persistence_mode: PersistenceMode::Ephemeral,
                 ..
             } if child_thread_id == &child_tid
         )),
         "expected ThreadSpawned event"
-    );
-}
-
-#[test]
-fn durable_fresh_spawn_pending_create_admits_single_prompt_and_rejects_second_or_steer_followup() {
-    let mut cfg = collab_config();
-    cfg.tool_authorization_mode = ToolAuthorizationMode::SkipInTests;
-
-    let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
-    let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
-
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-root"),
-        root.clone(),
-        "spawn durable fresh child without opening task",
-    )))
-    .unwrap();
-    let s1 = rt.step(LogicalTime::from_millis(10)).unwrap();
-    let m1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::RunModel(m) => Some(m.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let p1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .unwrap();
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .unwrap();
-
-    // Model calls spawn_agent(durable, fresh) with NO opening task.
-    rt.ingest_result(OperationResult::model_ok(
-        m1.runtime_incarnation,
-        m1.operation_id,
-        root.clone(),
-        m1.run_id,
-        m1.step_id,
-        m1.attempt,
-        false,
-        assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("c_spawn_durable"),
-            name: "spawn_agent".to_string(),
-            arguments: json!({
-                "mode": "fresh",
-                "persistence_mode": "durable"
-            }),
-            extra: BTreeMap::new(),
-        }]),
-    ))
-    .unwrap();
-
-    let s2 = rt.step(LogicalTime::from_millis(20)).unwrap();
-    let create_op = s2
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::CreateThread(c) => Some(c.clone()),
-            _ => None,
-        })
-        .expect("durable fresh spawn must emit Operation::CreateThread");
-    let child_id = create_op.thread_id.clone();
-    assert_eq!(create_op.parent_thread_id, Some(root.clone()));
-    assert_eq!(
-        rt.inspect_thread(&child_id).unwrap().status,
-        ThreadStatus::PendingCreate
-    );
-
-    // PendingCreate MUST reject Steer and FollowUp.
-    assert_eq!(
-        rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
-            CommandId::new("s-pc"),
-            child_id.clone(),
-            "no steer",
-        )))
-        .unwrap_err(),
-        CoreError::InvalidStateForCommand {
-            thread_id: child_id.clone(),
-            status: ThreadStatus::PendingCreate,
-            command: "steer".to_string(),
-        }
-    );
-    assert_eq!(
-        rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
-            CommandId::new("f-pc"),
-            child_id.clone(),
-            "no followup",
-        )))
-        .unwrap_err(),
-        CoreError::InvalidStateForCommand {
-            thread_id: child_id.clone(),
-            status: ThreadStatus::PendingCreate,
-            command: "follow_up".to_string(),
-        }
-    );
-
-    // PendingCreate with NO opening task and empty queue ADMITS first Prompt!
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-child-1"),
-        child_id.clone(),
-        "queued during PendingCreate",
-    )))
-    .expect("first Prompt on PendingCreate without opening task must be admitted");
-
-    // Second Prompt in the same tick is rejected with ThreadBusy(PendingCreate).
-    assert_eq!(
-        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-            CommandId::new("p-child-2-same-tick"),
-            child_id.clone(),
-            "second prompt",
-        )))
-        .unwrap_err(),
-        CoreError::ThreadBusy {
-            thread_id: child_id.clone(),
-            status: ThreadStatus::PendingCreate,
-        }
-    );
-
-    // Step to commit queued prompt into pending_create; child stays PendingCreate; second Prompt still rejected!
-    let _s3 = rt.step(LogicalTime::from_millis(25)).unwrap();
-    assert_eq!(
-        rt.inspect_thread(&child_id).unwrap().status,
-        ThreadStatus::PendingCreate
-    );
-    assert_eq!(
-        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-            CommandId::new("p-child-2"),
-            child_id.clone(),
-            "second prompt after step",
-        )))
-        .unwrap_err(),
-        CoreError::ThreadBusy {
-            thread_id: child_id.clone(),
-            status: ThreadStatus::PendingCreate,
-        }
-    );
-
-    // Complete CreateThread -> child hydrates and immediately starts queued Prompt's Run!
-    rt.ingest_result(OperationResult::create_thread_ok(
-        create_op.runtime_incarnation,
-        create_op.operation_id,
-        child_id.clone(),
-    ))
-    .unwrap();
-    let s4 = rt.step(LogicalTime::from_millis(30)).unwrap();
-
-    assert_eq!(
-        rt.inspect_thread(&child_id).unwrap().status,
-        ThreadStatus::Running
-    );
-    assert!(
-        s4.events.iter().any(|e| e.thread_id == child_id
-            && e.command_id == Some(CommandId::new("p-child-1"))
-            && matches!(e.payload, RuntimeEventPayload::RunStarted { .. })),
-        "queued Prompt must start Run immediately when CreateThread succeeds"
-    );
-    assert!(
-        s4.operations
-            .iter()
-            .any(|op| matches!(op, Operation::RunModel(m) if m.thread_id == child_id)),
-        "child must dispatch RunModel for queued Prompt"
-    );
-    assert!(
-        s4.operations
-            .iter()
-            .any(|op| matches!(op, Operation::RunModel(m) if m.thread_id == root)),
-        "parent must advance to next RunModel after CreateThread completes spawn_agent"
-    );
-}
-
-#[test]
-fn durable_fork_waits_for_parent_wal_keeps_atomic_group_and_pending_create_with_task_rejects_prompt()
- {
-    let mut cfg = collab_config();
-    cfg.tool_authorization_mode = ToolAuthorizationMode::SkipInTests;
-
-    let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
-    let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
-
-    // Prompt root, DO NOT ack initial PersistCommitBatch yet!
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-root"),
-        root.clone(),
-        "fork me durably",
-    )))
-    .unwrap();
-    let s1 = rt.step(LogicalTime::from_millis(10)).unwrap();
-    let m1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::RunModel(m) => Some(m.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let p1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .unwrap();
-
-    // Model returns spawn_agent(durable, fork, task: "child work") BEFORE p1 has committed!
-    rt.ingest_result(OperationResult::model_ok(
-        m1.runtime_incarnation,
-        m1.operation_id,
-        root.clone(),
-        m1.run_id,
-        m1.step_id,
-        m1.attempt,
-        false,
-        assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("c_fork_dur"),
-            name: "spawn_agent".to_string(),
-            arguments: json!({
-                "mode": "fork",
-                "persistence_mode": "durable",
-                "task": "child work"
-            }),
-            extra: BTreeMap::new(),
-        }]),
-    ))
-    .unwrap();
-    let s2 = rt.step(LogicalTime::from_millis(20)).unwrap();
-
-    // MUST NOT emit ForkThread before parent's WAL commits!
-    assert!(
-        !s2.operations
-            .iter()
-            .any(|op| matches!(op, Operation::ForkThread(_))),
-        "ForkThread must wait for parent WAL commit when parent has not been persisted yet"
-    );
-    assert_eq!(
-        rt.inspect_thread(&root).unwrap().run_phase,
-        Some(RunPhase::AwaitingWal)
-    );
-
-    // Ack parent's initial PersistCommitBatch -> ForkThread is now emitted with safe atomic prefix!
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .unwrap();
-    let s3 = rt.step(LogicalTime::from_millis(30)).unwrap();
-    let fork_op = s3
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::ForkThread(f) => Some(f.clone()),
-            _ => None,
-        })
-        .expect("ForkThread must emit once parent WAL commits");
-    assert_eq!(fork_op.source_thread_id, root);
-    assert_eq!(fork_op.parent_thread_id, Some(root.clone()));
-    // Seed entries must contain ONLY the User prompt (NOT the in-progress Assistant ToolUse!).
-    assert_eq!(fork_op.seed_entries.len(), 1);
-    assert!(matches!(
-        &fork_op.seed_entries[0].kind,
-        TranscriptEntryKind::Message { message } if message.role == MessageRole::User
-    ));
-
-    // PendingCreate WITH an opening task MUST reject external Prompt!
-    let child_id = fork_op.thread_id.clone();
-    assert_eq!(
-        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-            CommandId::new("p-reject"),
-            child_id.clone(),
-            "should be busy",
-        )))
-        .unwrap_err(),
-        CoreError::ThreadBusy {
-            thread_id: child_id.clone(),
-            status: ThreadStatus::PendingCreate,
-        }
-    );
-
-    // Complete ForkThread -> child hydrates with seed + starts opening task!
-    rt.ingest_result(OperationResult::fork_thread_ok(
-        fork_op.runtime_incarnation,
-        fork_op.operation_id,
-        child_id.clone(),
-    ))
-    .unwrap();
-    let s4 = rt.step(LogicalTime::from_millis(40)).unwrap();
-    let child_view = rt.inspect_thread(&child_id).unwrap();
-    assert_eq!(child_view.status, ThreadStatus::Running);
-    assert_eq!(child_view.transcript.len(), 2); // seed User + opening task User
-    assert_eq!(
-        child_view.persisted_watermark,
-        Some(fork_op.seed_entries[0].entry_id)
-    );
-    assert!(
-        s4.operations
-            .iter()
-            .any(|op| matches!(op, Operation::RunModel(m) if m.thread_id == child_id))
-    );
-}
-
-#[test]
-fn durable_create_failure_and_same_tick_prompt_collision_settle_terminally_and_forbid_id_reuse() {
-    let mut cfg = collab_config();
-    cfg.tool_authorization_mode = ToolAuthorizationMode::SkipInTests;
-
-    let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
-    let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
-
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-root"),
-        root.clone(),
-        "spawn durable that fails",
-    )))
-    .unwrap();
-    let s1 = rt.step(LogicalTime::from_millis(10)).unwrap();
-    let m1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::RunModel(m) => Some(m.clone()),
-            _ => None,
-        })
-        .unwrap();
-
-    rt.ingest_result(OperationResult::model_ok(
-        m1.runtime_incarnation,
-        m1.operation_id,
-        root.clone(),
-        m1.run_id,
-        m1.step_id,
-        m1.attempt,
-        false,
-        assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("c_fail"),
-            name: "spawn_agent".to_string(),
-            arguments: json!({"mode": "fresh", "persistence_mode": "durable"}),
-            extra: BTreeMap::new(),
-        }]),
-    ))
-    .unwrap();
-    let s2 = rt.step(LogicalTime::from_millis(20)).unwrap();
-    let create_op = s2
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::CreateThread(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let child_id = create_op.thread_id.clone();
-
-    // Same-tick collision: admit Prompt on PendingCreate AND feed CreateThread(Err) in same tick!
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-collide"),
-        child_id.clone(),
-        "same tick prompt",
-    )))
-    .unwrap();
-    rt.ingest_result(OperationResult::create_thread_err(
-        create_op.runtime_incarnation,
-        create_op.operation_id,
-        child_id.clone(),
-        OperationError::storage(StorageFailureKind::PersistenceFailed, "disk full"),
-    ))
-    .unwrap();
-
-    let s3 = rt.step(LogicalTime::from_millis(30)).unwrap();
-    assert_eq!(
-        rt.inspect_thread(&child_id).unwrap().status,
-        ThreadStatus::Closed
-    );
-
-    // Accepted Prompt MUST reach an explicit terminal RunSettled outcome (never dangle)!
-    assert!(
-        s3.events.iter().any(|e| e.thread_id == child_id
-            && e.command_id == Some(CommandId::new("p-collide"))
-            && matches!(
-                e.payload,
-                RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
-                }
-            )),
-        "accepted Prompt colliding with CreateThread failure must settle terminally: {:?}",
-        s3.events
-    );
-
-    // Parent's spawn_agent tool result receives machine-readable error.
-    let root_view = rt.inspect_thread(&root).unwrap();
-    let (res, is_err, _) = find_tool_result_block(&root_view.transcript, "c_fail");
-    assert!(is_err);
-    assert_eq!(res["code"], "persistence_failed");
-
-    // Failed child ThreadId MUST NOT be reusable within the Session!
-    assert_eq!(
-        rt.attach_thread(AttachThreadSpec::new(
-            child_id.clone(),
-            PersistenceMode::Durable
-        ))
-        .unwrap_err(),
-        CoreError::DuplicateThreadId {
-            thread_id: child_id
-        }
-    );
-}
-
-#[test]
-fn abort_during_pending_create_settles_queued_prompt_as_aborted_and_hydrates_idle() {
-    let mut cfg = collab_config();
-    cfg.tool_authorization_mode = ToolAuthorizationMode::SkipInTests;
-
-    let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
-    let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
-
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-root"),
-        root.clone(),
-        "spawn durable fresh",
-    )))
-    .unwrap();
-    let s1 = rt.step(LogicalTime::from_millis(10)).unwrap();
-    let m1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::RunModel(m) => Some(m.clone()),
-            _ => None,
-        })
-        .unwrap();
-    rt.ingest_result(OperationResult::model_ok(
-        m1.runtime_incarnation,
-        m1.operation_id,
-        root.clone(),
-        m1.run_id,
-        m1.step_id,
-        m1.attempt,
-        false,
-        assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("c1"),
-            name: "spawn_agent".to_string(),
-            arguments: json!({"mode": "fresh", "persistence_mode": "durable"}),
-            extra: BTreeMap::new(),
-        }]),
-    ))
-    .unwrap();
-    let s2 = rt.step(LogicalTime::from_millis(20)).unwrap();
-    let create_op = s2
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::CreateThread(c) => Some(c.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let child_id = create_op.thread_id.clone();
-
-    // Queue Prompt during PendingCreate, then Abort child before CreateThread returns.
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-queued"),
-        child_id.clone(),
-        "cancel me",
-    )))
-    .unwrap();
-    let _s3 = rt.step(LogicalTime::from_millis(25)).unwrap();
-
-    rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
-        command_id: CommandId::new("a-child"),
-        thread_id: child_id.clone(),
-        reason: Some("changed mind".to_string()),
-    }))
-    .unwrap();
-    let s4 = rt.step(LogicalTime::from_millis(30)).unwrap();
-    assert!(
-        s4.events.iter().any(|e| e.thread_id == child_id
-            && e.command_id == Some(CommandId::new("p-queued"))
-            && matches!(
-                &e.payload,
-                RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Aborted {
-                        side_effect_status: SideEffectStatus::None,
-                        ..
-                    }
-                }
-            )),
-        "aborting PendingCreate must settle queued Prompt as Aborted"
-    );
-    // Must NOT emit Cancel for CreateThread (keep tracking disk op cleanly).
-    assert!(!s4.operations.iter().any(|op| matches!(
-        op,
-        Operation::Cancel(c) if c.target_operation_kind == OperationKind::CreateThread
-    )));
-
-    // When CreateThread subsequently finishes, child hydrates cleanly to Idle without starting cancelled prompt!
-    rt.ingest_result(OperationResult::create_thread_ok(
-        create_op.runtime_incarnation,
-        create_op.operation_id,
-        child_id.clone(),
-    ))
-    .unwrap();
-    let s5 = rt.step(LogicalTime::from_millis(40)).unwrap();
-    assert_eq!(
-        rt.inspect_thread(&child_id).unwrap().status,
-        ThreadStatus::Idle
-    );
-    assert!(
-        !s5.operations
-            .iter()
-            .any(|op| matches!(op, Operation::RunModel(m) if m.thread_id == child_id))
     );
 }
 
@@ -1308,23 +833,17 @@ fn wait_validation_enforces_descendant_only_and_deduplicates_preserving_caller_o
     let child_b = ThreadId::new("root-a/child-b");
     let grandchild = ThreadId::new("root-a/child-a/grandchild");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        root_a.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
-    rt.attach_thread(AttachThreadSpec::new(
-        root_b.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root_a.clone()))
+        .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root_b.clone()))
+        .unwrap();
 
     for (tid, parent) in [
         (&child_a, &root_a),
         (&child_b, &root_a),
         (&grandchild, &child_a),
     ] {
-        let mut spec = AttachThreadSpec::new(tid.clone(), PersistenceMode::Ephemeral);
+        let mut spec = AttachThreadSpec::new(tid.clone());
         spec.parent_thread_id = Some(parent.clone());
         rt.attach_thread(spec).unwrap();
     }
@@ -1513,13 +1032,10 @@ fn wait_wakeable_status_boundaries_never_wake_on_waiting_approval_or_awaiting_sl
     let c_err = ThreadId::new("root/child-err");
     let c_close = ThreadId::new("root/child-close");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
     for tid in [&c_appr, &c_busy, &c_input, &c_err, &c_close] {
-        let mut spec = AttachThreadSpec::new(tid.clone(), PersistenceMode::Ephemeral);
+        let mut spec = AttachThreadSpec::new(tid.clone());
         spec.parent_thread_id = Some(root.clone());
         rt.attach_thread(spec).unwrap();
     }
@@ -1877,16 +1393,10 @@ fn waiting_agents_releases_slot_prevents_sub_deadlock_and_resumes_through_awaiti
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root1 = ThreadId::new("root-1");
     let root2 = ThreadId::new("root-2");
-    rt.attach_thread(AttachThreadSpec::new(
-        root1.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
-    rt.attach_thread(AttachThreadSpec::new(
-        root2.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root1.clone()))
+        .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root2.clone()))
+        .unwrap();
 
     // Start root1 -> spawns child1 -> root1 calls wait_agents([child1]) (releases main slot!).
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2122,13 +1632,10 @@ fn wait_any_vs_all_semantics_and_caller_order() {
     let root = ThreadId::new("root");
     let ca = ThreadId::new("root/child-a");
     let cb = ThreadId::new("root/child-b");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
     for tid in [&ca, &cb] {
-        let mut spec = AttachThreadSpec::new(tid.clone(), PersistenceMode::Ephemeral);
+        let mut spec = AttachThreadSpec::new(tid.clone());
         spec.parent_thread_id = Some(root.clone());
         rt.attach_thread(spec).unwrap();
     }
@@ -2296,18 +1803,15 @@ fn wait_timeout_never_aborts_children_avoids_duplicate_results_and_honors_suppre
     let c_after_suppress = ThreadId::new("root/child-after-suppress");
     let c_same_tick = ThreadId::new("root/child-same-tick");
 
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
     for (tid, suppress) in [
         (&c_before, false),
         (&c_after_notify, false),
         (&c_after_suppress, true),
         (&c_same_tick, false),
     ] {
-        let mut spec = AttachThreadSpec::new(tid.clone(), PersistenceMode::Ephemeral);
+        let mut spec = AttachThreadSpec::new(tid.clone());
         spec.parent_thread_id = Some(root.clone());
         spec.suppress_parent_notify = Some(suppress);
         rt.attach_thread(spec).unwrap();
@@ -2614,12 +2118,9 @@ fn steer_during_waiting_agents_synthesizes_interrupted_by_steer_with_original_ca
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
     let child = ThreadId::new("root/child-1");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
-    let mut c_spec = AttachThreadSpec::new(child.clone(), PersistenceMode::Ephemeral);
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+    let mut c_spec = AttachThreadSpec::new(child.clone());
     c_spec.parent_thread_id = Some(root.clone());
     rt.attach_thread(c_spec).unwrap();
 
@@ -2811,12 +2312,9 @@ fn abort_during_waiting_agents_releases_waiter_without_dangling_ref_or_aborting_
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
     let child = ThreadId::new("root/child-1");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
-    let mut c_spec = AttachThreadSpec::new(child.clone(), PersistenceMode::Ephemeral);
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+    let mut c_spec = AttachThreadSpec::new(child.clone());
     c_spec.parent_thread_id = Some(root.clone());
     rt.attach_thread(c_spec).unwrap();
 
@@ -2954,7 +2452,7 @@ fn mixed_spawn_and_wait_batch_runs_strictly_in_order_and_fork_never_dangles_inco
 
     // Attach root with a pre-existing incomplete assistant tool group (c_done paired, c_dangling unpaired!)
     // so we prove Fork strips the entire incomplete group and keeps ONLY the earlier complete prefix!
-    let mut root_spec = AttachThreadSpec::new(root.clone(), PersistenceMode::Durable);
+    let mut root_spec = AttachThreadSpec::new(root.clone());
     root_spec.initial_entries = vec![
         TranscriptEntry {
             entry_id: agentkit_runtime_core::EntryId(1),
@@ -3015,10 +2513,9 @@ fn mixed_spawn_and_wait_batch_runs_strictly_in_order_and_fork_never_dangles_inco
             },
         },
     ];
-    root_spec.persisted_watermark = Some(agentkit_runtime_core::EntryId(3));
     rt.attach_thread(root_spec).unwrap();
 
-    let mut existing_spec = AttachThreadSpec::new(pre_child.clone(), PersistenceMode::Ephemeral);
+    let mut existing_spec = AttachThreadSpec::new(pre_child.clone());
     existing_spec.parent_thread_id = Some(root.clone());
     rt.attach_thread(existing_spec).unwrap();
 
@@ -3031,7 +2528,7 @@ fn mixed_spawn_and_wait_batch_runs_strictly_in_order_and_fork_never_dangles_inco
     .unwrap();
     let _ = rt.step(LogicalTime::from_millis(10)).unwrap();
 
-    // Root issues mixed batch [spawn_agent(durable, fork), wait_agents([pre_child])].
+    // Root issues mixed batch [spawn_agent(fork), wait_agents([pre_child])].
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p-root"),
         root.clone(),
@@ -3059,7 +2556,7 @@ fn mixed_spawn_and_wait_batch_runs_strictly_in_order_and_fork_never_dangles_inco
             ToolCall {
                 call_id: ToolCallId::new("c_sp"),
                 name: "spawn_agent".to_string(),
-                arguments: json!({"mode": "fork", "persistence_mode": "durable"}),
+                arguments: json!({"mode": "fork"}),
                 extra: BTreeMap::new(),
             },
             ToolCall {
@@ -3072,188 +2569,88 @@ fn mixed_spawn_and_wait_batch_runs_strictly_in_order_and_fork_never_dangles_inco
     ))
     .unwrap();
 
-    // Step: call 0 (spawn_agent) emits ForkThread; call 1 (wait_agents) MUST NOT start yet!
+    // Step: call 0 (spawn_agent) creates the Fork child synchronously in-core, then call 1
+    // (wait_agents) immediately runs in the SAME step and suspends root into WaitingAgents!
     let s2 = rt.step(LogicalTime::from_millis(30)).unwrap();
-    assert_eq!(
-        rt.inspect_thread(&root).unwrap().status,
-        ThreadStatus::Running,
-        "wait_agents must NOT execute before preceding spawn_agent completes"
+    assert_eq!(s2.new_threads.len(), 1);
+    let fork_child = s2.new_threads[0].thread_id.clone();
+    assert_eq!(s2.new_threads[0].parent_thread_id, Some(root.clone()));
+    assert_eq!(s2.new_threads[0].depth, 1);
+    assert!(
+        s2.events.iter().any(|e| matches!(
+            &e.payload,
+            RuntimeEventPayload::ThreadSpawned { child_thread_id, .. }
+                if child_thread_id == &fork_child
+        )),
+        "expected ThreadSpawned event for the fork child"
     );
-    let fork_op = s2
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::ForkThread(f) => Some(f.clone()),
-            _ => None,
-        })
-        .expect("expected ForkThread");
+
     // Fork seed MUST strip the incomplete group (entries 2 & 3) and keep ONLY EntryId(1)!
-    assert_eq!(fork_op.seed_entries.len(), 1);
-    assert_eq!(
-        fork_op.seed_entries[0].entry_id,
-        agentkit_runtime_core::EntryId(1)
-    );
-
-    // Once ForkThread completes -> call 1 (wait_agents) immediately runs and enters WaitingAgents!
-    rt.ingest_result(OperationResult::fork_thread_ok(
-        fork_op.runtime_incarnation,
-        fork_op.operation_id,
-        fork_op.thread_id,
-    ))
-    .unwrap();
-    let _s3 = rt.step(LogicalTime::from_millis(40)).unwrap();
-    assert_eq!(
-        rt.inspect_thread(&root).unwrap().status,
-        ThreadStatus::WaitingAgents
-    );
-}
-
-#[test]
-fn durable_spawn_approval_enforces_wal_barrier_and_create_stale_epoch_fences_runtime() {
-    let mut cfg = collab_config();
-    cfg.require_approval_for_spawn = true;
-    cfg.max_active_main_runs = 1;
-
-    let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
-    let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .unwrap();
-
-    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-        CommandId::new("p-root"),
-        root.clone(),
-        "spawn durable with approval",
-    )))
-    .unwrap();
-    let s1 = rt.step(LogicalTime::from_millis(10)).unwrap();
-    let m1 = s1
-        .operations
+    let child_deltas: Vec<&TranscriptEntry> = s2
+        .new_entries
         .iter()
-        .find_map(|op| match op {
-            Operation::RunModel(m) => Some(m.clone()),
+        .filter(|d| d.thread_id == fork_child)
+        .map(|d| &d.entry)
+        .collect();
+    assert_eq!(
+        child_deltas.len(),
+        1,
+        "fork seed must copy exactly the complete prefix [EntryId(1)]: {:?}",
+        s2.new_entries
+    );
+    assert_eq!(child_deltas[0].entry_id, agentkit_runtime_core::EntryId(1));
+    let child_view = rt.inspect_thread(&fork_child).unwrap();
+    assert_eq!(
+        s2.new_threads[0].forked_from,
+        Some((root.clone(), agentkit_runtime_core::EntryId(1))),
+        "fork child must record (parent_thread_id, fork_leaf_id = EntryId(1))"
+    );
+    assert_eq!(child_view.forked_from, s2.new_threads[0].forked_from);
+    assert_eq!(child_view.transcript.len(), 1);
+    let child_tool_uses: Vec<&str> = child_view
+        .transcript
+        .iter()
+        .filter_map(|e| match &e.kind {
+            TranscriptEntryKind::Message { message } => Some(&message.content),
             _ => None,
         })
-        .unwrap();
-    let p1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
+        .flatten()
+        .filter_map(|b| match b {
+            ContentBlock::ToolUse { call_id, .. } => Some(call_id.as_str()),
             _ => None,
         })
-        .unwrap();
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .unwrap();
+        .collect();
+    assert_eq!(
+        child_tool_uses,
+        Vec::<&str>::new(),
+        "forked child must not inherit any dangling ToolUse from the incomplete group"
+    );
 
-    rt.ingest_result(OperationResult::model_ok(
-        m1.runtime_incarnation,
-        m1.operation_id,
-        root.clone(),
-        m1.run_id,
-        m1.step_id,
-        m1.attempt,
-        false,
-        assistant_tool_calls(vec![ToolCall {
-            call_id: ToolCallId::new("c_sp_dur"),
-            name: "spawn_agent".to_string(),
-            arguments: json!({"mode": "fresh", "persistence_mode": "durable"}),
-            extra: BTreeMap::new(),
-        }]),
-    ))
-    .unwrap();
-
-    // WAL barrier: MUST emit PersistCommitBatch with ApprovalRequested BEFORE RequestApproval!
-    let s2 = rt.step(LogicalTime::from_millis(20)).unwrap();
+    // The spawn completed strictly before the wait: root is already WaitingAgents in the same
+    // step, the batch's ToolResult is not committed yet, and pre_child is untouched.
+    let root_view = rt.inspect_thread(&root).unwrap();
+    assert_eq!(
+        root_view.status,
+        ThreadStatus::WaitingAgents,
+        "wait_agents must run only after the preceding spawn_agent completed, inside the same step"
+    );
+    assert!(root_view.active_wait.is_some());
     assert!(
-        !s2.operations
-            .iter()
-            .any(|op| matches!(op, Operation::RequestApproval(_))),
-        "Durable spawn approval must NOT emit RequestApproval before WAL ack"
-    );
-    let p2 = s2
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("expected WAL PersistCommitBatch for ApprovalRequested");
-    rt.ingest_result(OperationResult::persist_ok(
-        p2.runtime_incarnation,
-        p2.operation_id,
-        p2.thread_id,
-        p2.batch.checkpoint_id,
-    ))
-    .unwrap();
-
-    let s3 = rt.step(LogicalTime::from_millis(30)).unwrap();
-    let req = s3
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::RequestApproval(r) => Some(r.clone()),
-            _ => None,
-        })
-        .expect("RequestApproval must emit after WAL ack");
-    assert_eq!(
-        rt.inspect_thread(&root).unwrap().status,
-        ThreadStatus::WaitingApproval
-    );
-
-    // Approve spawn -> emits CreateThread!
-    rt.ingest_command(RuntimeCommand::ResolveApproval(ResolveApprovalCommand {
-        command_id: CommandId::new("approve-dur"),
-        thread_id: root.clone(),
-        runtime_incarnation: req.runtime_incarnation,
-        operation_id: req.operation_id,
-        call_id: req.call_id,
-        args_hash: req.args_hash,
-        policy_version: req.policy_version,
-        decision: ApprovalDecision::Approve,
-        reason: None,
-    }))
-    .unwrap();
-    let s4 = rt.step(LogicalTime::from_millis(40)).unwrap();
-    let create_op = s4
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::CreateThread(c) => Some(c.clone()),
-            _ => None,
-        })
-        .expect("approved durable spawn must emit CreateThread");
-
-    // StaleOwnerEpoch on CreateThread MUST immediately fence the Runtime!
-    rt.ingest_result(OperationResult::create_thread_err(
-        create_op.runtime_incarnation,
-        create_op.operation_id,
-        create_op.thread_id,
-        OperationError::storage(StorageFailureKind::StaleOwnerEpoch, "epoch fenced"),
-    ))
-    .unwrap();
-    let s5 = rt.step(LogicalTime::from_millis(50)).unwrap();
-    assert!(rt.inspect_graph().owner_fenced);
-    assert!(
-        s5.events
-            .iter()
-            .any(|e| matches!(e.payload, RuntimeEventPayload::OwnerFenced { .. }))
+        !root_view.transcript.iter().any(|e| matches!(
+            &e.kind,
+            TranscriptEntryKind::Message { message }
+                if message.role == MessageRole::Tool
+                    && message.content.iter().any(|b| matches!(
+                        b,
+                        ContentBlock::ToolResult { call_id, .. } if call_id.as_str() == "c_sp"
+                    ))
+        )),
+        "batch ToolResults must not commit while wait_agents is still suspended"
     );
     assert_eq!(
-        rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
-            CommandId::new("p-after-fence"),
-            root,
-            "blocked",
-        )))
-        .unwrap_err(),
-        CoreError::OwnerFenced
+        rt.inspect_thread(&pre_child).unwrap().status,
+        ThreadStatus::Running,
+        "wait_agents suspension must never touch the awaited child"
     );
 }
 
@@ -3265,12 +2662,9 @@ fn followup_during_waiting_agents_does_not_interrupt_wait_and_continues_same_run
     let mut rt = Runtime::new(cfg, LogicalTime::from_millis(0)).unwrap();
     let root = ThreadId::new("root");
     let child = ThreadId::new("root/child-1");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .unwrap();
-    let mut c_spec = AttachThreadSpec::new(child.clone(), PersistenceMode::Ephemeral);
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+    let mut c_spec = AttachThreadSpec::new(child.clone());
     c_spec.parent_thread_id = Some(root.clone());
     rt.attach_thread(c_spec).unwrap();
 

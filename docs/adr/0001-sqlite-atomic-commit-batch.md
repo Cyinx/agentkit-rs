@@ -1,6 +1,8 @@
 ---
-status: accepted
+status: superseded by ADR-0004
 ---
+
+> Superseded by [ADR-0004](./0004-pure-loop-core-persistence-belongs-to-the-host.md): the `CommitBatch` persistence seam, the write-ahead barriers, and the bundled SQLite store were removed from this repository in `0.2` in favor of a pure Sans-I/O agent loop. Durable storage is now owned by the embedding `Host`.
 
 # SQLite (WAL) with Atomic CommitBatch as the First Durable Store
 

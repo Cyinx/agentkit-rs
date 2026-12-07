@@ -2,58 +2,58 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
 
+use crate::checkpoint::{CoreCheckpoint, SCHEMA_VERSION};
 use crate::collab::{
-    ActiveWait, BuiltInCollabKind, ChildNotice, CloseAgentArgs, OrphanCleanupPhase,
-    PendingCreateState, SPAWN_APPROVAL_POLICY_VERSION, SpawnAgentArgs, SpawnMode, WaitAgentsArgs,
-    WaitMode, WaitOutcomeStatus, WaitResult, WaitSource, WaitTargetSnapshot, effective_model_tools,
-    extract_final_assistant_text, extract_safe_fork_seed, is_wakeable_for_wait,
+    ActiveWait, BuiltInCollabKind, ChildNotice, CloseAgentArgs, SPAWN_APPROVAL_POLICY_VERSION,
+    SpawnAgentArgs, SpawnMode, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult, WaitSource,
+    WaitTargetSnapshot, effective_model_tools, extract_final_assistant_text,
+    extract_safe_fork_seed, is_wakeable_for_wait,
 };
 use crate::compaction::{
     CompactionReason, plan_compaction, project_model_messages as project_compacted_messages,
 };
 use crate::error::{
     CoreError, ModelFailureKind, OperationError, OperationErrorKind, SideEffectStatus,
-    StorageFailureKind,
 };
 use crate::ids::{
-    CheckpointId, CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId,
-    RuntimeIncarnation, StepId, ThreadId, ToolCallId,
+    CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId,
+    ThreadId, ToolCallId,
 };
 use crate::protocol::{
     AbortCommand, ApprovalRejectionAction, AuthorizeToolOperationResult, CancelOperation,
-    CloseThreadCommand, CommandAck, CompactCommand, CompactContextOperation,
-    CompactionOperationResult, ConvergeClosingThreadsCommand, CreateThreadOperation,
-    DeleteThreadOperation, FollowUpCommand, ForkThreadOperation, IgnoredResultReason,
-    LoadThreadOperation, LoadThreadOperationResult, ModelOperationResult, Operation, OperationKind,
-    OperationResult, OperationResultPayload, PersistCommitBatchOperation, PromptCommand,
+    CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand, CompactContextOperation,
+    CompactionOperationResult, FollowUpCommand, IgnoredResultReason, ModelOperationResult,
+    Operation, OperationKind, OperationResult, OperationResultPayload, PromptCommand,
     ResolveApprovalCommand, RunModelOperation, RunOutcome, RuntimeCommand, RuntimeEvent,
-    RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ToolOperationResult,
-    WaitCommand,
+    RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta,
+    ThreadHeader, ToolOperationResult, WaitCommand,
 };
-use crate::snapshot::{
-    ActiveCompactionSnapshot, ActiveRunSnapshot, ActiveWaitSnapshot, PendingCreateSnapshot,
-    QueuedUserInputSnapshot, RestorePolicy, RuntimeSnapshot, SCHEMA_VERSION, ThreadSnapshot,
-    WaitSourceSnapshot,
-};
-use crate::tool_batch::{
-    FrozenApprovalSpec, PendingCollabAction, QuiescentApprovalRecovery, ToolBatch,
-};
+use crate::tool_batch::{FrozenApprovalSpec, PendingCollabAction, ToolBatch};
 use crate::types::{
-    AttachThreadSpec, CanonicalMessage, ColdThreadSpec, CommitBatch, ContentBlock,
-    DEFAULT_APPROVAL_TIMEOUT_MS, DirtyCut, DurabilityClass, GraphView, MessageRole,
-    PendingApprovalView, PersistenceMode, RunPhase, RuntimeConfig, SystemPrompt, ThreadStatus,
-    ThreadSummary, ThreadView, TranscriptEntry, TranscriptEntryKind, validate_thread_id,
+    AttachThreadSpec, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, DurabilityClass,
+    GraphView, MessageRole, PendingApprovalView, RunPhase, RuntimeConfig, SystemPrompt,
+    ThreadStatus, ThreadSummary, ThreadView, TokenUsage, TranscriptEntry, TranscriptEntryKind,
+    validate_thread_id,
 };
 
 mod admission;
+mod advance;
 mod approval;
 mod close;
 mod collab;
+mod commands;
 mod compaction;
 mod deadlines;
-mod persist;
-mod restore;
+mod recover;
+mod settle;
+mod spawn;
+mod state;
 mod tools;
+
+use self::state::{
+    ActiveCompaction, ActiveRun, CollabActionProgress, QueuedUserInput, RunStepContext,
+    RunTimeoutState, ThreadState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssuedOpStatus {
@@ -125,346 +125,12 @@ struct CancelOpRequest<'a> {
     reason: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-struct RunStepContext<'a> {
-    thread_id: &'a ThreadId,
-    run_id: RunId,
-    step_id: StepId,
-    trigger_cmd: &'a CommandId,
-    now: LogicalTime,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunTimeoutState {
-    None,
-    Active { deadline: LogicalTime },
-    Paused { remaining_ms: u64 },
-}
-
-impl RunTimeoutState {
-    fn new_paused(run_timeout_ms: Option<u64>) -> Self {
-        match run_timeout_ms {
-            Some(ms) => Self::Paused { remaining_ms: ms },
-            None => Self::None,
-        }
-    }
-
-    fn active_deadline(self) -> Option<LogicalTime> {
-        match self {
-            Self::Active { deadline } => Some(deadline),
-            Self::None | Self::Paused { .. } => None,
-        }
-    }
-
-    fn pause(&mut self, now: LogicalTime) {
-        if let Self::Active { deadline } = *self {
-            let remaining_ms = deadline.as_millis().saturating_sub(now.as_millis());
-            *self = Self::Paused { remaining_ms };
-        }
-    }
-
-    fn remaining_ms_at(self, now: LogicalTime) -> Option<u64> {
-        match self {
-            Self::None => None,
-            Self::Paused { remaining_ms } => Some(remaining_ms),
-            Self::Active { deadline } => Some(deadline.as_millis().saturating_sub(now.as_millis())),
-        }
-    }
-
-    fn resume(&mut self, now: LogicalTime) {
-        if let Self::Paused { remaining_ms } = *self {
-            *self = Self::Active {
-                deadline: now.saturating_add_millis(remaining_ms),
-            };
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct InFlightPersist {
-    operation_id: OperationId,
-    checkpoint_id: CheckpointId,
-    primary_tid: ThreadId,
-    watermarks: Vec<(ThreadId, Option<EntryId>)>,
-    had_snapshot_dirty: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PersistRetryState {
-    failed_attempts: u32,
-    retry_at: Option<LogicalTime>,
-    affected_threads: BTreeSet<ThreadId>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CollabActionProgress {
-    ReAdvance { spawned_run: bool },
-    Suspended { released_slot: bool },
-}
-
-#[derive(Debug, Clone)]
-struct QueuedUserInput {
-    command_id: CommandId,
-    content: Vec<ContentBlock>,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveRun {
-    run_id: RunId,
-    step_id: StepId,
-    trigger_command_id: CommandId,
-    phase: RunPhase,
-    holds_slot: bool,
-    attempt: u32,
-    overflow_compactions: u32,
-    active_model_op_id: Option<OperationId>,
-    model_deadline: Option<LogicalTime>,
-    run_timeout: RunTimeoutState,
-    retry_at: Option<LogicalTime>,
-    needs_model_dispatch: bool,
-    tool_batch: Option<ToolBatch>,
-    pending_steers: VecDeque<QueuedUserInput>,
-    pending_follow_ups: VecDeque<QueuedUserInput>,
-}
-
-impl ActiveRun {
-    fn to_snapshot(&self, now: LogicalTime) -> ActiveRunSnapshot {
-        ActiveRunSnapshot {
-            run_id: self.run_id,
-            step_id: self.step_id,
-            trigger_command_id: self.trigger_command_id.clone(),
-            phase: self.phase,
-            attempt: self.attempt,
-            overflow_compactions: self.overflow_compactions,
-            has_in_flight_model: self.active_model_op_id.is_some(),
-            run_timeout_remaining_ms: self.run_timeout.remaining_ms_at(now),
-            tool_batch: self.tool_batch.as_ref().map(ToolBatch::to_snapshot),
-            pending_steers: self
-                .pending_steers
-                .iter()
-                .map(|q| QueuedUserInputSnapshot {
-                    command_id: q.command_id.clone(),
-                    content: q.content.clone(),
-                })
-                .collect(),
-            pending_follow_ups: self
-                .pending_follow_ups
-                .iter()
-                .map(|q| QueuedUserInputSnapshot {
-                    command_id: q.command_id.clone(),
-                    content: q.content.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ActiveCompaction {
-    operation_id: OperationId,
-    source_leaf_id: EntryId,
-    context_hash: String,
-    reason: CompactionReason,
-    first_kept_entry_id: Option<EntryId>,
-    pinned_system_prompt: Option<SystemPrompt>,
-    trigger_command_id: Option<CommandId>,
-    deadline: Option<LogicalTime>,
-    suspended_run: Option<ActiveRun>,
-    queued_prompts: VecDeque<PromptCommand>,
-    return_status_on_idle: ThreadStatus,
-}
-
-#[derive(Debug, Clone)]
-struct ThreadState {
-    thread_id: ThreadId,
-    parent_thread_id: Option<ThreadId>,
-    persistence_mode: PersistenceMode,
-    status: ThreadStatus,
-    system_prompt: Option<SystemPrompt>,
-    transcript: Vec<TranscriptEntry>,
-    leaf_id: Option<EntryId>,
-    persisted_watermark: Option<EntryId>,
-    loaded: bool,
-    active_load_op_id: Option<OperationId>,
-    pending_load_prompt: Option<PromptCommand>,
-    pending_create: Option<PendingCreateState>,
-    orphan_cleanup: Option<OrphanCleanupPhase>,
-    closing_deadline: Option<LogicalTime>,
-    create_failure_error: Option<OperationError>,
-    active_wait: Option<ActiveWait>,
-    pending_child_notices: VecDeque<ChildNotice>,
-    suppress_parent_notify: bool,
-    last_run_id: Option<RunId>,
-    last_run_outcome: Option<RunOutcome>,
-    active_run: Option<ActiveRun>,
-    active_compaction: Option<ActiveCompaction>,
-    queued_prompts: VecDeque<PromptCommand>,
-}
-
-impl ThreadState {
-    fn dirty_cut(&self) -> Option<DirtyCut> {
-        if self.persistence_mode != PersistenceMode::Durable
-            || !self.loaded
-            || matches!(
-                self.status,
-                ThreadStatus::PendingCreate | ThreadStatus::OrphanCleanupPending
-            )
-        {
-            return None;
-        }
-        if self.leaf_id == self.persisted_watermark {
-            return None;
-        }
-        let entries: Vec<TranscriptEntry> = match self.persisted_watermark {
-            None => self.transcript.clone(),
-            Some(wm) => self
-                .transcript
-                .iter()
-                .filter(|entry| entry.entry_id > wm)
-                .cloned()
-                .collect(),
-        };
-        if entries.is_empty() {
-            return None;
-        }
-        Some(DirtyCut {
-            thread_id: self.thread_id.clone(),
-            previous_watermark: self.persisted_watermark,
-            new_watermark: self.leaf_id,
-            leaf_id: self.leaf_id,
-            entries,
-        })
-    }
-
-    fn project_model_messages(&self) -> Vec<CanonicalMessage> {
-        project_compacted_messages(&self.transcript, self.system_prompt.as_ref())
-    }
-
-    fn has_pending_approval(&self) -> bool {
-        self.active_run
-            .as_ref()
-            .and_then(|r| r.tool_batch.as_ref())
-            .is_some_and(ToolBatch::has_pending_approval)
-    }
-
-    fn pending_approvals(
-        &self,
-        runtime_incarnation: RuntimeIncarnation,
-    ) -> Vec<PendingApprovalView> {
-        let Some(run) = &self.active_run else {
-            return Vec::new();
-        };
-        let Some(batch) = &run.tool_batch else {
-            return Vec::new();
-        };
-        batch.pending_approvals(
-            runtime_incarnation,
-            &self.thread_id,
-            run.run_id,
-            run.step_id,
-        )
-    }
-
-    fn to_view(&self, runtime_incarnation: RuntimeIncarnation) -> ThreadView {
-        ThreadView {
-            thread_id: self.thread_id.clone(),
-            parent_thread_id: self.parent_thread_id.clone(),
-            persistence_mode: self.persistence_mode,
-            status: self.status,
-            run_phase: if self.status == ThreadStatus::Running {
-                self.active_run.as_ref().map(|r| r.phase)
-            } else {
-                None
-            },
-            active_run_id: self.active_run.as_ref().map(|r| r.run_id),
-            active_step_id: self.active_run.as_ref().map(|r| r.step_id),
-            system_prompt: self.system_prompt.clone(),
-            leaf_id: self.leaf_id,
-            persisted_watermark: self.persisted_watermark,
-            entry_count: self.transcript.len(),
-            transcript: self.transcript.clone(),
-            loaded: self.loaded,
-            pending_approvals: self.pending_approvals(runtime_incarnation),
-            active_wait: self.active_wait.as_ref().map(ActiveWait::to_view),
-            pending_child_notices: self.pending_child_notices.iter().cloned().collect(),
-            last_run_outcome: self.last_run_outcome.clone(),
-        }
-    }
-
-    fn to_snapshot(&self, now: LogicalTime) -> ThreadSnapshot {
-        let active_wait = self.active_wait.as_ref().map(|w| ActiveWaitSnapshot {
-            source: match &w.source {
-                WaitSource::ToolCall {
-                    call_index,
-                    call_id,
-                    run_id,
-                    step_id,
-                    trigger_command_id,
-                } => WaitSourceSnapshot::ToolCall {
-                    call_index: *call_index,
-                    call_id: call_id.clone(),
-                    run_id: *run_id,
-                    step_id: *step_id,
-                    trigger_command_id: trigger_command_id.clone(),
-                },
-                WaitSource::Command { command_id } => WaitSourceSnapshot::Command {
-                    command_id: command_id.clone(),
-                },
-            },
-            targets: w.targets.clone(),
-            mode: w.mode,
-            deadline: w.deadline,
-        });
-        let active_compaction = self
-            .active_compaction
-            .as_ref()
-            .map(|c| ActiveCompactionSnapshot {
-                operation_id: c.operation_id,
-                source_leaf_id: c.source_leaf_id,
-                context_hash: c.context_hash.clone(),
-                reason: c.reason,
-                trigger_command_id: c.trigger_command_id.clone(),
-                suspended_run: c.suspended_run.as_ref().map(|r| r.to_snapshot(now)),
-                queued_prompts: c.queued_prompts.iter().cloned().collect(),
-                return_status_on_idle: c.return_status_on_idle,
-            });
-        let pending_create = self
-            .pending_create
-            .as_ref()
-            .map(|pc| PendingCreateSnapshot {
-                parent_thread_id: pc.parent_thread_id.clone(),
-                parent_run_id: pc.parent_run_id,
-                parent_step_id: pc.parent_step_id,
-                parent_call_id: pc.parent_call_id.clone(),
-                spawn_mode: pc.spawn_mode,
-                queued_prompt: pc.queued_prompt.clone(),
-            });
-
-        ThreadSnapshot {
-            thread_id: self.thread_id.clone(),
-            parent_thread_id: self.parent_thread_id.clone(),
-            persistence_mode: self.persistence_mode,
-            status: self.status,
-            system_prompt: self.system_prompt.clone(),
-            leaf_id: self.leaf_id,
-            persisted_watermark: self.persisted_watermark,
-            loaded: self.loaded,
-            suppress_parent_notify: self.suppress_parent_notify,
-            last_run_id: self.last_run_id,
-            last_run_outcome: self.last_run_outcome.clone(),
-            pending_child_notices: self.pending_child_notices.iter().cloned().collect(),
-            queued_prompts: self.queued_prompts.iter().cloned().collect(),
-            active_run: self.active_run.as_ref().map(|r| r.to_snapshot(now)),
-            active_wait,
-            active_compaction,
-            pending_create,
-            pending_load_prompt: self.pending_load_prompt.clone(),
-        }
-    }
-}
-
 /// Deterministic, single-writer Sans-I/O state machine governing thread lifecycles, runs,
 /// retries, and recovery without performing external I/O or invoking user callbacks.
+///
+/// The `Runtime` owns no persistence: every mutating [`Runtime::step`] returns its full delta
+/// in [`StepOutput`] (`new_threads`, `new_entries`, `events`, `operations`,
+/// `command_outcomes`), and the outer caller decides when and how to commit it.
 #[derive(Debug, Clone)]
 pub struct Runtime {
     config: RuntimeConfig,
@@ -473,19 +139,15 @@ pub struct Runtime {
     counters: IdCounters,
     known_thread_ids: BTreeSet<ThreadId>,
     threads: BTreeMap<ThreadId, ThreadState>,
-    disk_orphan_cleanups: BTreeMap<ThreadId, OrphanCleanupPhase>,
     issued_ops: BTreeMap<OperationId, IssuedOperationRecord>,
-    in_flight_persist: Option<InFlightPersist>,
-    persist_retry: Option<PersistRetryState>,
-    persist_exhausted_leaves: BTreeMap<ThreadId, Option<EntryId>>,
-    snapshot_dirty: bool,
-    snapshot_persist_exhausted: bool,
     main_slot_queue: VecDeque<ThreadId>,
     sub_slot_queue: VecDeque<ThreadId>,
     pending_commands: VecDeque<RuntimeCommand>,
     pending_results: VecDeque<OperationResult>,
     compaction_terminal_this_tick: BTreeMap<ThreadId, RunOutcome>,
-    owner_fenced: bool,
+    /// Set when durable state moved without leaving a trace in the step output (for example a
+    /// concurrency slot grant), so `state_changed` never under-reports.
+    unobserved_mutation: bool,
 }
 
 impl Runtime {
@@ -498,183 +160,86 @@ impl Runtime {
             counters: IdCounters::default(),
             known_thread_ids: BTreeSet::new(),
             threads: BTreeMap::new(),
-            disk_orphan_cleanups: BTreeMap::new(),
             issued_ops: BTreeMap::new(),
-            in_flight_persist: None,
-            persist_retry: None,
-            persist_exhausted_leaves: BTreeMap::new(),
-            snapshot_dirty: false,
-            snapshot_persist_exhausted: false,
             main_slot_queue: VecDeque::new(),
             sub_slot_queue: VecDeque::new(),
             pending_commands: VecDeque::new(),
             pending_results: VecDeque::new(),
             compaction_terminal_this_tick: BTreeMap::new(),
-            owner_fenced: false,
+            unobserved_mutation: false,
         })
     }
 
+    /// Registers a new root (or explicitly parented) `Thread` outside of `step()`. Root
+    /// `Thread`s never appear in [`StepOutput::new_threads`]; the caller builds their
+    /// [`ThreadHeader`] from the returned view and persists `spec.initial_entries` itself.
     pub fn attach_thread(&mut self, spec: AttachThreadSpec) -> Result<ThreadView, CoreError> {
-        if self.owner_fenced {
-            return Err(CoreError::OwnerFenced);
-        }
         validate_thread_id(&spec.thread_id)?;
         if self.known_thread_ids.contains(&spec.thread_id) {
             return Err(CoreError::DuplicateThreadId {
                 thread_id: spec.thread_id,
             });
         }
-        if let Some(parent) = &spec.parent_thread_id {
-            validate_thread_id(parent)?;
-            if parent == &spec.thread_id {
-                return Err(CoreError::InvalidThreadId {
-                    reason: "parent_thread_id must not equal thread_id".to_string(),
-                });
-            }
-            if !self.threads.contains_key(parent) {
-                return Err(CoreError::ThreadNotFound {
+        let (depth, parent_thread_id) = match spec.parent_thread_id {
+            Some(parent) => {
+                validate_thread_id(&parent)?;
+                if parent == spec.thread_id {
+                    return Err(CoreError::InvalidThreadId {
+                        reason: "parent_thread_id must not equal thread_id".to_string(),
+                    });
+                }
+                let parent_thread = self.threads.get(&parent).ok_or(CoreError::ThreadNotFound {
                     thread_id: parent.clone(),
-                });
+                })?;
+                (parent_thread.depth.saturating_add(1), Some(parent))
             }
-        }
+            None => (0, None),
+        };
 
         let system_prompt = spec
             .system_prompt
             .or_else(|| self.config.default_system_prompt.clone());
-        let leaf_id = spec.initial_entries.last().map(|e| e.entry_id);
-        if let Some(last_entry) = leaf_id
-            && self.counters.next_entry_id <= last_entry.0
+        if let Some(last_entry) = spec.initial_entries.last()
+            && self.counters.next_entry_id <= last_entry.entry_id.0
         {
-            self.counters.next_entry_id = last_entry.0 + 1;
-        }
-        if let Some(wm) = spec.persisted_watermark
-            && self.counters.next_entry_id <= wm.0
-        {
-            self.counters.next_entry_id = wm.0 + 1;
+            self.counters.next_entry_id = last_entry.entry_id.0 + 1;
         }
 
-        let state = ThreadState {
-            thread_id: spec.thread_id.clone(),
-            parent_thread_id: spec.parent_thread_id,
-            persistence_mode: spec.persistence_mode,
-            status: ThreadStatus::Idle,
+        let state = ThreadState::new(
+            spec.thread_id.clone(),
+            parent_thread_id,
+            None,
+            depth,
+            self.last_logical_time,
             system_prompt,
-            transcript: spec.initial_entries,
-            leaf_id,
-            persisted_watermark: spec.persisted_watermark,
-            loaded: true,
-            active_load_op_id: None,
-            pending_load_prompt: None,
-            pending_create: None,
-            orphan_cleanup: None,
-            closing_deadline: None,
-            create_failure_error: None,
-            active_wait: None,
-            pending_child_notices: VecDeque::new(),
-            suppress_parent_notify: spec
-                .suppress_parent_notify
+            spec.initial_entries,
+            spec.suppress_parent_notify
                 .unwrap_or(self.config.suppress_parent_notify),
-            last_run_id: None,
-            last_run_outcome: None,
-            active_run: None,
-            active_compaction: None,
-            queued_prompts: VecDeque::new(),
-        };
+        );
         let view = state.to_view(self.runtime_incarnation);
-        self.known_thread_ids.insert(spec.thread_id.clone());
-        self.threads.insert(spec.thread_id, state);
-        Ok(view)
-    }
-
-    pub fn register_cold_thread(&mut self, spec: ColdThreadSpec) -> Result<ThreadView, CoreError> {
-        if self.owner_fenced {
-            return Err(CoreError::OwnerFenced);
-        }
-        validate_thread_id(&spec.thread_id)?;
-        if self.known_thread_ids.contains(&spec.thread_id) {
-            return Err(CoreError::DuplicateThreadId {
-                thread_id: spec.thread_id,
-            });
-        }
-        if let Some(parent) = &spec.parent_thread_id {
-            validate_thread_id(parent)?;
-            if parent == &spec.thread_id {
-                return Err(CoreError::InvalidThreadId {
-                    reason: "parent_thread_id must not equal thread_id".to_string(),
-                });
-            }
-            if !self.threads.contains_key(parent) {
-                return Err(CoreError::ThreadNotFound {
-                    thread_id: parent.clone(),
-                });
-            }
-        }
-
-        if let Some(leaf) = spec.leaf_id
-            && self.counters.next_entry_id <= leaf.0
-        {
-            self.counters.next_entry_id = leaf.0 + 1;
-        }
-        if let Some(wm) = spec.persisted_watermark
-            && self.counters.next_entry_id <= wm.0
-        {
-            self.counters.next_entry_id = wm.0 + 1;
-        }
-
-        let state = ThreadState {
-            thread_id: spec.thread_id.clone(),
-            parent_thread_id: spec.parent_thread_id,
-            persistence_mode: PersistenceMode::Durable,
-            status: ThreadStatus::Idle,
-            system_prompt: self.config.default_system_prompt.clone(),
-            transcript: Vec::new(),
-            leaf_id: spec.leaf_id,
-            persisted_watermark: spec.persisted_watermark,
-            loaded: false,
-            active_load_op_id: None,
-            pending_load_prompt: None,
-            pending_create: None,
-            orphan_cleanup: None,
-            closing_deadline: None,
-            create_failure_error: None,
-            active_wait: None,
-            pending_child_notices: VecDeque::new(),
-            suppress_parent_notify: self.config.suppress_parent_notify,
-            last_run_id: None,
-            last_run_outcome: None,
-            active_run: None,
-            active_compaction: None,
-            queued_prompts: VecDeque::new(),
-        };
-        let view = state.to_view(self.runtime_incarnation);
-        self.known_thread_ids.insert(spec.thread_id.clone());
-        self.threads.insert(spec.thread_id, state);
+        self.known_thread_ids.insert(spec.thread_id);
+        self.threads.insert(view.thread_id.clone(), state);
         Ok(view)
     }
 
     /// Validates protocol and state admission, then buffers the command without advancing state.
+    ///
+    /// An `Err` here is an eager rejection: the command was never buffered. Commands that are
+    /// accepted are re-validated when `step()` evaluates them and always produce exactly one
+    /// [`CommandOutcome`] there, even when an earlier same-step command or deadline preempted
+    /// them.
     pub fn ingest_command(&mut self, command: RuntimeCommand) -> Result<CommandAck, CoreError> {
-        if self.owner_fenced {
-            return Err(CoreError::OwnerFenced);
-        }
-
-        let ack_thread_id = match command.thread_id() {
-            Some(thread_id) => {
-                let thread =
-                    self.threads
-                        .get(thread_id)
-                        .ok_or_else(|| CoreError::ThreadNotFound {
-                            thread_id: thread_id.clone(),
-                        })?;
-                self.validate_command_admission(thread, &command)?;
-                thread_id.clone()
-            }
-            None => ThreadId::new("runtime"),
-        };
-
+        let thread_id = command.thread_id().clone();
+        let thread = self
+            .threads
+            .get(&thread_id)
+            .ok_or_else(|| CoreError::ThreadNotFound {
+                thread_id: thread_id.clone(),
+            })?;
+        self.validate_command_admission(thread, &command)?;
         let ack = CommandAck {
             command_id: command.command_id().clone(),
-            thread_id: ack_thread_id,
+            thread_id,
         };
         self.pending_commands.push_back(command);
         Ok(ack)
@@ -785,13 +350,18 @@ impl Runtime {
         Ok(())
     }
 
-    /// Sole deterministic state-machine step entry executing the canonical 6 phases:
+    /// Sole deterministic state-machine step entry executing the canonical 5 phases:
     /// 1. Monotonic `LogicalTime` validation (`now >= last_logical_time`)
     /// 2. Deadline expiration (`now == deadline` is due)
     /// 3. Same-tick `ToolResult` settlement (prioritized over same-tick `Abort`)
     /// 4. Priority commands (`Abort` / `CloseThread` / `ResolveApproval`) + remaining results & commands
-    /// 5. Deterministic per-thread progression & `Operation` emission
-    /// 6. Coalesced `PersistCommitBatch` assembly & earliest `next_wakeup` computation
+    /// 5. Deterministic per-thread progression & `Operation` emission, then earliest `next_wakeup`
+    ///
+    /// On failure nothing changes. On success every buffered command has exactly one
+    /// [`CommandOutcome`], every appended transcript entry appears in
+    /// [`StepOutput::new_entries`], and `state_changed` is `true` whenever any durable field
+    /// other than the logical clock moved: a tick that only advances time and ignores stale
+    /// receipts reports `false`.
     pub fn step(&mut self, logical_time: LogicalTime) -> Result<StepOutput, CoreError> {
         // Phase 1: Monotonic time validation with zero state change on failure.
         if logical_time < self.last_logical_time {
@@ -800,8 +370,11 @@ impl Runtime {
                 provided: logical_time,
             });
         }
+        #[cfg(debug_assertions)]
+        let checkpoint_before = self.checkpoint();
         self.last_logical_time = logical_time;
         self.compaction_terminal_this_tick.clear();
+        self.unobserved_mutation = false;
 
         let mut output = StepOutput::default();
 
@@ -823,18 +396,16 @@ impl Runtime {
         }
 
         // Phase 4: Apply Abort/CloseThread first, then ResolveApproval, then non-model results
-        // (AuthorizeTool / PersistCommitBatch), then mid-run Steer/FollowUp commands (so same-tick
+        // (AuthorizeTool / Compaction), then mid-run Steer/FollowUp commands (so same-tick
         // Steer/FollowUp is queued before ModelResult decides whether to settle or dispatch tools),
-        // then ModelResult, then remaining commands (Prompt / SetSystemPrompt / Compact).
+        // then ModelResult, then remaining commands (Prompt / SetSystemPrompt / Compact / Wait).
         let mut abort_close_commands = Vec::new();
         let mut resolve_approval_commands = Vec::new();
         let mut mid_run_commands = Vec::new();
         let mut normal_commands = Vec::new();
         for cmd in buffered_commands {
             match cmd {
-                RuntimeCommand::Abort(_)
-                | RuntimeCommand::CloseThread(_)
-                | RuntimeCommand::ConvergeClosingThreads(_) => {
+                RuntimeCommand::Abort(_) | RuntimeCommand::CloseThread(_) => {
                     abort_close_commands.push(cmd);
                 }
                 RuntimeCommand::ResolveApproval(_) => {
@@ -866,25 +437,24 @@ impl Runtime {
         for res in non_model_results {
             self.apply_operation_result(res, logical_time, &mut output);
         }
-        if !self.owner_fenced {
-            for cmd in mid_run_commands {
-                self.apply_command(cmd, logical_time, &mut output);
-            }
+        for cmd in mid_run_commands {
+            self.apply_command(cmd, logical_time, &mut output);
         }
         for res in model_results {
             self.apply_operation_result(res, logical_time, &mut output);
         }
-        if !self.owner_fenced {
-            for cmd in normal_commands {
-                self.apply_command(cmd, logical_time, &mut output);
-            }
+        for cmd in normal_commands {
+            self.apply_command(cmd, logical_time, &mut output);
         }
 
-        // Phase 5: Grant available concurrency slots (FIFO) and advance threads deterministically.
+        // Phase 5: Grant available concurrency slots (FIFO), advance threads deterministically,
+        // then compute the earliest pending wakeup.
         self.phase_advance_threads(logical_time, &mut output);
+        self.phase_compute_wakeup(&mut output);
 
-        // Phase 6: Assemble coalesced PersistCommitBatch and compute earliest next_wakeup.
-        self.phase_assemble_persist_and_wakeup(&mut output);
+        output.state_changed = self.step_changed_durable_state(&output);
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_unreported_mutation(&checkpoint_before, &output);
 
         Ok(output)
     }
@@ -903,67 +473,6 @@ impl Runtime {
             approvals.extend(thread.pending_approvals(self.runtime_incarnation));
         }
         approvals
-    }
-
-    /// Read-only projection of all Durable threads' currently uncommitted `DirtyCut`s,
-    /// reusing the exact same cut calculation used by `PersistCommitBatch` assembly.
-    pub fn uncommitted_dirty_cuts(&self) -> Vec<DirtyCut> {
-        self.threads
-            .values()
-            .filter_map(ThreadState::dirty_cut)
-            .collect()
-    }
-
-    /// Returns `true` when `Runtime` has unexhausted Durable transcript cuts, unpersisted Durable
-    /// snapshot changes, or an in-flight `PersistCommitBatch` still needing completion.
-    pub fn has_pending_persist(&self) -> bool {
-        if self.owner_fenced {
-            return false;
-        }
-        if self.in_flight_persist.is_some() {
-            return true;
-        }
-        let wants_snapshot = self.snapshot_dirty
-            && (self.has_durable_threads() || !self.disk_orphan_cleanups.is_empty());
-        if wants_snapshot {
-            return true;
-        }
-        self.uncommitted_dirty_cuts()
-            .iter()
-            .any(|cut| self.persist_exhausted_leaves.get(&cut.thread_id) != Some(&cut.leaf_id))
-    }
-
-    /// Returns `true` when ANY Durable `DirtyCut`, snapshot state update, exhausted snapshot
-    /// persist, or in-flight `PersistCommitBatch` has not yet been acknowledged committed.
-    pub fn has_uncommitted_durable_state(&self) -> bool {
-        !self.uncommitted_dirty_cuts().is_empty()
-            || self.in_flight_persist.is_some()
-            || self.snapshot_dirty
-            || self.snapshot_persist_exhausted
-    }
-
-    fn has_durable_threads(&self) -> bool {
-        self.threads
-            .values()
-            .any(|t| t.persistence_mode == PersistenceMode::Durable)
-    }
-
-    fn mark_durable_snapshot_dirty(&mut self) {
-        if self.has_durable_threads() || !self.disk_orphan_cleanups.is_empty() {
-            self.snapshot_dirty = true;
-            self.snapshot_persist_exhausted = false;
-        }
-    }
-
-    fn mark_thread_snapshot_dirty(&mut self, tid: &ThreadId) {
-        if self
-            .threads
-            .get(tid)
-            .is_some_and(|t| t.persistence_mode == PersistenceMode::Durable)
-        {
-            self.snapshot_dirty = true;
-            self.snapshot_persist_exhausted = false;
-        }
     }
 
     pub fn inspect_graph(&self) -> GraphView {
@@ -994,12 +503,12 @@ impl Runtime {
             summaries.push(ThreadSummary {
                 thread_id: thread.thread_id.clone(),
                 parent_thread_id: thread.parent_thread_id.clone(),
+                forked_from: thread.forked_from.clone(),
+                depth: thread.depth,
                 child_thread_ids: children_map.remove(&thread.thread_id).unwrap_or_default(),
-                persistence_mode: thread.persistence_mode,
                 status: thread.status,
                 active_run_id: thread.active_run.as_ref().map(|r| r.run_id),
                 leaf_id: thread.leaf_id,
-                persisted_watermark: thread.persisted_watermark,
                 system_prompt_version: thread.system_prompt.as_ref().map(|s| s.version),
             });
         }
@@ -1008,26 +517,98 @@ impl Runtime {
             session_id: self.config.session_id.clone(),
             runtime_incarnation: self.runtime_incarnation,
             last_logical_time: self.last_logical_time,
-            owner_fenced: self.owner_fenced,
             threads: summaries,
             active_main_runs,
             active_sub_runs,
         }
     }
 
-    pub fn snapshot(&self) -> RuntimeSnapshot {
-        let now = self.last_logical_time;
-        RuntimeSnapshot {
+    /// `O(1)`-in-transcript-length checkpoint of every durable `Runtime` field. Transcript
+    /// bodies are omitted; each [`crate::checkpoint::ThreadCheckpoint`] records the active
+    /// window bounds instead.
+    pub fn checkpoint(&self) -> CoreCheckpoint {
+        CoreCheckpoint {
             schema_version: SCHEMA_VERSION,
             session_id: self.config.session_id.clone(),
             runtime_incarnation: self.runtime_incarnation,
             last_logical_time: self.last_logical_time,
             counters: self.counters.clone(),
             known_thread_ids: self.known_thread_ids.clone(),
-            threads: self.threads.values().map(|t| t.to_snapshot(now)).collect(),
-            owner_fenced: self.owner_fenced,
-            pending_orphan_deletions: self.disk_orphan_cleanups.keys().cloned().collect(),
+            main_slot_queue: self.main_slot_queue.iter().cloned().collect(),
+            sub_slot_queue: self.sub_slot_queue.iter().cloned().collect(),
+            threads: self
+                .threads
+                .values()
+                .map(ThreadState::to_checkpoint)
+                .collect(),
         }
+    }
+
+    /// Derives `state_changed` so that it never under-reports: an admitted command, a new
+    /// thread or entry, any operation, any non-`Diagnostic` event, or an unobserved mutation
+    /// (for example a slot grant) all count. The logical clock is excluded on purpose, so a
+    /// pure no-op tick can report `false`.
+    fn step_changed_durable_state(&self, output: &StepOutput) -> bool {
+        self.unobserved_mutation
+            || output
+                .command_outcomes
+                .iter()
+                .any(|o| matches!(o, CommandOutcome::Admitted { .. }))
+            || !output.new_threads.is_empty()
+            || !output.new_entries.is_empty()
+            || !output.operations.is_empty()
+            || output
+                .events
+                .iter()
+                .any(|ev| ev.durability != DurabilityClass::Diagnostic)
+    }
+
+    /// Debug-only guard against the most expensive class of bug in this design: a durable
+    /// mutation that no step output reveals, which would make the caller skip its commit.
+    #[cfg(debug_assertions)]
+    fn debug_assert_no_unreported_mutation(&self, before: &CoreCheckpoint, output: &StepOutput) {
+        if output.state_changed {
+            return;
+        }
+        let after = self.checkpoint();
+        let mut differences = Vec::new();
+        if before.counters != after.counters {
+            differences.push(format!(
+                "counters {:?} -> {:?}",
+                before.counters, after.counters
+            ));
+        }
+        if before.known_thread_ids != after.known_thread_ids {
+            differences.push("known_thread_ids".to_string());
+        }
+        if before.main_slot_queue != after.main_slot_queue {
+            differences.push(format!(
+                "main_slot_queue {:?} -> {:?}",
+                before.main_slot_queue, after.main_slot_queue
+            ));
+        }
+        if before.sub_slot_queue != after.sub_slot_queue {
+            differences.push(format!(
+                "sub_slot_queue {:?} -> {:?}",
+                before.sub_slot_queue, after.sub_slot_queue
+            ));
+        }
+        for new_thread in &after.threads {
+            let old_thread = before
+                .threads
+                .iter()
+                .find(|t| t.thread_id == new_thread.thread_id);
+            if old_thread != Some(new_thread) {
+                differences.push(format!(
+                    "thread {}: {old_thread:?} -> {new_thread:?}",
+                    new_thread.thread_id
+                ));
+            }
+        }
+        debug_assert!(
+            differences.is_empty(),
+            "step() mutated durable Runtime state but reported state_changed == false: {differences:#?}"
+        );
     }
 
     fn record_issued_op(&mut self, operation_id: OperationId, record: IssuedOperationRecord) {
@@ -1078,6 +659,27 @@ impl Runtime {
         );
     }
 
+    fn durable_event(
+        &self,
+        thread_id: ThreadId,
+        command_id: Option<CommandId>,
+        run_id: Option<RunId>,
+        step_id: Option<StepId>,
+        now: LogicalTime,
+        payload: RuntimeEventPayload,
+    ) -> RuntimeEvent {
+        RuntimeEvent {
+            runtime_incarnation: self.runtime_incarnation,
+            logical_time: now,
+            durability: DurabilityClass::Durable,
+            thread_id,
+            command_id,
+            run_id,
+            step_id,
+            payload,
+        }
+    }
+
     fn emit_ignored_result(
         &self,
         result: &OperationResult,
@@ -1100,6 +702,64 @@ impl Runtime {
                 reason,
             },
         });
+    }
+
+    /// Allocates the next `EntryId`, links it to the thread's current leaf, appends it to the
+    /// in-memory active window, advances `leaf_id`, and records it in `output.new_entries`.
+    /// This is the only way the `Runtime` appends a freshly allocated transcript entry.
+    fn append_entry(
+        &mut self,
+        thread_id: &ThreadId,
+        run_id: Option<RunId>,
+        step_id: Option<StepId>,
+        kind: TranscriptEntryKind,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) -> Option<EntryId> {
+        let entry_id = self.counters.alloc_entry_id();
+        let thread = self.threads.get_mut(thread_id)?;
+        let entry = TranscriptEntry {
+            entry_id,
+            parent_entry_id: thread.leaf_id,
+            logical_time: now,
+            run_id,
+            step_id,
+            kind,
+        };
+        thread.transcript.push(entry.clone());
+        thread.leaf_id = Some(entry_id);
+        output.new_entries.push(ThreadEntryDelta {
+            thread_id: thread_id.clone(),
+            entry,
+        });
+        Some(entry_id)
+    }
+
+    /// Starts a run for `cmd`, or — when the thread no longer accepts a new run — settles the
+    /// prompt with an explicit terminal event so an admitted prompt is never dropped silently.
+    fn start_or_settle_prompt(
+        &mut self,
+        cmd: PromptCommand,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) {
+        let command_id = cmd.command_id.clone();
+        let thread_id = cmd.thread_id.clone();
+        if let Err(error) = self.start_prompt_run(cmd, now, output) {
+            output.events.push(self.durable_event(
+                thread_id,
+                Some(command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::RunSettled {
+                    outcome: RunOutcome::Aborted {
+                        reason: Some(format!("prompt could not start: {error}")),
+                        side_effect_status: SideEffectStatus::None,
+                    },
+                },
+            ));
+        }
     }
 }
 

@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, ContentBlock, DurabilityClass,
     FollowUpCommand, IgnoredResultReason, LogicalTime, MessageRole, ModelResponse, Operation,
-    OperationError, OperationKind, OperationResult, PersistenceMode, PromptCommand, RunId,
-    RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId,
-    SideEffectStatus, SteerCommand, StepId, ThreadId, ThreadStatus, ToolAuthorizationDecision,
-    ToolAuthorizationMode, ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind,
-    ToolSpec, TranscriptEntryKind, jcs_sha256_value_hex,
+    OperationError, OperationKind, OperationResult, PromptCommand, RunId, RunOutcome, RunPhase,
+    Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId, SideEffectStatus,
+    SteerCommand, StepId, ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationMode,
+    ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntryKind,
+    jcs_sha256_value_hex,
 };
 use serde_json::{Value, json};
 
@@ -69,11 +69,8 @@ fn authorize_tool_allow_with_rewrite_passes_canonical_args_to_run_tool_and_settl
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("cmd-1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -266,11 +263,8 @@ fn authorize_tool_deny_and_tampered_args_hash_never_emit_run_tool_and_pair_none_
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     // Case 1: Policy/Hook Deny never emits RunTool and returns 1 paired side_effect_status=None result.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -434,11 +428,8 @@ fn skip_in_tests_mode_bypasses_authorize_tool_and_emits_run_tool_with_canonical_
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -537,11 +528,8 @@ fn sequential_batch_runs_strictly_in_call_order_even_when_mixed_with_shared_tool
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -744,11 +732,8 @@ fn shared_batch_authorizes_and_completes_concurrently_out_of_order_with_call_ind
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -956,11 +941,8 @@ fn unknown_tool_malformed_args_duplicate_call_id_auth_error_and_tool_panic_never
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1191,11 +1173,8 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let cmd1 = CommandId::new("prompt-1");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1423,11 +1402,8 @@ fn run_interrupting_tool_error_or_deny_flows_back_to_model_instead_of_waiting_in
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1557,11 +1533,8 @@ fn same_tick_tool_result_and_abort_preserves_known_result_and_honestly_classifie
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     // Part A: Shared batch with 3 calls:
     //   c0: RunTool in flight -> completes on SAME tick as Abort!
@@ -1877,11 +1850,8 @@ fn run_timeout_mid_tool_batch_cancels_active_ops_and_commits_honest_paired_resul
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(1_000)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p-to"),
@@ -1984,11 +1954,8 @@ fn shared_batch_duplicate_call_id_and_all_invalid_batch_and_tool_protocol_errors
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     // 1. All-invalid batch ([unknown, malformed]) settles immediately in 1 step and dispatches next RunModel!
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(

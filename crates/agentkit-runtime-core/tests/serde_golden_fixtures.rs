@@ -1,30 +1,29 @@
 use std::collections::BTreeMap;
 
-use agentkit_runtime_core::snapshot::{
-    ActiveCompactionSnapshot, ActiveRunSnapshot, ActiveWaitSnapshot, BatchExecutionModeSnapshot,
-    FrozenApprovalSnapshot, PendingCreateSnapshot, QueuedUserInputSnapshot, ToolBatchSnapshot,
-    ToolCallItemSnapshot, ToolCallItemStateSnapshot, WaitSourceSnapshot,
+use agentkit_runtime_core::checkpoint::{
+    ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint,
+    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, QueuedUserInputCheckpoint,
+    ToolBatchCheckpoint, ToolCallItemCheckpoint, ToolCallItemStateCheckpoint, WaitSourceCheckpoint,
 };
 use agentkit_runtime_core::{
     AbortCommand, ApprovalRejectionAction, ApprovalResolutionOutcome, AttachThreadSpec,
-    AuthorizeToolOperationResult, BlobRef, CanonicalMessage, CheckpointId, ChildNotice,
-    CloseAgentArgs, ColdThreadSpec, CommandAck, CommandId, CompactionOperationResult,
-    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreError,
-    CreateThreadOperationResult, DeleteThreadOperationResult, DurabilityClass, EntryId,
-    ForkThreadOperationResult, GraphView, IdCounters, IgnoredResultReason,
-    LoadThreadOperationResult, LoadedThreadPayload, LogicalTime, MessageRole, ModelFailureKind,
-    ModelOperationResult, ModelResponse, ModelRetryPolicy, Operation, OperationError,
-    OperationErrorKind, OperationId, OperationKind, OperationResult, PendingApprovalView,
-    PersistenceMode, PromptCommand, ResolveApprovalCommand, RestorePolicy, RunId, RunOutcome,
-    RunPhase, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeEventPayload, RuntimeIncarnation,
-    RuntimeSnapshot, SCHEMA_VERSION, SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode,
-    StepId, StepOutput, StorageFailureKind, SystemPrompt, ThreadId, ThreadSnapshot, ThreadStatus,
-    ThreadSummary, ThreadView, TokenUsage, ToolAuthorizationDecision, ToolAuthorizationMode,
+    AuthorizeToolOperationResult, BlobRef, CancelOperation, CanonicalMessage, ChildNotice,
+    CloseAgentArgs, CommandAck, CommandId, CommandOutcome, CompactionOperationResult,
+    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreCheckpoint, CoreError,
+    DurabilityClass, EntryId, GraphView, IdCounters, IgnoredResultReason, LogicalTime, MessageRole,
+    ModelFailureKind, ModelOperationResult, ModelResponse, ModelRetryPolicy, Operation,
+    OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
+    PendingApprovalView, PromptCommand, RequestApprovalOperation, ResolveApprovalCommand,
+    RestorePolicy, RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand,
+    RuntimeConfig, RuntimeEvent, RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION,
+    SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt,
+    ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary,
+    ThreadView, TokenUsage, ToolAuthorizationDecision, ToolAuthorizationMode,
     ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry,
     TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult,
     WaitTargetSnapshot, WaitView, jcs_canonicalize,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const COMMANDS_GOLDEN: &str = include_str!("fixtures/commands.json");
@@ -86,7 +85,7 @@ fn golden_commands_roundtrip_and_uniform_snake_case() {
     let expected_json: Value = serde_json::from_str(COMMANDS_GOLDEN).expect("valid fixture");
     let commands: Vec<RuntimeCommand> =
         serde_json::from_str(COMMANDS_GOLDEN).expect("deserialize RuntimeCommand golden");
-    assert_eq!(commands.len(), 10);
+    assert_eq!(commands.len(), 9);
 
     let reserialized = serde_json::to_value(&commands).expect("reserialize commands");
     assert_eq!(reserialized, expected_json);
@@ -107,7 +106,7 @@ fn golden_operations_roundtrip_and_uniform_snake_case() {
     let expected_json: Value = serde_json::from_str(OPERATIONS_GOLDEN).expect("valid fixture");
     let operations: Vec<Operation> =
         serde_json::from_str(OPERATIONS_GOLDEN).expect("deserialize Operation golden");
-    assert_eq!(operations.len(), 11);
+    assert_eq!(operations.len(), 6);
 
     let reserialized = serde_json::to_value(&operations).expect("reserialize operations");
     assert_eq!(reserialized, expected_json);
@@ -120,7 +119,7 @@ fn golden_operation_results_roundtrip_and_snake_case_ok_err_envelope() {
         serde_json::from_str(OPERATION_RESULTS_GOLDEN).expect("valid fixture");
     let results: Vec<OperationResult> =
         serde_json::from_str(OPERATION_RESULTS_GOLDEN).expect("deserialize OperationResult golden");
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 4);
 
     let reserialized = serde_json::to_value(&results).expect("reserialize operation results");
     assert_eq!(reserialized, expected_json);
@@ -228,7 +227,7 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
 
     assert_eq!(parsed.events.len(), 10);
     assert_eq!(parsed.run_outcomes.len(), 5);
-    assert_eq!(parsed.core_errors.len(), 30);
+    assert_eq!(parsed.core_errors.len(), 29);
 
     // Every CoreError variant's serialized JSON `"code"` MUST match `CoreError::code()` 1-to-1.
     for err in &parsed.core_errors {
@@ -257,8 +256,7 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
     let cfg_missing: RuntimeConfig = serde_json::from_value(json!({
         "session_id": "s1",
         "max_active_main_runs": 4,
-        "max_active_sub_runs": 2,
-        "max_persist_retries": 3
+        "max_active_sub_runs": 2
     }))
     .expect("missing optional/default fields succeed");
     assert_eq!(cfg_missing.default_system_prompt, None);
@@ -277,8 +275,7 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
         "run_timeout_ms": null,
         "model_timeout_ms": null,
         "max_active_main_runs": 4,
-        "max_active_sub_runs": 2,
-        "max_persist_retries": 3
+        "max_active_sub_runs": 2
     }))
     .expect("explicit null for Option<T> deserializes as None");
     assert_eq!(cfg_null_opt, cfg_missing);
@@ -293,8 +290,7 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
         "run_timeout_ms": 0,
         "model_timeout_ms": 0,
         "max_active_main_runs": 4,
-        "max_active_sub_runs": 2,
-        "max_persist_retries": 3
+        "max_active_sub_runs": 2
     }))
     .expect("explicit 0 deserializes as Some(0)");
     assert_eq!(cfg_zero_opt.run_timeout_ms, Some(0));
@@ -332,8 +328,7 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
         let mut obj = json!({
             "session_id": "s1",
             "max_active_main_runs": 4,
-            "max_active_sub_runs": 2,
-            "max_persist_retries": 3
+            "max_active_sub_runs": 2
         });
         obj[null_field] = Value::Null;
         assert!(
@@ -450,19 +445,14 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
 #[test]
 fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case() {
     let enum_samples = json!({
-        "persistence_modes": [PersistenceMode::Durable, PersistenceMode::Ephemeral],
         "tool_authorization_modes": [ToolAuthorizationMode::Always, ToolAuthorizationMode::SkipInTests],
         "thread_statuses": [
-            ThreadStatus::PendingCreate,
-            ThreadStatus::Loading,
             ThreadStatus::Idle,
             ThreadStatus::Running,
             ThreadStatus::WaitingApproval,
             ThreadStatus::WaitingAgents,
             ThreadStatus::WaitingInput,
             ThreadStatus::Compacting,
-            ThreadStatus::Closing,
-            ThreadStatus::OrphanCleanupPending,
             ThreadStatus::Closed,
             ThreadStatus::Errored,
         ],
@@ -470,7 +460,6 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             RunPhase::AwaitModel,
             RunPhase::AwaitAuthorize,
             RunPhase::AwaitTools,
-            RunPhase::AwaitingWal,
             RunPhase::AwaitingSlot,
             RunPhase::RetryWait,
         ],
@@ -518,33 +507,17 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             ToolFailureKind::MalformedArguments,
             ToolFailureKind::WorkerPanic,
         ],
-        "storage_failure_kinds": [
-            StorageFailureKind::Transient,
-            StorageFailureKind::PersistenceFailed,
-            StorageFailureKind::StaleOwnerEpoch,
-            StorageFailureKind::StaleWatermark,
-            StorageFailureKind::EntryGap,
-            StorageFailureKind::NotFound,
-            StorageFailureKind::Corrupted,
-            StorageFailureKind::WorkerPanic,
-        ],
         "operation_kinds": [
             OperationKind::RunModel,
             OperationKind::AuthorizeTool,
             OperationKind::RequestApproval,
             OperationKind::RunTool,
             OperationKind::CompactContext,
-            OperationKind::PersistCommitBatch,
-            OperationKind::LoadThread,
-            OperationKind::CreateThread,
-            OperationKind::ForkThread,
-            OperationKind::DeleteThread,
             OperationKind::Cancel,
         ],
         "operation_error_kinds": [
             OperationErrorKind::Model { failure_kind: ModelFailureKind::Timeout },
             OperationErrorKind::Tool { failure_kind: ToolFailureKind::UnknownTool },
-            OperationErrorKind::Storage { failure_kind: StorageFailureKind::EntryGap },
             OperationErrorKind::CompactionFailed,
             OperationErrorKind::WorkerPanic,
             OperationErrorKind::Cancelled,
@@ -567,13 +540,7 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
     }
 
     // Verify specs, views, and StepOutput round-trip cleanly in snake_case.
-    let attach_spec = AttachThreadSpec::new(ThreadId::new("root"), PersistenceMode::Durable);
-    let cold_spec = ColdThreadSpec {
-        thread_id: ThreadId::new("root/child-1"),
-        parent_thread_id: Some(ThreadId::new("root")),
-        persisted_watermark: Some(EntryId(3)),
-        leaf_id: Some(EntryId(3)),
-    };
+    let attach_spec = AttachThreadSpec::new(ThreadId::new("root"));
     let entry = TranscriptEntry {
         entry_id: EntryId(1),
         parent_entry_id: None,
@@ -587,17 +554,18 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
     let view = ThreadView {
         thread_id: ThreadId::new("root"),
         parent_thread_id: None,
-        persistence_mode: PersistenceMode::Durable,
+        forked_from: None,
+        depth: 0,
+        created_at: LogicalTime::from_millis(10),
         status: ThreadStatus::Idle,
         run_phase: None,
         active_run_id: None,
         active_step_id: None,
         system_prompt: Some(SystemPrompt::new("hello")),
+        active_from_entry_id: None,
         leaf_id: Some(EntryId(1)),
-        persisted_watermark: Some(EntryId(1)),
         entry_count: 1,
-        transcript: vec![entry],
-        loaded: true,
+        transcript: vec![entry.clone()],
         pending_approvals: Vec::new(),
         active_wait: None,
         pending_child_notices: Vec::new(),
@@ -607,22 +575,46 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         session_id: SessionId::new("sess-1"),
         runtime_incarnation: RuntimeIncarnation(1),
         last_logical_time: LogicalTime::from_millis(10),
-        owner_fenced: false,
         threads: vec![ThreadSummary {
-            thread_id: ThreadId::new("root"),
-            parent_thread_id: None,
-            child_thread_ids: vec![ThreadId::new("root/child-1")],
-            persistence_mode: PersistenceMode::Durable,
+            thread_id: ThreadId::new("root/child-1"),
+            parent_thread_id: Some(ThreadId::new("root")),
+            forked_from: Some((ThreadId::new("root"), EntryId(1))),
+            depth: 1,
+            child_thread_ids: Vec::new(),
             status: ThreadStatus::Idle,
             active_run_id: None,
             leaf_id: Some(EntryId(1)),
-            persisted_watermark: Some(EntryId(1)),
             system_prompt_version: Some(1),
         }],
         active_main_runs: 0,
         active_sub_runs: 0,
     };
     let step_output = StepOutput {
+        state_changed: true,
+        command_outcomes: vec![
+            CommandOutcome::Admitted {
+                command_id: CommandId::new("cmd-1"),
+                thread_id: ThreadId::new("root"),
+            },
+            CommandOutcome::Rejected {
+                command_id: CommandId::new("cmd-2"),
+                error: CoreError::ThreadBusy {
+                    thread_id: ThreadId::new("root"),
+                    status: ThreadStatus::Running,
+                },
+            },
+        ],
+        new_threads: vec![ThreadHeader {
+            thread_id: ThreadId::new("root/child-1"),
+            parent_thread_id: Some(ThreadId::new("root")),
+            forked_from: None,
+            depth: 1,
+            created_at: LogicalTime::from_millis(10),
+        }],
+        new_entries: vec![ThreadEntryDelta {
+            thread_id: ThreadId::new("root/child-1"),
+            entry,
+        }],
         operations: Vec::new(),
         events: Vec::new(),
         next_wakeup: Some(LogicalTime::from_millis(500)),
@@ -636,8 +628,8 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         schema_version: Some("1.0".to_string()),
         metadata: BTreeMap::new(),
     };
-    let snapshot: RuntimeSnapshot = serde_json::from_value(json!({
-        "schema_version": 1,
+    let snapshot: CoreCheckpoint = serde_json::from_value(json!({
+        "schema_version": SCHEMA_VERSION,
         "session_id": "sess-1",
         "runtime_incarnation": 1,
         "last_logical_time": 10,
@@ -646,31 +638,27 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             "next_run_id": 1,
             "next_step_id": 1,
             "next_entry_id": 2,
-            "next_thread_seq": 1,
-            "next_checkpoint_id": 1
+            "next_thread_seq": 1
         },
         "known_thread_ids": ["root"],
         "threads": [{
             "thread_id": "root",
-            "persistence_mode": "durable",
+            "depth": 0,
+            "created_at": 0,
             "status": "idle",
-            "leaf_id": 1,
-            "persisted_watermark": 1,
-            "loaded": true
-        }],
-        "owner_fenced": false
+            "leaf_id": 1
+        }]
     }))
     .unwrap();
 
     let bundle = json!({
         "attach_spec": attach_spec,
-        "cold_spec": cold_spec,
         "thread_view": view,
         "graph_view": graph,
         "step_output": step_output,
         "operation_error": op_err,
         "tool_spec": tool_spec,
-        "snapshot": snapshot,
+        "checkpoint": snapshot,
     });
     assert_schema_keys_snake_case(&bundle, "bundle");
 
@@ -678,10 +666,6 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
     assert_eq!(
         serde_json::from_value::<AttachThreadSpec>(bundle["attach_spec"].clone()).unwrap(),
         attach_spec
-    );
-    assert_eq!(
-        serde_json::from_value::<ColdThreadSpec>(bundle["cold_spec"].clone()).unwrap(),
-        cold_spec
     );
     assert_eq!(
         serde_json::from_value::<ThreadView>(bundle["thread_view"].clone()).unwrap(),
@@ -704,7 +688,7 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         tool_spec
     );
     assert_eq!(
-        serde_json::from_value::<RuntimeSnapshot>(bundle["snapshot"].clone()).unwrap(),
+        serde_json::from_value::<CoreCheckpoint>(bundle["checkpoint"].clone()).unwrap(),
         snapshot
     );
 }
@@ -994,9 +978,8 @@ fn approval_events_views_policies_and_strict_resolve_command_roundtrip_snake_cas
 }
 
 #[test]
-fn wal_entries_load_thread_results_persist_retry_and_thread_lifecycle_events_roundtrip_snake_case()
-{
-    let wal_entries = vec![
+fn transcript_metadata_entries_and_thread_lifecycle_events_roundtrip_in_snake_case() {
+    let metadata_entries = vec![
         TranscriptEntry {
             entry_id: EntryId(1),
             parent_entry_id: None,
@@ -1051,96 +1034,36 @@ fn wal_entries_load_thread_results_persist_retry_and_thread_lifecycle_events_rou
             },
         },
     ];
-    let entries_val = serde_json::to_value(&wal_entries).unwrap();
-    assert_schema_keys_snake_case(&entries_val, "wal_entries");
+    let entries_val = serde_json::to_value(&metadata_entries).unwrap();
+    assert_schema_keys_snake_case(&entries_val, "metadata_entries");
     assert_eq!(
         serde_json::from_value::<Vec<TranscriptEntry>>(entries_val).unwrap(),
-        wal_entries
-    );
-
-    let load_results = vec![
-        OperationResult::load_thread_ok(
-            RuntimeIncarnation(1),
-            OperationId(20),
-            ThreadId::new("cold-root"),
-            wal_entries.clone(),
-            Some(EntryId(3)),
-            Some(EntryId(3)),
-        ),
-        OperationResult::load_thread_err(
-            RuntimeIncarnation(1),
-            OperationId(21),
-            ThreadId::new("cold-missing"),
-            OperationError::storage(StorageFailureKind::NotFound, "thread not found")
-                .with_side_effect_status(SideEffectStatus::None),
-        ),
-    ];
-    let load_raw = serde_json::to_string(&load_results).unwrap();
-    assert!(
-        !load_raw.contains("\"Ok\"") && !load_raw.contains("\"Err\""),
-        "LoadThread OperationResult must serialize Result in snake_case, got: {load_raw}"
-    );
-    let load_val = serde_json::to_value(&load_results).unwrap();
-    assert_schema_keys_snake_case(&load_val, "load_thread_results");
-    assert_eq!(
-        serde_json::from_value::<Vec<OperationResult>>(load_val).unwrap(),
-        load_results
-    );
-
-    let standalone_load = LoadThreadOperationResult {
-        outcome: Ok(LoadedThreadPayload {
-            entries: wal_entries,
-            leaf_id: Some(EntryId(3)),
-            persisted_watermark: Some(EntryId(3)),
-        }),
-    };
-    let standalone_val = serde_json::to_value(&standalone_load).unwrap();
-    assert_schema_keys_snake_case(&standalone_val, "standalone_load_result");
-    assert_eq!(
-        serde_json::from_value::<LoadThreadOperationResult>(standalone_val).unwrap(),
-        standalone_load
-    );
-
-    let persist_failed_err =
-        OperationError::persistence_failed("retry limit exceeded", SideEffectStatus::None);
-    assert_eq!(persist_failed_err.code, "persistence_failed");
-    let err_val = serde_json::to_value(&persist_failed_err).unwrap();
-    assert_schema_keys_snake_case(&err_val, "persistence_failed_error");
-    assert_eq!(
-        serde_json::from_value::<OperationError>(err_val).unwrap(),
-        persist_failed_err
+        metadata_entries
     );
 
     let events = vec![
         RuntimeEvent {
             runtime_incarnation: RuntimeIncarnation(1),
             logical_time: LogicalTime::from_millis(200),
-            durability: DurabilityClass::Transient,
+            durability: DurabilityClass::Durable,
             thread_id: ThreadId::new("root"),
             command_id: None,
             run_id: None,
             step_id: None,
-            payload: RuntimeEventPayload::PersistRetryScheduled {
-                checkpoint_id: CheckpointId(2),
-                failed_operation_id: OperationId(15),
-                failed_attempt: 1,
-                next_attempt: 2,
-                retry_at: LogicalTime::from_millis(300),
-                failure_kind: StorageFailureKind::Transient,
-            },
+            payload: RuntimeEventPayload::ThreadAttached,
         },
         RuntimeEvent {
             runtime_incarnation: RuntimeIncarnation(1),
             logical_time: LogicalTime::from_millis(210),
-            durability: DurabilityClass::Diagnostic,
-            thread_id: ThreadId::new("cold-root"),
-            command_id: Some(CommandId::new("cmd-cold")),
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::ThreadLoaded {
-                entry_count: 3,
-                leaf_id: Some(EntryId(3)),
-                persisted_watermark: Some(EntryId(3)),
+            durability: DurabilityClass::Durable,
+            thread_id: ThreadId::new("root/child-1"),
+            command_id: Some(CommandId::new("cmd-spawn")),
+            run_id: Some(RunId(1)),
+            step_id: Some(StepId(1)),
+            payload: RuntimeEventPayload::ThreadSpawned {
+                parent_thread_id: ThreadId::new("root"),
+                child_thread_id: ThreadId::new("root/child-1"),
+                mode: SpawnMode::Fork,
             },
         },
         RuntimeEvent {
@@ -1155,7 +1078,7 @@ fn wal_entries_load_thread_results_persist_retry_and_thread_lifecycle_events_rou
         },
     ];
     let ev_val = serde_json::to_value(&events).unwrap();
-    assert_schema_keys_snake_case(&ev_val, "wal_and_lifecycle_events");
+    assert_schema_keys_snake_case(&ev_val, "lifecycle_events");
     assert_eq!(
         serde_json::from_value::<Vec<RuntimeEvent>>(ev_val).unwrap(),
         events
@@ -1235,62 +1158,8 @@ fn steer_and_followup_events_roundtrip_in_snake_case_and_next_run_is_rejected() 
 
 #[test]
 fn collab_types_results_events_and_args_roundtrip_uniformly_in_snake_case() {
-    let create_fork_results = vec![
-        OperationResult::create_thread_ok(
-            RuntimeIncarnation(1),
-            OperationId(30),
-            ThreadId::new("root/child-1"),
-        ),
-        OperationResult::create_thread_err(
-            RuntimeIncarnation(1),
-            OperationId(31),
-            ThreadId::new("root/child-2"),
-            OperationError::storage(StorageFailureKind::PersistenceFailed, "disk full"),
-        ),
-        OperationResult::fork_thread_ok(
-            RuntimeIncarnation(1),
-            OperationId(32),
-            ThreadId::new("root/child-3"),
-        ),
-        OperationResult::fork_thread_err(
-            RuntimeIncarnation(1),
-            OperationId(33),
-            ThreadId::new("root/child-4"),
-            OperationError::storage(StorageFailureKind::NotFound, "source missing"),
-        ),
-    ];
-    let raw = serde_json::to_string(&create_fork_results).unwrap();
-    assert!(
-        !raw.contains("\"Ok\"") && !raw.contains("\"Err\""),
-        "CreateThread/ForkThread results must serialize Result in snake_case, got: {raw}"
-    );
-    let val = serde_json::to_value(&create_fork_results).unwrap();
-    assert_schema_keys_snake_case(&val, "create_fork_results");
-    assert_eq!(
-        serde_json::from_value::<Vec<OperationResult>>(val).unwrap(),
-        create_fork_results
-    );
-
-    let standalone_create = CreateThreadOperationResult { outcome: Ok(()) };
-    let standalone_fork = ForkThreadOperationResult { outcome: Ok(()) };
-    assert_eq!(
-        serde_json::from_value::<CreateThreadOperationResult>(
-            serde_json::to_value(&standalone_create).unwrap()
-        )
-        .unwrap(),
-        standalone_create
-    );
-    assert_eq!(
-        serde_json::from_value::<ForkThreadOperationResult>(
-            serde_json::to_value(&standalone_fork).unwrap()
-        )
-        .unwrap(),
-        standalone_fork
-    );
-
     let spawn_args = SpawnAgentArgs {
         mode: SpawnMode::Fork,
-        persistence_mode: Some(PersistenceMode::Durable),
         task: Some("analyze module".to_string()),
         system_prompt: Some("Be focused.".to_string()),
         suppress_parent_notify: Some(false),
@@ -1346,7 +1215,6 @@ fn collab_types_results_events_and_args_roundtrip_uniformly_in_snake_case() {
                 parent_thread_id: ThreadId::new("root"),
                 child_thread_id: ThreadId::new("root/child-1"),
                 mode: SpawnMode::Fork,
-                persistence_mode: PersistenceMode::Durable,
             },
         },
         RuntimeEvent {
@@ -1609,7 +1477,7 @@ fn compaction_types_results_barrier_and_events_roundtrip_uniformly_in_snake_case
 }
 
 #[test]
-fn close_agent_args_delete_thread_results_and_closing_timeout_roundtrip_snake_case() {
+fn close_agent_args_roundtrip_in_snake_case_and_reject_unknown_fields() {
     let close_args = CloseAgentArgs {
         thread_id: ThreadId::new("root/child-1"),
         reason: Some("subtask finished".to_string()),
@@ -1628,78 +1496,64 @@ fn close_agent_args_delete_thread_results_and_closing_timeout_roundtrip_snake_ca
         }))
         .is_err()
     );
+}
 
-    let delete_results = vec![
-        OperationResult::delete_thread_ok(
-            RuntimeIncarnation(1),
-            OperationId(40),
-            ThreadId::new("root/child-1"),
-        ),
-        OperationResult::delete_thread_err(
-            RuntimeIncarnation(1),
-            OperationId(41),
-            ThreadId::new("root/child-2"),
-            OperationError::storage(StorageFailureKind::Transient, "sqlite busy"),
-        ),
-    ];
-    let raw = serde_json::to_string(&delete_results).unwrap();
-    assert!(
-        !raw.contains("\"Ok\"") && !raw.contains("\"Err\""),
-        "DeleteThread OperationResult must serialize Result in snake_case, got: {raw}"
-    );
-    let del_val = serde_json::to_value(&delete_results).unwrap();
-    assert_schema_keys_snake_case(&del_val, "delete_thread_results");
-    assert_eq!(
-        serde_json::from_value::<Vec<OperationResult>>(del_val).unwrap(),
-        delete_results
-    );
+// ---------------------------------------------------------------------------
+// v0.2.0 golden files: the `O(1)` checkpoint, the per-step delta, and the read views.
+// ---------------------------------------------------------------------------
 
-    let standalone_del = DeleteThreadOperationResult { outcome: Ok(()) };
+fn check_golden(name: &str, rendered: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    // Golden files pin the wire format. `UPDATE_GOLDEN=1` rewrites them after an intentional
+    // change so the diff of the fixture is the reviewable record of that change.
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, rendered)
+            .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+    }
+    let golden = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     assert_eq!(
-        serde_json::from_value::<DeleteThreadOperationResult>(
-            serde_json::to_value(&standalone_del).unwrap()
-        )
-        .unwrap(),
-        standalone_del
-    );
-
-    let mut cfg = RuntimeConfig::new(SessionId::new("closing-timeout-cfg"));
-    cfg.closing_persist_timeout_ms = Some(1500);
-    let cfg_val = serde_json::to_value(&cfg).unwrap();
-    assert_eq!(cfg_val["closing_persist_timeout_ms"], 1500);
-    assert_schema_keys_snake_case(&cfg_val, "runtime_config_closing_timeout");
-    assert_eq!(
-        serde_json::from_value::<RuntimeConfig>(cfg_val).unwrap(),
-        cfg
+        rendered, golden,
+        "`tests/fixtures/{name}` is stale; run with UPDATE_GOLDEN=1 after an intentional change"
     );
 }
 
-#[test]
-fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_validate() {
-    assert_eq!(
-        serde_json::to_value(WaitOutcomeStatus::Recovered).unwrap(),
-        json!("recovered")
-    );
+fn pretty<T: Serialize>(value: &T) -> String {
+    let mut text = serde_json::to_string_pretty(value).expect("pretty JSON");
+    text.push('\n');
+    text
+}
 
-    let root = ThreadId::new("root");
-    let child_approval = ThreadId::new("root/child-1");
-    let child_compact = ThreadId::new("root/child-2");
-    let child_create = ThreadId::new("root/child-3");
-    let orphan_tid = ThreadId::new("root/orphan-9");
+const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const HASH_B: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
-    let frozen = FrozenApprovalSnapshot {
+fn frozen_approval() -> FrozenApprovalCheckpoint {
+    FrozenApprovalCheckpoint {
         canonical_arguments: json!({"cmd": "rm -rf tmp"}),
-        args_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        args_hash: HASH_A.to_string(),
         target_scope: Some("shell:/workspace".to_string()),
         policy_version: "pol-v2".to_string(),
         approval_deadline: LogicalTime::from_millis(50_000),
         on_reject: ApprovalRejectionAction::ReturnToModel,
         metadata: BTreeMap::from([("tier".to_string(), json!("high"))]),
-    };
+    }
+}
 
-    let rich_snapshot = RuntimeSnapshot {
+/// A checkpoint that exercises every per-thread shape the wire format can carry: a parent
+/// waiting on its children, a forked child paused on an approval, an interrupted compaction
+/// with a suspended run, and a closed child whose id stays reserved.
+fn rich_checkpoint() -> CoreCheckpoint {
+    let root = ThreadId::new("root");
+    let child_approval = ThreadId::new("root/child-1");
+    let child_compact = ThreadId::new("root/child-2");
+    let child_closed = ThreadId::new("root/child-3");
+    let retired_child = ThreadId::new("root/child-0");
+
+    CoreCheckpoint {
         schema_version: SCHEMA_VERSION,
-        session_id: SessionId::new("sess-rich-restore"),
+        session_id: SessionId::new("sess-rich-recover"),
         runtime_incarnation: RuntimeIncarnation(3),
         last_logical_time: LogicalTime::from_millis(12_000),
         counters: IdCounters {
@@ -1708,37 +1562,39 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
             next_step_id: 20,
             next_entry_id: 30,
             next_thread_seq: 10,
-            next_checkpoint_id: 8,
         },
         known_thread_ids: [
             root.clone(),
             child_approval.clone(),
             child_compact.clone(),
-            child_create.clone(),
-            orphan_tid.clone(),
+            child_closed.clone(),
+            retired_child.clone(),
         ]
         .into_iter()
         .collect(),
+        main_slot_queue: Vec::new(),
+        sub_slot_queue: vec![child_approval.clone()],
         threads: vec![
-            ThreadSnapshot {
+            ThreadCheckpoint {
+                pinned_system_prompt: Some(SystemPrompt::with_version("Root prompt", 2)),
+                active_from_entry_id: Some(EntryId(5)),
                 leaf_id: Some(EntryId(10)),
-                persisted_watermark: Some(EntryId(10)),
-                system_prompt: Some(SystemPrompt::with_version("Root prompt", 2)),
-                last_run_id: Some(RunId(1)),
+                last_run_id: Some(RunId(5)),
                 last_run_outcome: Some(RunOutcome::Settled {
                     final_entry_id: Some(EntryId(4)),
                 }),
                 pending_child_notices: vec![ChildNotice {
-                    child_thread_id: child_approval.clone(),
-                    child_status: ThreadStatus::Idle,
+                    child_thread_id: child_closed.clone(),
+                    child_status: ThreadStatus::Closed,
                     run_id: Some(RunId(2)),
-                    outcome: Some(RunOutcome::Settled {
-                        final_entry_id: Some(EntryId(8)),
+                    outcome: Some(RunOutcome::Aborted {
+                        reason: Some("thread closed".to_string()),
+                        side_effect_status: SideEffectStatus::None,
                     }),
-                    final_text: Some("done".to_string()),
+                    final_text: None,
                     completed_at: LogicalTime::from_millis(9_000),
                 }],
-                active_run: Some(ActiveRunSnapshot {
+                active_run: Some(ActiveRunCheckpoint {
                     run_id: RunId(5),
                     step_id: StepId(9),
                     trigger_command_id: CommandId::new("cmd-root-wait"),
@@ -1746,10 +1602,12 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                     attempt: 1,
                     overflow_compactions: 0,
                     has_in_flight_model: false,
-                    run_timeout_remaining_ms: Some(45_000),
-                    tool_batch: Some(ToolBatchSnapshot {
-                        mode: BatchExecutionModeSnapshot::Sequential,
-                        items: vec![ToolCallItemSnapshot {
+                    run_timeout: RunTimeoutCheckpoint::Paused {
+                        remaining_ms: 45_000,
+                    },
+                    tool_batch: Some(ToolBatchCheckpoint {
+                        mode: BatchExecutionModeCheckpoint::Sequential,
+                        items: vec![ToolCallItemCheckpoint {
                             call_index: 0,
                             call_id: ToolCallId::new("call-wait-1"),
                             tool_name: "wait_agents".to_string(),
@@ -1757,22 +1615,22 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                             read_only: true,
                             interrupts_run: false,
                             schema_version: Some("1.0".to_string()),
-                            state: ToolCallItemStateSnapshot::WaitingAgents,
+                            state: ToolCallItemStateCheckpoint::WaitingAgents,
                         }],
                         interrupted_by_tool: None,
                         assistant_entry_id: Some(EntryId(9)),
                     }),
-                    pending_steers: vec![QueuedUserInputSnapshot {
+                    pending_steers: vec![QueuedUserInputCheckpoint {
                         command_id: CommandId::new("cmd-steer-1"),
                         content: vec![ContentBlock::text("focus")],
                     }],
-                    pending_follow_ups: vec![QueuedUserInputSnapshot {
+                    pending_follow_ups: vec![QueuedUserInputCheckpoint {
                         command_id: CommandId::new("cmd-fu-1"),
                         content: vec![ContentBlock::text("summarize")],
                     }],
                 }),
-                active_wait: Some(ActiveWaitSnapshot {
-                    source: WaitSourceSnapshot::ToolCall {
+                active_wait: Some(ActiveWaitCheckpoint {
+                    source: WaitSourceCheckpoint::ToolCall {
                         call_index: 0,
                         call_id: ToolCallId::new("call-wait-1"),
                         run_id: RunId(5),
@@ -1783,30 +1641,33 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                     mode: WaitMode::All,
                     deadline: Some(LogicalTime::from_millis(60_000)),
                 }),
-                ..ThreadSnapshot::new(
-                    root.clone(),
-                    PersistenceMode::Durable,
-                    ThreadStatus::WaitingAgents,
-                )
+                ..ThreadCheckpoint::new(root, ThreadStatus::WaitingAgents)
             },
-            ThreadSnapshot {
-                parent_thread_id: Some(root.clone()),
+            ThreadCheckpoint {
+                parent_thread_id: Some(ThreadId::new("root")),
+                depth: 1,
+                forked_from: Some((ThreadId::new("root"), EntryId(8))),
                 leaf_id: Some(EntryId(15)),
-                persisted_watermark: Some(EntryId(15)),
                 suppress_parent_notify: true,
-                active_run: Some(ActiveRunSnapshot {
+                last_run_id: Some(RunId(6)),
+                queued_prompts: vec![PromptCommand::text(
+                    CommandId::new("cmd-queued-prompt"),
+                    child_approval.clone(),
+                    "queued while approving",
+                )],
+                active_run: Some(ActiveRunCheckpoint {
                     run_id: RunId(6),
                     step_id: StepId(11),
                     trigger_command_id: CommandId::new("cmd-child-appr"),
                     phase: RunPhase::AwaitTools,
-                    attempt: 1,
-                    overflow_compactions: 0,
+                    attempt: 2,
+                    overflow_compactions: 1,
                     has_in_flight_model: false,
-                    run_timeout_remaining_ms: Some(30_000),
-                    tool_batch: Some(ToolBatchSnapshot {
-                        mode: BatchExecutionModeSnapshot::Shared,
+                    run_timeout: RunTimeoutCheckpoint::None,
+                    tool_batch: Some(ToolBatchCheckpoint {
+                        mode: BatchExecutionModeCheckpoint::Shared,
                         items: vec![
-                            ToolCallItemSnapshot {
+                            ToolCallItemCheckpoint {
                                 call_index: 0,
                                 call_id: ToolCallId::new("call-appr-1"),
                                 tool_name: "shell".to_string(),
@@ -1814,34 +1675,20 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                                 read_only: false,
                                 interrupts_run: false,
                                 schema_version: Some("1.0".to_string()),
-                                state: ToolCallItemStateSnapshot::AwaitingApproval {
+                                state: ToolCallItemStateCheckpoint::AwaitingApproval {
                                     operation_id: OperationId(21),
-                                    spec: frozen.clone(),
+                                    spec: frozen_approval(),
                                 },
                             },
-                            ToolCallItemSnapshot {
+                            ToolCallItemCheckpoint {
                                 call_index: 1,
-                                call_id: ToolCallId::new("call-wal-appr"),
-                                tool_name: "shell".to_string(),
-                                raw_arguments: json!({"cmd": "rm -rf tmp"}),
-                                read_only: false,
-                                interrupts_run: false,
-                                schema_version: Some("1.0".to_string()),
-                                state: ToolCallItemStateSnapshot::AwaitingWalForApproval {
-                                    operation_id: OperationId(22),
-                                    required_watermark: EntryId(15),
-                                    spec: frozen,
-                                },
-                            },
-                            ToolCallItemSnapshot {
-                                call_index: 2,
-                                call_id: ToolCallId::new("call-done"),
+                                call_id: ToolCallId::new("call-read"),
                                 tool_name: "read".to_string(),
                                 raw_arguments: json!({"path": "a.rs"}),
                                 read_only: true,
                                 interrupts_run: false,
                                 schema_version: None,
-                                state: ToolCallItemStateSnapshot::Completed {
+                                state: ToolCallItemStateCheckpoint::Completed {
                                     content: json!({"ok": true}),
                                     is_error: false,
                                     side_effect_status: SideEffectStatus::None,
@@ -1856,33 +1703,28 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                     pending_steers: Vec::new(),
                     pending_follow_ups: Vec::new(),
                 }),
-                ..ThreadSnapshot::new(
-                    child_approval.clone(),
-                    PersistenceMode::Durable,
-                    ThreadStatus::WaitingApproval,
-                )
+                ..ThreadCheckpoint::new(child_approval, ThreadStatus::WaitingApproval)
             },
-            ThreadSnapshot {
-                parent_thread_id: Some(root.clone()),
-                leaf_id: Some(EntryId(18)),
-                persisted_watermark: Some(EntryId(18)),
-                active_compaction: Some(ActiveCompactionSnapshot {
+            ThreadCheckpoint {
+                parent_thread_id: Some(ThreadId::new("root")),
+                depth: 1,
+                active_compaction: Some(ActiveCompactionCheckpoint {
                     operation_id: OperationId(30),
                     source_leaf_id: EntryId(18),
-                    context_hash:
-                        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-                            .to_string(),
+                    context_hash: HASH_B.to_string(),
                     reason: CompactionReason::Overflow,
                     trigger_command_id: None,
-                    suspended_run: Some(ActiveRunSnapshot {
+                    suspended_run: Some(ActiveRunCheckpoint {
                         run_id: RunId(7),
                         step_id: StepId(12),
                         trigger_command_id: CommandId::new("cmd-ovf"),
-                        phase: RunPhase::AwaitModel,
+                        phase: RunPhase::AwaitingSlot,
                         attempt: 1,
                         overflow_compactions: 0,
                         has_in_flight_model: false,
-                        run_timeout_remaining_ms: None,
+                        run_timeout: RunTimeoutCheckpoint::Active {
+                            deadline: LogicalTime::from_millis(70_000),
+                        },
                         tool_batch: None,
                         pending_steers: Vec::new(),
                         pending_follow_ups: Vec::new(),
@@ -1894,56 +1736,65 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
                     )],
                     return_status_on_idle: ThreadStatus::Idle,
                 }),
-                ..ThreadSnapshot::new(
-                    child_compact,
-                    PersistenceMode::Durable,
-                    ThreadStatus::Compacting,
-                )
+                ..ThreadCheckpoint::new(child_compact, ThreadStatus::Compacting)
             },
-            ThreadSnapshot {
-                parent_thread_id: Some(root),
-                pending_create: Some(PendingCreateSnapshot {
-                    parent_thread_id: ThreadId::new("root"),
-                    parent_run_id: RunId(5),
-                    parent_step_id: StepId(9),
-                    parent_call_id: ToolCallId::new("call-spawn-3"),
-                    spawn_mode: SpawnMode::Fork,
-                    queued_prompt: Some(PromptCommand::text(
-                        CommandId::new("cmd-queued-create"),
-                        child_create.clone(),
-                        "opening task",
-                    )),
+            ThreadCheckpoint {
+                parent_thread_id: Some(ThreadId::new("root")),
+                depth: 1,
+                last_run_id: Some(RunId(2)),
+                last_run_outcome: Some(RunOutcome::Aborted {
+                    reason: Some("thread closed".to_string()),
+                    side_effect_status: SideEffectStatus::None,
                 }),
-                ..ThreadSnapshot::new(
-                    child_create,
-                    PersistenceMode::Durable,
-                    ThreadStatus::PendingCreate,
-                )
+                ..ThreadCheckpoint::new(child_closed, ThreadStatus::Closed)
             },
         ],
-        owner_fenced: false,
-        pending_orphan_deletions: vec![orphan_tid],
-    };
+    }
+}
 
-    rich_snapshot
+#[test]
+fn golden_checkpoint_roundtrip_snake_case_validates_and_omits_transcript_bodies() {
+    assert_eq!(
+        serde_json::to_value(WaitOutcomeStatus::Recovered).unwrap(),
+        json!("recovered")
+    );
+
+    let checkpoint = rich_checkpoint();
+    checkpoint
         .validate()
-        .expect("rich snapshot must validate cleanly");
-    let snap_val = serde_json::to_value(&rich_snapshot).expect("serialize rich snapshot");
-    assert_schema_keys_snake_case(&snap_val, "rich_snapshot");
-    let snap_json = jcs_canonicalize(&rich_snapshot).expect("JCS rich snapshot");
-    let reparsed = RuntimeSnapshot::from_json_str(&snap_json).expect("reparse rich snapshot");
-    assert_eq!(reparsed, rich_snapshot);
+        .expect("rich checkpoint must validate cleanly");
 
-    // Negative validation checks on new snapshot fields:
-    let mut bad_run_id = rich_snapshot.clone();
+    // The checkpoint is O(1) in transcript length: it never carries an entry body.
+    let json_text = pretty(&checkpoint);
+    for body_marker in ["parent_entry_id", "\"transcript\"", "logical_time\": 110"] {
+        assert!(
+            !json_text.contains(body_marker),
+            "checkpoint must not inline transcript bodies; found `{body_marker}`"
+        );
+    }
+    check_golden("checkpoint.json", &json_text);
+    assert_schema_keys_snake_case(&serde_json::to_value(&checkpoint).unwrap(), "checkpoint");
+
+    // JCS round trip.
+    let canonical = jcs_canonicalize(&checkpoint).expect("JCS checkpoint");
+    let reparsed = CoreCheckpoint::from_json_str(&canonical).expect("reparse checkpoint");
+    assert_eq!(reparsed, checkpoint);
+    assert_eq!(
+        pretty(&reparsed),
+        json_text,
+        "a reparsed checkpoint must serialize identically"
+    );
+
+    // Negative validation checks.
+    let mut bad_run_id = checkpoint.clone();
     bad_run_id.threads[0].active_run.as_mut().unwrap().run_id = RunId(10); // == next_run_id
     assert_eq!(
         bad_run_id.validate().unwrap_err().code(),
-        "corrupted_snapshot"
+        "corrupted_checkpoint"
     );
 
-    let mut bad_policy = rich_snapshot.clone();
-    if let ToolCallItemStateSnapshot::AwaitingApproval { spec, .. } = &mut bad_policy.threads[1]
+    let mut bad_policy = checkpoint.clone();
+    if let ToolCallItemStateCheckpoint::AwaitingApproval { spec, .. } = &mut bad_policy.threads[1]
         .active_run
         .as_mut()
         .unwrap()
@@ -1954,13 +1805,15 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
         .state
     {
         spec.policy_version = "   ".to_string();
+    } else {
+        panic!("expected the approval item to be AwaitingApproval");
     }
     assert_eq!(
         bad_policy.validate().unwrap_err().code(),
-        "corrupted_snapshot"
+        "corrupted_checkpoint"
     );
 
-    let mut bad_wait = rich_snapshot.clone();
+    let mut bad_wait = checkpoint.clone();
     bad_wait.threads[0]
         .active_wait
         .as_mut()
@@ -1969,13 +1822,335 @@ fn rich_runtime_snapshot_and_wait_outcome_recovered_roundtrip_snake_case_and_val
         .clear();
     assert_eq!(
         bad_wait.validate().unwrap_err().code(),
-        "corrupted_snapshot"
+        "corrupted_checkpoint"
     );
 
-    let mut bad_orphan = rich_snapshot;
-    bad_orphan.pending_orphan_deletions.push(ThreadId::new(" "));
+    let mut bad_depth = checkpoint.clone();
+    bad_depth.threads[1].depth = 2;
     assert_eq!(
-        bad_orphan.validate().unwrap_err().code(),
-        "invalid_thread_id"
+        bad_depth.validate().unwrap_err().code(),
+        "corrupted_checkpoint"
+    );
+
+    let mut bad_fork_parent = checkpoint.clone();
+    bad_fork_parent.threads[1].forked_from = Some((ThreadId::new("root/child-2"), EntryId(8)));
+    assert_eq!(
+        bad_fork_parent.validate().unwrap_err().code(),
+        "corrupted_checkpoint"
+    );
+
+    let mut bad_slot_waiter = checkpoint.clone();
+    bad_slot_queue(&mut bad_slot_waiter);
+    assert_eq!(
+        bad_slot_waiter.validate().unwrap_err().code(),
+        "corrupted_checkpoint"
+    );
+
+    let mut bad_fork_leaf = checkpoint;
+    bad_fork_leaf.threads[1].forked_from = Some((ThreadId::new("root"), EntryId(30)));
+    assert_eq!(
+        bad_fork_leaf.validate().unwrap_err().code(),
+        "corrupted_checkpoint"
+    );
+}
+
+fn bad_slot_queue(checkpoint: &mut CoreCheckpoint) {
+    checkpoint.sub_slot_queue = vec![ThreadId::new("stranger")];
+}
+
+#[test]
+fn golden_step_output_roundtrip_in_snake_case() {
+    let root = ThreadId::new("root");
+    let child = ThreadId::new("root/child-1");
+    let request = Operation::RequestApproval(RequestApprovalOperation {
+        runtime_incarnation: RuntimeIncarnation(3),
+        operation_id: OperationId(31),
+        thread_id: child.clone(),
+        run_id: RunId(6),
+        step_id: StepId(11),
+        call_id: ToolCallId::new("call-appr-1"),
+        tool_name: "shell".to_string(),
+        canonical_arguments: json!({"cmd": "rm -rf tmp"}),
+        args_hash: HASH_A.to_string(),
+        schema_version: Some("1.0".to_string()),
+        target_scope: Some("shell:/workspace".to_string()),
+        policy_version: "pol-v2".to_string(),
+        approval_deadline: LogicalTime::from_millis(60_000),
+        metadata: BTreeMap::from([("tier".to_string(), json!("high"))]),
+    });
+    let cancel = Operation::Cancel(CancelOperation {
+        runtime_incarnation: RuntimeIncarnation(3),
+        operation_id: OperationId(32),
+        thread_id: root.clone(),
+        target_operation_id: OperationId(20),
+        target_operation_kind: OperationKind::RunModel,
+        reason: Some("run aborted".to_string()),
+    });
+    let seed_entry = TranscriptEntry {
+        entry_id: EntryId(8),
+        parent_entry_id: Some(EntryId(7)),
+        logical_time: LogicalTime::from_millis(1_100),
+        run_id: Some(RunId(5)),
+        step_id: Some(StepId(9)),
+        kind: TranscriptEntryKind::Message {
+            message: CanonicalMessage::text(MessageRole::Assistant, "delegating"),
+        },
+    };
+    let step_output = StepOutput {
+        state_changed: true,
+        command_outcomes: vec![
+            CommandOutcome::Admitted {
+                command_id: CommandId::new("cmd-spawn"),
+                thread_id: root.clone(),
+            },
+            CommandOutcome::Rejected {
+                command_id: CommandId::new("cmd-late-prompt"),
+                error: CoreError::ThreadBusy {
+                    thread_id: root.clone(),
+                    status: ThreadStatus::WaitingAgents,
+                },
+            },
+        ],
+        new_threads: vec![ThreadHeader {
+            thread_id: child.clone(),
+            parent_thread_id: Some(root.clone()),
+            forked_from: Some((root.clone(), EntryId(8))),
+            depth: 1,
+            created_at: LogicalTime::from_millis(12_000),
+        }],
+        new_entries: vec![ThreadEntryDelta {
+            thread_id: child.clone(),
+            entry: seed_entry,
+        }],
+        operations: vec![request.clone(), cancel.clone()],
+        events: vec![
+            RuntimeEvent {
+                runtime_incarnation: RuntimeIncarnation(3),
+                logical_time: LogicalTime::from_millis(12_000),
+                durability: DurabilityClass::Durable,
+                thread_id: child.clone(),
+                command_id: Some(CommandId::new("cmd-spawn")),
+                run_id: None,
+                step_id: None,
+                payload: RuntimeEventPayload::ThreadSpawned {
+                    parent_thread_id: root.clone(),
+                    child_thread_id: child.clone(),
+                    mode: SpawnMode::Fork,
+                },
+            },
+            RuntimeEvent {
+                runtime_incarnation: RuntimeIncarnation(3),
+                logical_time: LogicalTime::from_millis(12_000),
+                durability: DurabilityClass::Durable,
+                thread_id: child.clone(),
+                command_id: Some(CommandId::new("cmd-spawn")),
+                run_id: Some(RunId(6)),
+                step_id: Some(StepId(11)),
+                payload: RuntimeEventPayload::MessageAppended {
+                    entry_id: EntryId(8),
+                    role: MessageRole::Assistant,
+                },
+            },
+            RuntimeEvent {
+                runtime_incarnation: RuntimeIncarnation(3),
+                logical_time: LogicalTime::from_millis(12_000),
+                durability: DurabilityClass::Transient,
+                thread_id: root.clone(),
+                command_id: Some(CommandId::new("cmd-spawn")),
+                run_id: Some(RunId(5)),
+                step_id: Some(StepId(9)),
+                payload: RuntimeEventPayload::StepStarted,
+            },
+            RuntimeEvent {
+                runtime_incarnation: RuntimeIncarnation(3),
+                logical_time: LogicalTime::from_millis(12_000),
+                durability: DurabilityClass::Diagnostic,
+                thread_id: root.clone(),
+                command_id: None,
+                run_id: Some(RunId(5)),
+                step_id: Some(StepId(9)),
+                payload: RuntimeEventPayload::IgnoredOperationResult {
+                    operation_id: OperationId(20),
+                    operation_kind: OperationKind::RunModel,
+                    result_incarnation: RuntimeIncarnation(2),
+                    reason: IgnoredResultReason::StaleIncarnation,
+                },
+            },
+        ],
+        next_wakeup: Some(LogicalTime::from_millis(60_000)),
+    };
+
+    check_golden("step_output.json", &pretty(&step_output));
+    assert_schema_keys_snake_case(&serde_json::to_value(&step_output).unwrap(), "step_output");
+    assert_eq!(
+        serde_json::to_value(&step_output.operations).unwrap(),
+        serde_json::to_value(&[request, cancel]).unwrap()
+    );
+
+    let reparsed: StepOutput = serde_json::from_str(&pretty(&step_output)).unwrap();
+    assert_eq!(reparsed, step_output);
+
+    // `next_wakeup` and optional correlation ids are omitted, never null.
+    let idle = StepOutput::default();
+    let idle_json = serde_json::to_value(&idle).unwrap();
+    assert_eq!(
+        idle_json,
+        json!({"state_changed": false, "command_outcomes": [], "new_threads": [], "new_entries": [], "operations": [], "events": []})
+    );
+    assert_eq!(
+        serde_json::from_value::<StepOutput>(idle_json).unwrap(),
+        idle
+    );
+}
+
+#[test]
+fn golden_read_views_roundtrip_in_snake_case() {
+    let root = ThreadId::new("root");
+    let child = ThreadId::new("root/child-1");
+    let window_entry = TranscriptEntry {
+        entry_id: EntryId(6),
+        parent_entry_id: Some(EntryId(5)),
+        logical_time: LogicalTime::from_millis(1_000),
+        run_id: None,
+        step_id: None,
+        kind: TranscriptEntryKind::Compaction {
+            source_leaf_id: EntryId(5),
+            context_hash: HASH_B.to_string(),
+            reason: CompactionReason::Manual,
+            pinned_system_prompt: Some(SystemPrompt::with_version("Root prompt", 2)),
+            summary_messages: vec![CanonicalMessage::text(MessageRole::User, "summary")],
+            first_kept_entry_id: None,
+            metadata: BTreeMap::new(),
+        },
+    };
+    let waiting = ThreadView {
+        thread_id: child.clone(),
+        parent_thread_id: Some(root.clone()),
+        forked_from: Some((root.clone(), EntryId(5))),
+        depth: 1,
+        created_at: LogicalTime::from_millis(900),
+        status: ThreadStatus::WaitingApproval,
+        run_phase: Some(RunPhase::AwaitTools),
+        active_run_id: Some(RunId(6)),
+        active_step_id: Some(StepId(11)),
+        system_prompt: None,
+        active_from_entry_id: None,
+        leaf_id: Some(EntryId(7)),
+        entry_count: 2,
+        transcript: Vec::new(),
+        pending_approvals: vec![PendingApprovalView {
+            thread_id: child.clone(),
+            runtime_incarnation: RuntimeIncarnation(3),
+            operation_id: OperationId(21),
+            run_id: RunId(6),
+            step_id: StepId(11),
+            call_index: 0,
+            call_id: ToolCallId::new("call-appr-1"),
+            tool_name: "shell".to_string(),
+            canonical_arguments: json!({"cmd": "rm -rf tmp"}),
+            args_hash: HASH_A.to_string(),
+            schema_version: Some("1.0".to_string()),
+            target_scope: Some("shell:/workspace".to_string()),
+            policy_version: "pol-v2".to_string(),
+            approval_deadline: LogicalTime::from_millis(50_000),
+            metadata: BTreeMap::from([("tier".to_string(), json!("high"))]),
+        }],
+        active_wait: None,
+        pending_child_notices: Vec::new(),
+        last_run_outcome: None,
+    };
+    let compacted_parent = ThreadView {
+        thread_id: root.clone(),
+        parent_thread_id: None,
+        forked_from: None,
+        depth: 0,
+        created_at: LogicalTime::from_millis(0),
+        status: ThreadStatus::WaitingAgents,
+        run_phase: Some(RunPhase::AwaitTools),
+        active_run_id: Some(RunId(5)),
+        active_step_id: Some(StepId(9)),
+        system_prompt: Some(SystemPrompt::with_version("Root prompt", 2)),
+        // Only the barrier and what followed it is still in memory.
+        active_from_entry_id: Some(EntryId(6)),
+        leaf_id: Some(EntryId(7)),
+        entry_count: 2,
+        transcript: vec![
+            window_entry,
+            TranscriptEntry {
+                entry_id: EntryId(7),
+                parent_entry_id: Some(EntryId(6)),
+                logical_time: LogicalTime::from_millis(1_100),
+                run_id: Some(RunId(5)),
+                step_id: Some(StepId(9)),
+                kind: TranscriptEntryKind::Message {
+                    message: CanonicalMessage::text(MessageRole::User, "continue"),
+                },
+            },
+        ],
+        pending_approvals: Vec::new(),
+        active_wait: Some(WaitView {
+            call_id: Some(ToolCallId::new("call-wait-1")),
+            mode: WaitMode::All,
+            targets: vec![child.clone()],
+            deadline: Some(LogicalTime::from_millis(60_000)),
+        }),
+        pending_child_notices: Vec::new(),
+        last_run_outcome: Some(RunOutcome::Settled {
+            final_entry_id: Some(EntryId(4)),
+        }),
+    };
+    let graph = GraphView {
+        session_id: SessionId::new("sess-rich-recover"),
+        runtime_incarnation: RuntimeIncarnation(3),
+        last_logical_time: LogicalTime::from_millis(12_000),
+        threads: vec![
+            ThreadSummary {
+                thread_id: root.clone(),
+                parent_thread_id: None,
+                forked_from: None,
+                depth: 0,
+                child_thread_ids: vec![child.clone()],
+                status: ThreadStatus::WaitingAgents,
+                active_run_id: Some(RunId(5)),
+                leaf_id: Some(EntryId(7)),
+                system_prompt_version: Some(2),
+            },
+            ThreadSummary {
+                thread_id: child.clone(),
+                parent_thread_id: Some(root.clone()),
+                forked_from: Some((root.clone(), EntryId(5))),
+                depth: 1,
+                child_thread_ids: Vec::new(),
+                status: ThreadStatus::WaitingApproval,
+                active_run_id: Some(RunId(6)),
+                leaf_id: Some(EntryId(7)),
+                system_prompt_version: None,
+            },
+        ],
+        active_main_runs: 0,
+        active_sub_runs: 0,
+    };
+    let views = json!({
+        "thread_waiting_approval": waiting,
+        "thread_compacted_parent": compacted_parent,
+        "graph": graph,
+    });
+
+    let views_text = pretty(&views);
+    check_golden("views.json", &views_text);
+    assert_schema_keys_snake_case(&views, "views");
+
+    let reparsed = serde_json::from_str::<serde_json::Value>(&views_text).unwrap();
+    assert_eq!(
+        reparsed["thread_waiting_approval"]["pending_approvals"][0]["operation_id"],
+        21
+    );
+    assert_eq!(
+        reparsed["thread_compacted_parent"]["active_from_entry_id"],
+        6
+    );
+    assert_eq!(
+        reparsed["graph"]["threads"][1]["forked_from"],
+        json!(["root", 5])
     );
 }

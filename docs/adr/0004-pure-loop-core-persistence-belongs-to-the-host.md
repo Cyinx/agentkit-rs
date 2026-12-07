@@ -1,0 +1,29 @@
+---
+status: accepted
+---
+
+# Pure Loop: Persistence Belongs to the Embedding `Host`
+
+Bundling async persistence operations (`PersistCommitBatch`, `LoadThread`, `CreateThread`, `ForkThread`, `DeleteThread`), in-core write-ahead barriers (`AwaitingWal`), a `Store` trait with a SQLite adapter, and a Tokio `Host` driver inside this repository tied the agent loop to one storage model and one process shape. The loop could not run without a store, a durable thread needed extra phases before a tool could start, and an embedder that needed different transaction boundaries — a journal and command-idempotency records in the same commit — had to work around the core. We supersede [ADR-0001](./0001-sqlite-atomic-commit-batch.md) and reduce the repository to a single crate, `agentkit-runtime-core`, that owns the loop and nothing else. The daemon-side counterpart of this decision is ADR-0010 in `daemon-coding-agent`.
+
+## Decision
+
+- **One crate, zero persistence.** The repository contains only `agentkit-runtime-core` (`#![forbid(unsafe_code)]`; depends on `serde`, `serde_json`, `thiserror`). `agentkit-runtime-store`, `agentkit-runtime-host`, and the `agentkit-runtime` facade are removed.
+- **Six `Operation` variants.** `RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `Cancel`. All threads share one lifecycle: `PendingCreate`, `Loading`, `Closing`, `OrphanCleanupPending`, `PersistenceMode`, `DirtyCut`, and `CommitBatch` no longer exist.
+- **The step returns its own delta.** `Runtime::step` returns a `StepOutput` (`command_outcomes`, `new_threads`, `new_entries`, `operations`, `events`, `next_wakeup`, `state_changed`). Every command buffered by `ingest_command` gets exactly one `CommandOutcome`, so a command preempted inside a step is reported as `Rejected` instead of vanishing.
+- **The thread graph stays in memory.** `spawn_agent` creates a child synchronously inside the step, and a Fork copies the safe prefix of the parent's active window into `new_entries`. Child creation is atomic with the parent's step, so a half-created orphan cannot exist.
+- **Checkpoints are O(1); the `Host` supplies the transcript.** `Runtime::checkpoint` carries per-thread window bounds (`active_from_entry_id`, `leaf_id`) instead of entry bodies, a successful `Compaction` trims the superseded prefix from memory, and `Runtime::recover` takes the checkpoint plus those windows.
+
+## Considered Options
+
+- **Keep the `Store` seam and add commit hooks (rejected)**: keeps write-ahead barriers, `DirtyCut` tracking, retry-on-persist, and orphan cleanup inside the loop, and still decides transaction boundaries on the embedder's behalf.
+- **Fine-grained persistence callbacks (`save_entry`, `save_checkpoint`) in the core (rejected)**: reintroduces user callbacks that [ADR-0002](./0002-callback-free-pure-data-core.md) removes, and the core cannot know when the embedder's transaction is complete.
+- **Drop the multi-agent thread graph from the core as well (rejected)**: with synchronous child creation the graph is small, and keeping it makes a `spawn_agent`, its Fork seed, and the parent's step one atomic `StepOutput`.
+
+## Consequences
+
+- `Runtime` holds no storage state and emits no storage operations; `step()` is a pure function of `(state, buffered inputs, logical_time)`.
+- Durability becomes the `Host`'s responsibility: it commits the `StepOutput` of every step with `state_changed == true` before dispatching `Operation`s or releasing events. The write-ahead guarantee of ADR-0001 now follows from that commit order instead of from a core phase.
+- A crash is recovered from the last committed `CoreCheckpoint` plus the active transcript windows that the `Host` hands back to `Runtime::recover`; the core never replays external work.
+- `Runtime::snapshot` becomes `Runtime::checkpoint` and `Runtime::restore` becomes `Runtime::recover`. `SCHEMA_VERSION` is `2`; a checkpoint with any other schema version (including one written by `0.1`) is rejected as `UnsupportedSchemaVersion`.
+- Vocabulary follows the daemon glossary: `CommitBatch` is replaced by the daemon-owned `CommitFrame`, and `DirtyCut` and `OrphanCleanupPending` are retired.

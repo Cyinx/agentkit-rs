@@ -33,8 +33,8 @@ impl fmt::Display for LogicalTime {
     }
 }
 
-/// Monotonic logical generation incremented on every `Runtime::restore` to fence in-flight
-/// operations from prior process lives.
+/// Monotonic logical generation incremented on every [`crate::Runtime::recover`] to fence
+/// in-flight operations from prior process lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RuntimeIncarnation(pub u64);
@@ -160,16 +160,6 @@ impl fmt::Display for EntryId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CheckpointId(pub u64);
-
-impl fmt::Display for CheckpointId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "checkpoint:{}", self.0)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ToolCallId(pub String);
@@ -190,7 +180,7 @@ impl fmt::Display for ToolCallId {
     }
 }
 
-/// Monotonic deterministic ID counters persisted in `RuntimeSnapshot` / `CommitBatch`.
+/// Monotonic deterministic ID counters preserved verbatim across `Runtime::recover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct IdCounters {
@@ -199,7 +189,6 @@ pub struct IdCounters {
     pub next_step_id: u64,
     pub next_entry_id: u64,
     pub next_thread_seq: u64,
-    pub next_checkpoint_id: u64,
 }
 
 impl Default for IdCounters {
@@ -210,7 +199,6 @@ impl Default for IdCounters {
             next_step_id: 1,
             next_entry_id: 1,
             next_thread_seq: 1,
-            next_checkpoint_id: 1,
         }
     }
 }
@@ -244,11 +232,5 @@ impl IdCounters {
         let seq = self.next_thread_seq;
         self.next_thread_seq += 1;
         ThreadId(format!("{}/child-{seq}", parent.as_str()))
-    }
-
-    pub fn alloc_checkpoint_id(&mut self) -> CheckpointId {
-        let id = CheckpointId(self.next_checkpoint_id);
-        self.next_checkpoint_id += 1;
-        id
     }
 }

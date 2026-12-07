@@ -4,11 +4,11 @@ use agentkit_runtime_core::{
     AbortCommand, ApprovalDecision, ApprovalRejectionAction, ApprovalResolutionOutcome,
     AttachThreadSpec, CanonicalMessage, CommandId, ContentBlock, CoreError, DurabilityClass,
     IgnoredResultReason, LogicalTime, MessageRole, ModelResponse, Operation, OperationKind,
-    OperationResult, OperationResultPayload, PersistenceMode, PromptCommand,
-    ResolveApprovalCommand, RunId, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
-    RuntimeEventPayload, RuntimeIncarnation, SessionId, SideEffectStatus, StepId, ThreadId,
-    ThreadStatus, ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolCall, ToolCallId,
-    ToolOperationResult, ToolSpec, jcs_sha256_value_hex,
+    OperationResult, OperationResultPayload, PromptCommand, ResolveApprovalCommand, RunId,
+    RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    RuntimeIncarnation, SessionId, SideEffectStatus, StepId, ThreadId, ThreadStatus,
+    ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolOperationResult,
+    ToolSpec, jcs_sha256_value_hex,
 };
 use serde_json::{Value, json};
 
@@ -92,11 +92,8 @@ fn require_approval_freezes_binding_fields_enters_waiting_approval_and_resolves_
 
     let mut rt = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     let prompt_cmd = CommandId::new("cmd-prompt");
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -341,11 +338,8 @@ fn request_approval_has_no_operation_result_and_resolve_approval_rejects_all_mis
     config.tools = vec![write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     // Start Run -> AuthorizeTool -> RequireApproval.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -595,11 +589,8 @@ fn require_approval_with_tampered_args_hash_or_empty_policy_version_fails_closed
     config.tools = vec![write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -724,11 +715,8 @@ fn waiting_approval_pauses_run_timeout_releases_main_slot_and_queues_fifo_in_awa
     let tb = ThreadId::new("thread-b");
     let tc = ThreadId::new("thread-c");
     for tid in [&ta, &tb, &tc] {
-        rt.attach_thread(AttachThreadSpec::new(
-            tid.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(tid.clone()))
+            .expect("attach");
     }
 
     // Helper: drive a thread from Prompt -> AuthorizeTool(RequireApproval) -> WaitingApproval.
@@ -1009,13 +997,10 @@ fn sub_run_slot_pool_is_independent_of_main_pool_for_waiting_approval_and_awaiti
     let root = ThreadId::new("root");
     let sub1 = ThreadId::new("root/sub-1");
     let sub2 = ThreadId::new("root/sub-2");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach root");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach root");
     for sub in [&sub1, &sub2] {
-        let mut spec = AttachThreadSpec::new(sub.clone(), PersistenceMode::Ephemeral);
+        let mut spec = AttachThreadSpec::new(sub.clone());
         spec.parent_thread_id = Some(root.clone());
         rt.attach_thread(spec).expect("attach sub");
     }
@@ -1156,16 +1141,10 @@ fn approval_denial_when_slot_pool_is_full_queues_cleanly_in_awaiting_slot_before
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let ta = ThreadId::new("a");
     let tb = ThreadId::new("b");
-    rt.attach_thread(AttachThreadSpec::new(
-        ta.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach a");
-    rt.attach_thread(AttachThreadSpec::new(
-        tb.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach b");
+    rt.attach_thread(AttachThreadSpec::new(ta.clone()))
+        .expect("attach a");
+    rt.attach_thread(AttachThreadSpec::new(tb.clone()))
+        .expect("attach b");
 
     // Drive A into WaitingApproval.
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -1284,11 +1263,8 @@ fn sequential_batch_with_approvals_advances_strictly_one_by_one() {
     config.tools = vec![read_tool_spec("read_file"), write_tool_spec("write_file")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1494,11 +1470,8 @@ fn shared_batch_executes_allowed_tools_concurrently_with_parallel_pending_approv
     config.run_timeout_ms = Some(5_000);
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1762,11 +1735,8 @@ fn approval_expiration_at_exact_deadline_beats_same_tick_approve_and_continues_m
     config.tools = vec![write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -1904,11 +1874,8 @@ fn explicit_abort_run_policy_aborts_run_on_denial_or_expiration_with_paired_resu
         config.tools = vec![write_tool_spec("shell")];
         let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
         let root = ThreadId::new("root");
-        rt.attach_thread(AttachThreadSpec::new(
-            root.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(root.clone()))
+            .expect("attach");
 
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
             CommandId::new("p1"),
@@ -2016,11 +1983,8 @@ fn abort_during_waiting_approval_and_awaiting_slot_exits_immediately_and_rejects
     config.tools = vec![write_tool_spec("shell")];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -2154,11 +2118,8 @@ fn same_tick_abort_beats_resolve_approval_and_aborting_awaiting_slot_unblocks_ne
     let tb = ThreadId::new("b");
     let tc = ThreadId::new("c");
     for tid in [&ta, &tb, &tc] {
-        rt.attach_thread(AttachThreadSpec::new(
-            tid.clone(),
-            PersistenceMode::Ephemeral,
-        ))
-        .expect("attach");
+        rt.attach_thread(AttachThreadSpec::new(tid.clone()))
+            .expect("attach");
     }
 
     // Part 1: Same-tick ResolveApproval + Abort -> Abort MUST win and zero RunTool emitted!
@@ -2334,16 +2295,10 @@ fn mixed_shared_batch_run_timeout_cancels_pending_approval_without_false_expired
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
     let other = ThreadId::new("other");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach root");
-    rt.attach_thread(AttachThreadSpec::new(
-        other.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach other");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach root");
+    rt.attach_thread(AttachThreadSpec::new(other.clone()))
+        .expect("attach other");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -2509,16 +2464,10 @@ fn shared_batch_partial_denial_keeps_waiting_approval_and_subsequent_expiry_queu
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let ta = ThreadId::new("thread-a");
     let tb = ThreadId::new("thread-b");
-    rt.attach_thread(AttachThreadSpec::new(
-        ta.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach a");
-    rt.attach_thread(AttachThreadSpec::new(
-        tb.clone(),
-        PersistenceMode::Ephemeral,
-    ))
-    .expect("attach b");
+    rt.attach_thread(AttachThreadSpec::new(ta.clone()))
+        .expect("attach a");
+    rt.attach_thread(AttachThreadSpec::new(tb.clone()))
+        .expect("attach b");
 
     // Thread A starts at t=100 (run_deadline=1_100) and requests two shared approvals at t=300 (800ms left).
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -2697,11 +2646,8 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
     ];
     let mut rt = Runtime::new(config, LogicalTime::from_millis(0)).expect("runtime");
     let root = ThreadId::new("root");
-    rt.attach_thread(AttachThreadSpec::new(
-        root.clone(),
-        PersistenceMode::Durable,
-    ))
-    .expect("attach");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
 
     rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
         CommandId::new("p1"),
@@ -2718,24 +2664,11 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
             _ => None,
         })
         .expect("m1");
-    let p1 = s1
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("p1");
-    rt.ingest_result(OperationResult::persist_ok(
-        p1.runtime_incarnation,
-        p1.operation_id,
-        p1.thread_id,
-        p1.batch.checkpoint_id,
-    ))
-    .expect("p1 ok");
+    // The Runtime owns no storage: the step asked for exactly one RunModel and nothing else.
+    assert_eq!(s1.operations.len(), 1);
 
     // Step 1 calls both a read_only tool (Allow -> direct RunTool) and a sequential write tool
-    // (RequireApproval -> WAL -> RequestApproval -> ResolveApproval -> WAL -> RunTool).
+    // (RequireApproval -> RequestApproval -> ResolveApproval -> RunTool).
     rt.ingest_result(OperationResult::model_ok(
         m1.runtime_incarnation,
         m1.operation_id,
@@ -2762,18 +2695,6 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
     .expect("model ok");
 
     let s2 = rt.step(LogicalTime::from_millis(20)).expect("s2");
-    if let Some(p2) = s2.operations.iter().find_map(|op| match op {
-        Operation::PersistCommitBatch(p) => Some(p.clone()),
-        _ => None,
-    }) {
-        rt.ingest_result(OperationResult::persist_ok(
-            p2.runtime_incarnation,
-            p2.operation_id,
-            p2.thread_id,
-            p2.batch.checkpoint_id,
-        ))
-        .expect("p2 ok");
-    }
     let auth1 = s2
         .operations
         .iter()
@@ -2784,7 +2705,7 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
         .expect("auth1");
     assert_eq!(auth1.call_id, ToolCallId::new("c_allow"));
 
-    // 1) Allow path (read_only -> direct ReadyToRun -> RunTool without WAL barrier).
+    // 1) Allow path (read_only -> direct ReadyToRun -> RunTool).
     let allow_canonical = json!({"path": "/repo/Cargo.toml", "readonly": true});
     let allow_decision = ToolAuthorizationDecision::allow(allow_canonical.clone())
         .unwrap()
@@ -2848,7 +2769,7 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
         .expect("auth2");
     assert_eq!(auth2.call_id, ToolCallId::new("c_appr"));
 
-    // 2) RequireApproval -> WAL -> RequestApproval -> ResolveApproval(Approve) -> WAL -> RunTool.
+    // 2) RequireApproval -> RequestApproval -> ResolveApproval(Approve) -> RunTool.
     let appr_canonical = json!({"cmd": "cargo check --locked", "cwd": "/repo"});
     let appr_decision =
         ToolAuthorizationDecision::require_approval(appr_canonical.clone(), "pol-appr-v7")
@@ -2876,24 +2797,7 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
     ))
     .expect("auth2 ok");
     let s5 = rt.step(LogicalTime::from_millis(50)).expect("s5");
-    let p_appr_wal = s5
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("approval WAL persist");
-    rt.ingest_result(OperationResult::persist_ok(
-        p_appr_wal.runtime_incarnation,
-        p_appr_wal.operation_id,
-        p_appr_wal.thread_id,
-        p_appr_wal.batch.checkpoint_id,
-    ))
-    .expect("approval WAL ok");
-
-    let s6 = rt.step(LogicalTime::from_millis(60)).expect("s6");
-    let req_op = s6
+    let req_op = s5
         .operations
         .iter()
         .find_map(|op| match op {
@@ -2919,31 +2823,14 @@ fn run_tool_operation_preserves_frozen_args_hash_target_scope_policy_version_and
     }))
     .expect("approve");
     let s7 = rt.step(LogicalTime::from_millis(70)).expect("s7");
-    let p_tool_wal = s7
-        .operations
-        .iter()
-        .find_map(|op| match op {
-            Operation::PersistCommitBatch(p) => Some(p.clone()),
-            _ => None,
-        })
-        .expect("tool_started WAL persist");
-    rt.ingest_result(OperationResult::persist_ok(
-        p_tool_wal.runtime_incarnation,
-        p_tool_wal.operation_id,
-        p_tool_wal.thread_id,
-        p_tool_wal.batch.checkpoint_id,
-    ))
-    .expect("tool WAL ok");
-
-    let s8 = rt.step(LogicalTime::from_millis(80)).expect("s8");
-    let run_appr = s8
+    let run_appr = s7
         .operations
         .iter()
         .find_map(|op| match op {
             Operation::RunTool(t) => Some(t.clone()),
             _ => None,
         })
-        .expect("RunTool after approval WAL ack");
+        .expect("RunTool after approval");
     assert_eq!(run_appr.canonical_arguments, appr_canonical);
     assert_eq!(run_appr.args_hash, expected_appr_hash);
     assert_eq!(run_appr.target_scope.as_deref(), Some("shell:/repo"));

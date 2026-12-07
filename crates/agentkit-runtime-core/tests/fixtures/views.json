@@ -1,0 +1,152 @@
+{
+  "graph": {
+    "active_main_runs": 0,
+    "active_sub_runs": 0,
+    "last_logical_time": 12000,
+    "runtime_incarnation": 3,
+    "session_id": "sess-rich-recover",
+    "threads": [
+      {
+        "active_run_id": 5,
+        "child_thread_ids": [
+          "root/child-1"
+        ],
+        "depth": 0,
+        "leaf_id": 7,
+        "status": "waiting_agents",
+        "system_prompt_version": 2,
+        "thread_id": "root"
+      },
+      {
+        "active_run_id": 6,
+        "child_thread_ids": [],
+        "depth": 1,
+        "forked_from": [
+          "root",
+          5
+        ],
+        "leaf_id": 7,
+        "parent_thread_id": "root",
+        "status": "waiting_approval",
+        "thread_id": "root/child-1"
+      }
+    ]
+  },
+  "thread_compacted_parent": {
+    "active_from_entry_id": 6,
+    "active_run_id": 5,
+    "active_step_id": 9,
+    "active_wait": {
+      "call_id": "call-wait-1",
+      "deadline": 60000,
+      "mode": "all",
+      "targets": [
+        "root/child-1"
+      ]
+    },
+    "created_at": 0,
+    "depth": 0,
+    "entry_count": 2,
+    "last_run_outcome": {
+      "final_entry_id": 4,
+      "status": "settled"
+    },
+    "leaf_id": 7,
+    "run_phase": "await_tools",
+    "status": "waiting_agents",
+    "system_prompt": {
+      "content": "Root prompt",
+      "content_hash": "ba68bd61858e32b98c3ecc8d590dcc5b3d692b78d54c3898696e6b2060f528a3",
+      "version": 2
+    },
+    "thread_id": "root",
+    "transcript": [
+      {
+        "entry_id": 6,
+        "kind": {
+          "context_hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+          "kind": "compaction",
+          "pinned_system_prompt": {
+            "content": "Root prompt",
+            "content_hash": "ba68bd61858e32b98c3ecc8d590dcc5b3d692b78d54c3898696e6b2060f528a3",
+            "version": 2
+          },
+          "reason": "manual",
+          "source_leaf_id": 5,
+          "summary_messages": [
+            {
+              "content": [
+                {
+                  "text": "summary",
+                  "type": "text"
+                }
+              ],
+              "role": "user"
+            }
+          ]
+        },
+        "logical_time": 1000,
+        "parent_entry_id": 5
+      },
+      {
+        "entry_id": 7,
+        "kind": {
+          "kind": "message",
+          "message": {
+            "content": [
+              {
+                "text": "continue",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        },
+        "logical_time": 1100,
+        "parent_entry_id": 6,
+        "run_id": 5,
+        "step_id": 9
+      }
+    ]
+  },
+  "thread_waiting_approval": {
+    "active_run_id": 6,
+    "active_step_id": 11,
+    "created_at": 900,
+    "depth": 1,
+    "entry_count": 2,
+    "forked_from": [
+      "root",
+      5
+    ],
+    "leaf_id": 7,
+    "parent_thread_id": "root",
+    "pending_approvals": [
+      {
+        "approval_deadline": 50000,
+        "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "call_id": "call-appr-1",
+        "call_index": 0,
+        "canonical_arguments": {
+          "cmd": "rm -rf tmp"
+        },
+        "metadata": {
+          "tier": "high"
+        },
+        "operation_id": 21,
+        "policy_version": "pol-v2",
+        "run_id": 6,
+        "runtime_incarnation": 3,
+        "schema_version": "1.0",
+        "step_id": 11,
+        "target_scope": "shell:/workspace",
+        "thread_id": "root/child-1",
+        "tool_name": "shell"
+      }
+    ],
+    "run_phase": "await_tools",
+    "status": "waiting_approval",
+    "thread_id": "root/child-1",
+    "transcript": []
+  }
+}
