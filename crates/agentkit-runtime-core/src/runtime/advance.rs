@@ -137,7 +137,7 @@ impl Runtime {
                                 thread.active_run = None;
                                 thread.status = ThreadStatus::WaitingInput;
                             }
-                            self.finish_run(
+                            self.settle_run_keeping_queue(
                                 &tid,
                                 run_id,
                                 step_id,

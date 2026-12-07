@@ -78,7 +78,7 @@ impl Runtime {
                         now,
                         output,
                     );
-                    self.settle_run(
+                    self.settle_run_draining_queue(
                         &tid,
                         run_id,
                         step_id,

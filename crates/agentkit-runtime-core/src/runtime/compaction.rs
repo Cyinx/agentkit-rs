@@ -266,15 +266,13 @@ impl Runtime {
         let is_sub =
             self.trim_superseded_entries(&thread_id, comp.first_kept_entry_id, barrier_entry_id);
 
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: thread_id.clone(),
-            command_id: comp.trigger_command_id,
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::CompactionCompleted {
+        output.events.push(self.durable_event(
+            thread_id.clone(),
+            comp.trigger_command_id,
+            None,
+            None,
+            now,
+            RuntimeEventPayload::CompactionCompleted {
                 operation_id: comp.operation_id,
                 barrier_entry_id,
                 source_leaf_id: comp.source_leaf_id,
@@ -282,7 +280,7 @@ impl Runtime {
                 reason: comp.reason,
                 first_kept_entry_id: comp.first_kept_entry_id,
             },
-        });
+        ));
 
         let mut queued_prompts = comp.queued_prompts;
         if let Some(mut suspended_run) = comp.suspended_run {
@@ -332,22 +330,20 @@ impl Runtime {
         self.compaction_terminal_this_tick
             .insert(thread_id.clone(), outcome.clone());
 
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: thread_id.clone(),
-            command_id: comp.trigger_command_id,
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::CompactionFailed {
+        output.events.push(self.durable_event(
+            thread_id.clone(),
+            comp.trigger_command_id,
+            None,
+            None,
+            now,
+            RuntimeEventPayload::CompactionFailed {
                 operation_id: comp.operation_id,
                 source_leaf_id: comp.source_leaf_id,
                 context_hash: comp.context_hash,
                 reason: comp.reason,
                 error,
             },
-        });
+        ));
 
         let completed_run = if let Some(run) = comp.suspended_run {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -355,18 +351,16 @@ impl Runtime {
                 thread.last_run_id = Some(run.run_id);
                 thread.last_run_outcome = Some(outcome.clone());
             }
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(run.trigger_command_id),
-                run_id: Some(run.run_id),
-                step_id: Some(run.step_id),
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(run.trigger_command_id),
+                Some(run.run_id),
+                Some(run.step_id),
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
             Some((run.run_id, outcome.clone()))
         } else {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -379,18 +373,16 @@ impl Runtime {
         // CRITICAL: Never drop pending_child_notices, and NEVER blindly start queued Prompts!
         // Settle every queued Prompt immediately with explicit Failed(CompactionFailed) terminal outcome.
         for prompt in comp.queued_prompts {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(prompt.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(prompt.command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
         }
         self.settle_thread_queued_prompts(thread_id, outcome, now, output);
         self.on_thread_became_wakeable(thread_id, completed_run, now, output);
@@ -424,22 +416,20 @@ impl Runtime {
         self.compaction_terminal_this_tick
             .insert(thread_id.clone(), outcome.clone());
 
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: thread_id.clone(),
-            command_id: comp.trigger_command_id,
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::CompactionAborted {
+        output.events.push(self.durable_event(
+            thread_id.clone(),
+            comp.trigger_command_id,
+            None,
+            None,
+            now,
+            RuntimeEventPayload::CompactionAborted {
                 operation_id: comp.operation_id,
                 source_leaf_id: comp.source_leaf_id,
                 context_hash: comp.context_hash,
                 reason: comp.reason,
                 abort_reason,
             },
-        });
+        ));
 
         let completed_run = if let Some(run) = comp.suspended_run {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -447,18 +437,16 @@ impl Runtime {
                 thread.last_run_id = Some(run.run_id);
                 thread.last_run_outcome = Some(outcome.clone());
             }
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(run.trigger_command_id),
-                run_id: Some(run.run_id),
-                step_id: Some(run.step_id),
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(run.trigger_command_id),
+                Some(run.run_id),
+                Some(run.step_id),
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
             Some((run.run_id, outcome.clone()))
         } else {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -469,18 +457,16 @@ impl Runtime {
 
         // Retain pending_child_notices untouched; immediately settle every queued Prompt as Aborted.
         for prompt in comp.queued_prompts {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(prompt.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(prompt.command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
         }
         self.settle_thread_queued_prompts(thread_id, outcome, now, output);
         self.on_thread_became_wakeable(thread_id, completed_run, now, output);
@@ -511,49 +497,43 @@ impl Runtime {
             reason: Some(close_reason.to_string()),
             side_effect_status: SideEffectStatus::None,
         };
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: thread_id.clone(),
-            command_id: comp.trigger_command_id,
-            run_id: None,
-            step_id: None,
-            payload: RuntimeEventPayload::CompactionAborted {
+        output.events.push(self.durable_event(
+            thread_id.clone(),
+            comp.trigger_command_id,
+            None,
+            None,
+            now,
+            RuntimeEventPayload::CompactionAborted {
                 operation_id: comp.operation_id,
                 source_leaf_id: comp.source_leaf_id,
                 context_hash: comp.context_hash,
                 reason: comp.reason,
                 abort_reason: Some(close_reason.to_string()),
             },
-        });
+        ));
         if let Some(run) = comp.suspended_run {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(run.trigger_command_id),
-                run_id: Some(run.run_id),
-                step_id: Some(run.step_id),
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(run.trigger_command_id),
+                Some(run.run_id),
+                Some(run.step_id),
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
         }
         for prompt in comp.queued_prompts {
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: thread_id.clone(),
-                command_id: Some(prompt.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::RunSettled {
+            output.events.push(self.durable_event(
+                thread_id.clone(),
+                Some(prompt.command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
                 },
-            });
+            ));
         }
     }
 

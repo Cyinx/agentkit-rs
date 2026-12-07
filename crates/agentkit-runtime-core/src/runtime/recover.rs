@@ -315,21 +315,7 @@ impl Runtime {
                             reason,
                             side_effect_status: SideEffectStatus::None,
                         };
-                        if let Some(thread) = self.threads.get_mut(tid) {
-                            thread.status = ThreadStatus::Errored;
-                            thread.last_run_id = Some(run_id);
-                            thread.last_run_outcome = Some(outcome.clone());
-                        }
-                        self.push_run_settled(
-                            tid,
-                            trigger_command_id,
-                            Some(run_id),
-                            Some(step_id),
-                            now,
-                            outcome.clone(),
-                            output,
-                        );
-                        self.settle_thread_queued_prompts(tid, outcome, now, output);
+                        self.settle_recovered_run_errored(ctx, outcome, output);
                     }
                 }
                 return;
@@ -357,21 +343,7 @@ impl Runtime {
                 reason: RECOVER_INTERRUPTED.to_string(),
                 side_effect_status: aggregate_se,
             };
-            if let Some(thread) = self.threads.get_mut(tid) {
-                thread.status = ThreadStatus::Errored;
-                thread.last_run_id = Some(run_id);
-                thread.last_run_outcome = Some(outcome.clone());
-            }
-            self.push_run_settled(
-                tid,
-                trigger_command_id,
-                Some(run_id),
-                Some(step_id),
-                now,
-                outcome.clone(),
-                output,
-            );
-            self.settle_thread_queued_prompts(tid, outcome, now, output);
+            self.settle_recovered_run_errored(ctx, outcome, output);
             return;
         }
 
@@ -522,23 +494,44 @@ impl Runtime {
                     reason: "interrupted during runtime recovery (wait recovered)".to_string(),
                     side_effect_status: aggregate_se,
                 };
-                if let Some(thread) = self.threads.get_mut(tid) {
-                    thread.status = ThreadStatus::Errored;
-                    thread.last_run_id = Some(run_id);
-                    thread.last_run_outcome = Some(outcome.clone());
-                }
-                self.push_run_settled(
-                    tid,
-                    trigger_command_id,
-                    Some(run_id),
-                    Some(step_id),
-                    now,
-                    outcome.clone(),
+                self.settle_recovered_run_errored(
+                    RunStepContext {
+                        thread_id: tid,
+                        run_id,
+                        step_id,
+                        trigger_cmd: &trigger_command_id,
+                        now,
+                    },
+                    outcome,
                     output,
                 );
-                self.settle_thread_queued_prompts(tid, outcome, now, output);
             }
         }
+    }
+
+    /// Marks an interrupted thread `Errored`, emits its terminal `RunSettled`, and settles
+    /// any queued prompts with the same outcome.
+    fn settle_recovered_run_errored(
+        &mut self,
+        ctx: RunStepContext<'_>,
+        outcome: RunOutcome,
+        output: &mut StepOutput,
+    ) {
+        if let Some(thread) = self.threads.get_mut(ctx.thread_id) {
+            thread.status = ThreadStatus::Errored;
+            thread.last_run_id = Some(ctx.run_id);
+            thread.last_run_outcome = Some(outcome.clone());
+        }
+        self.push_run_settled(
+            ctx.thread_id,
+            ctx.trigger_cmd.clone(),
+            Some(ctx.run_id),
+            Some(ctx.step_id),
+            ctx.now,
+            outcome.clone(),
+            output,
+        );
+        self.settle_thread_queued_prompts(ctx.thread_id, outcome, ctx.now, output);
     }
 
     /// Announces how a command's work ended during recovery without going through a run.

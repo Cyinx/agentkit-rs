@@ -199,7 +199,7 @@ impl Runtime {
     /// whose queued prompts the caller still wants to start: records the outcome and wakes any
     /// parent waiting on this thread, leaving `queued_prompts` untouched.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_run(
+    pub(super) fn settle_run_keeping_queue(
         &mut self,
         thread_id: &ThreadId,
         run_id: RunId,
@@ -226,7 +226,7 @@ impl Runtime {
     /// every queued prompt with the same outcome (they were reported `Admitted` when queued,
     /// so they are owed an explicit terminal event), and wakes waiting parents.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn settle_run(
+    pub(super) fn settle_run_draining_queue(
         &mut self,
         thread_id: &ThreadId,
         run_id: RunId,

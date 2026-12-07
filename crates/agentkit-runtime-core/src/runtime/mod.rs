@@ -41,14 +41,15 @@ mod advance;
 mod approval;
 mod close;
 mod collab;
+mod collab_tools;
 mod commands;
 mod compaction;
 mod deadlines;
 mod recover;
+mod results;
 mod settle;
-mod spawn;
+mod slots;
 mod state;
-mod tools;
 
 use self::state::{
     ActiveCompaction, ActiveRun, CollabActionProgress, QueuedUserInput, RunStepContext,

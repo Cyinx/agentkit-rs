@@ -1,6 +1,5 @@
 //! Applying authoritative `OperationResult` receipts: tool results, authorization decisions,
-//! model responses (settle / steer / follow-up / retry / overflow compaction), plus the
-//! main/sub concurrency-slot bookkeeping.
+//! and model responses (settle / steer / follow-up / retry / overflow compaction).
 
 use super::*;
 
@@ -240,7 +239,7 @@ impl Runtime {
                     // A cancelled RunModel receipt (host worker ack) after an Abort/close.
                     thread.active_run = None;
                     thread.status = ThreadStatus::Idle;
-                    self.settle_run(
+                    self.settle_run_draining_queue(
                         &thread_id,
                         run_id,
                         step_id,
@@ -351,7 +350,7 @@ impl Runtime {
                 } else {
                     thread.active_run = None;
                     thread.status = ThreadStatus::Errored;
-                    self.settle_run(
+                    self.settle_run_draining_queue(
                         &thread_id,
                         run_id,
                         step_id,
@@ -457,7 +456,7 @@ impl Runtime {
             thread.active_run = None;
             thread.status = ThreadStatus::Idle;
         }
-        self.finish_run(
+        self.settle_run_keeping_queue(
             &thread_id,
             run_id,
             step_id,
@@ -485,99 +484,5 @@ impl Runtime {
         {
             self.start_or_settle_prompt(next_prompt, now, output);
         }
-    }
-
-    pub(super) fn enqueue_slot_waiter(&mut self, thread_id: ThreadId, is_sub: bool) {
-        let queue = if is_sub {
-            &mut self.sub_slot_queue
-        } else {
-            &mut self.main_slot_queue
-        };
-        if !queue.iter().any(|existing| existing == &thread_id) {
-            queue.push_back(thread_id);
-        }
-    }
-
-    pub(super) fn remove_slot_waiter(&mut self, thread_id: &ThreadId) {
-        self.main_slot_queue.retain(|id| id != thread_id);
-        self.sub_slot_queue.retain(|id| id != thread_id);
-    }
-
-    pub(super) fn active_slot_counts(&self) -> (usize, usize) {
-        let mut active_main = 0usize;
-        let mut active_sub = 0usize;
-        for thread in self.threads.values() {
-            if thread.status == ThreadStatus::Running
-                && thread.active_run.as_ref().is_some_and(|r| r.holds_slot)
-            {
-                if thread.parent_thread_id.is_none() {
-                    active_main += 1;
-                } else {
-                    active_sub += 1;
-                }
-            }
-        }
-        (active_main, active_sub)
-    }
-
-    /// Grants free concurrency slots to FIFO waiters. Returns `true` when at least one slot
-    /// was granted (which moves phase, slot ownership, and the run-timeout deadline without
-    /// emitting anything by itself).
-    pub(super) fn grant_available_slots(&mut self, now: LogicalTime) -> bool {
-        let (mut active_main, mut active_sub) = self.active_slot_counts();
-        let mut granted_any = false;
-        let mut popped_any = false;
-
-        while active_main < self.config.max_active_main_runs {
-            let Some(tid) = self.main_slot_queue.pop_front() else {
-                break;
-            };
-            popped_any = true;
-            if let Some(thread) = self.threads.get_mut(&tid)
-                && thread.parent_thread_id.is_none()
-                && thread.status == ThreadStatus::Running
-                && let Some(run) = thread.active_run.as_mut()
-                && !run.holds_slot
-                && run.phase == RunPhase::AwaitingSlot
-            {
-                grant_slot(run, now);
-                active_main += 1;
-                granted_any = true;
-            }
-        }
-
-        while active_sub < self.config.max_active_sub_runs {
-            let Some(tid) = self.sub_slot_queue.pop_front() else {
-                break;
-            };
-            popped_any = true;
-            if let Some(thread) = self.threads.get_mut(&tid)
-                && thread.parent_thread_id.is_some()
-                && thread.status == ThreadStatus::Running
-                && let Some(run) = thread.active_run.as_mut()
-                && !run.holds_slot
-                && run.phase == RunPhase::AwaitingSlot
-            {
-                grant_slot(run, now);
-                active_sub += 1;
-                granted_any = true;
-            }
-        }
-
-        if popped_any || granted_any {
-            self.unobserved_mutation = true;
-        }
-        granted_any
-    }
-}
-
-fn grant_slot(run: &mut ActiveRun, now: LogicalTime) {
-    run.holds_slot = true;
-    run.run_timeout.resume(now);
-    if run.tool_batch.is_none() {
-        run.phase = RunPhase::AwaitModel;
-        run.needs_model_dispatch = true;
-    } else {
-        run.phase = RunPhase::AwaitTools;
     }
 }

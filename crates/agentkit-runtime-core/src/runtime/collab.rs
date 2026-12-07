@@ -1,3 +1,5 @@
+//! Thread graph queries, `Wait` command admission/wakeup settlement, and parent child-notices.
+
 use super::*;
 
 impl Runtime {
@@ -172,16 +174,14 @@ impl Runtime {
             ),
             WaitSource::Command { command_id } => (Some(command_id.clone()), None, None, None),
         };
-        output.events.push(RuntimeEvent {
-            runtime_incarnation: self.runtime_incarnation,
-            logical_time: now,
-            durability: DurabilityClass::Durable,
-            thread_id: waiter_id.clone(),
+        output.events.push(self.durable_event(
+            waiter_id.clone(),
             command_id,
             run_id,
             step_id,
-            payload: RuntimeEventPayload::WaitCompleted { call_id, result },
-        });
+            now,
+            RuntimeEventPayload::WaitCompleted { call_id, result },
+        ));
     }
 
     pub(super) fn handle_wait_command(
@@ -219,19 +219,17 @@ impl Runtime {
                 cmd.mode,
                 WaitOutcomeStatus::Completed,
             );
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: cmd.thread_id,
-                command_id: Some(cmd.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::WaitCompleted {
+            output.events.push(self.durable_event(
+                cmd.thread_id,
+                Some(cmd.command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::WaitCompleted {
                     call_id: None,
                     result,
                 },
-            });
+            ));
             return Ok(());
         }
 
@@ -241,19 +239,17 @@ impl Runtime {
                 cmd.mode,
                 WaitOutcomeStatus::TimedOut,
             );
-            output.events.push(RuntimeEvent {
-                runtime_incarnation: self.runtime_incarnation,
-                logical_time: now,
-                durability: DurabilityClass::Durable,
-                thread_id: cmd.thread_id,
-                command_id: Some(cmd.command_id),
-                run_id: None,
-                step_id: None,
-                payload: RuntimeEventPayload::WaitCompleted {
+            output.events.push(self.durable_event(
+                cmd.thread_id,
+                Some(cmd.command_id),
+                None,
+                None,
+                now,
+                RuntimeEventPayload::WaitCompleted {
                     call_id: None,
                     result,
                 },
-            });
+            ));
             return Ok(());
         }
 
@@ -310,19 +306,17 @@ impl Runtime {
                 {
                     thread.status = ThreadStatus::Idle;
                 }
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Durable,
-                    thread_id: waiter_id.clone(),
-                    command_id: Some(command_id),
-                    run_id: None,
-                    step_id: None,
-                    payload: RuntimeEventPayload::WaitCompleted {
+                output.events.push(self.durable_event(
+                    waiter_id.clone(),
+                    Some(command_id),
+                    None,
+                    None,
+                    now,
+                    RuntimeEventPayload::WaitCompleted {
                         call_id: None,
                         result,
                     },
-                });
+                ));
                 self.on_thread_became_wakeable(waiter_id, None, now, output);
             }
             WaitSource::ToolCall {
@@ -333,19 +327,17 @@ impl Runtime {
                 trigger_command_id,
             } => {
                 let result_json = serde_json::to_value(&result).unwrap_or(Value::Null);
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Durable,
-                    thread_id: waiter_id.clone(),
-                    command_id: Some(trigger_command_id.clone()),
-                    run_id: Some(run_id),
-                    step_id: Some(step_id),
-                    payload: RuntimeEventPayload::WaitCompleted {
+                output.events.push(self.durable_event(
+                    waiter_id.clone(),
+                    Some(trigger_command_id.clone()),
+                    Some(run_id),
+                    Some(step_id),
+                    now,
+                    RuntimeEventPayload::WaitCompleted {
                         call_id: Some(call_id),
                         result,
                     },
-                });
+                ));
 
                 let wake_info = {
                     let Some(thread) = self.threads.get_mut(waiter_id) else {
@@ -373,16 +365,14 @@ impl Runtime {
                 };
 
                 if let Some(ev_payload) = wake_info.0 {
-                    output.events.push(RuntimeEvent {
-                        runtime_incarnation: self.runtime_incarnation,
-                        logical_time: now,
-                        durability: DurabilityClass::Durable,
-                        thread_id: waiter_id.clone(),
-                        command_id: Some(trigger_command_id),
-                        run_id: Some(run_id),
-                        step_id: Some(step_id),
-                        payload: ev_payload,
-                    });
+                    output.events.push(self.durable_event(
+                        waiter_id.clone(),
+                        Some(trigger_command_id),
+                        Some(run_id),
+                        Some(step_id),
+                        now,
+                        ev_payload,
+                    ));
                 }
                 if wake_info.1 {
                     self.enqueue_slot_waiter(waiter_id.clone(), wake_info.2);
@@ -475,22 +465,20 @@ impl Runtime {
                 if let Some(parent) = self.threads.get_mut(&parent_id) {
                     parent.pending_child_notices.push_back(notice);
                 }
-                output.events.push(RuntimeEvent {
-                    runtime_incarnation: self.runtime_incarnation,
-                    logical_time: now,
-                    durability: DurabilityClass::Durable,
-                    thread_id: parent_id,
-                    command_id: None,
-                    run_id: None,
-                    step_id: None,
-                    payload: RuntimeEventPayload::SubagentCompleted {
+                output.events.push(self.durable_event(
+                    parent_id,
+                    None,
+                    None,
+                    None,
+                    now,
+                    RuntimeEventPayload::SubagentCompleted {
                         child_thread_id: child_id.clone(),
                         child_status,
                         child_run_id: Some(child_run_id),
                         outcome: Some(outcome),
                         final_text,
                     },
-                });
+                ));
             }
         }
     }
