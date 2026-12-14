@@ -79,6 +79,16 @@ pub enum ContentBlock {
         text: String,
         extra: BTreeMap<String, Value>,
     },
+    /// A model's reasoning, kept apart from the text a person reads.
+    ///
+    /// The loop carries a `Thinking` block and never reads one: it is not the text of a message
+    /// (`SubagentCompleted.final_text` leaves it out), and whether a model is shown its own
+    /// earlier thinking again is the `Host`'s and the provider's business. What a provider wants
+    /// back with the block, such as a signature, travels in `extra`.
+    Thinking {
+        thinking: String,
+        extra: BTreeMap<String, Value>,
+    },
     ToolUse {
         call_id: ToolCallId,
         name: String,
@@ -100,8 +110,14 @@ pub enum ContentBlock {
     },
 }
 
-const KNOWN_CONTENT_BLOCK_TAGS: &[&str] =
-    &["text", "tool_use", "tool_result", "blob_ref", "unknown"];
+const KNOWN_CONTENT_BLOCK_TAGS: &[&str] = &[
+    "text",
+    "thinking",
+    "tool_use",
+    "tool_result",
+    "blob_ref",
+    "unknown",
+];
 
 impl Serialize for ContentBlock {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -113,6 +129,11 @@ impl Serialize for ContentBlock {
         enum ContentBlockWireRef<'a> {
             Text {
                 text: &'a str,
+                #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+                extra: &'a BTreeMap<String, Value>,
+            },
+            Thinking {
+                thinking: &'a str,
                 #[serde(skip_serializing_if = "BTreeMap::is_empty")]
                 extra: &'a BTreeMap<String, Value>,
             },
@@ -143,6 +164,9 @@ impl Serialize for ContentBlock {
         match self {
             Self::Text { text, extra } => {
                 ContentBlockWireRef::Text { text, extra }.serialize(serializer)
+            }
+            Self::Thinking { thinking, extra } => {
+                ContentBlockWireRef::Thinking { thinking, extra }.serialize(serializer)
             }
             Self::ToolUse {
                 call_id,
@@ -202,6 +226,14 @@ impl<'de> Deserialize<'de> for ContentBlock {
 
         #[derive(Deserialize)]
         #[serde(rename_all = "snake_case")]
+        struct ThinkingBlockWire {
+            thinking: String,
+            #[serde(default)]
+            extra: BTreeMap<String, Value>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
         struct ToolUseBlockWire {
             call_id: ToolCallId,
             name: String,
@@ -244,6 +276,14 @@ impl<'de> Deserialize<'de> for ContentBlock {
                     serde_json::from_value(value).map_err(D::Error::custom)?;
                 Ok(Self::Text {
                     text: wire.text,
+                    extra: wire.extra,
+                })
+            }
+            "thinking" => {
+                let wire: ThinkingBlockWire =
+                    serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(Self::Thinking {
+                    thinking: wire.thinking,
                     extra: wire.extra,
                 })
             }
@@ -293,6 +333,14 @@ impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// A `Thinking` block with nothing in `extra`.
+    pub fn thinking(thinking: impl Into<String>) -> Self {
+        Self::Thinking {
+            thinking: thinking.into(),
             extra: BTreeMap::new(),
         }
     }

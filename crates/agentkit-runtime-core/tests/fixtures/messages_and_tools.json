@@ -53,8 +53,10 @@
       {
         "type": "thinking",
         "thinking": "Let me verify the dependency closure.",
-        "signature": "sig_opaque_xyz",
-        "budget": null
+        "extra": {
+          "signature": "sig_opaque_xyz",
+          "budget": null
+        }
       },
       {
         "type": "unknown",
@@ -65,6 +67,10 @@
             null
           ]
         }
+      },
+      {
+        "type": "redacted_thinking",
+        "data": "opaque_encrypted_blob"
       }
     ],
     "provider_metadata": {

@@ -561,9 +561,10 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
         },
         extra: BTreeMap::from([("caption".to_string(), json!("architecture"))]),
     };
+    // A block this crate does not know (`thinking` has been one of its own since 0.3).
     let unknown_block: ContentBlock = serde_json::from_value(json!({
-        "type": "thinking",
-        "thinking": "opaque user block",
+        "type": "vendor_note",
+        "note": "opaque user block",
         "signature": "sig-01"
     }))
     .unwrap();

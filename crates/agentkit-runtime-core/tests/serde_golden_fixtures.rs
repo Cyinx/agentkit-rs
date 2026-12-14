@@ -158,15 +158,31 @@ fn golden_messages_blob_ref_provider_metadata_extra_and_unknown_variant_roundtri
         }
     );
 
-    // Verify unrecognized provider block ("type": "thinking") was captured losslessly as Unknown.
-    match &response.message.content[4] {
-        ContentBlock::Unknown { raw } => {
-            assert_eq!(raw["type"], "thinking");
-            assert_eq!(raw["thinking"], "Let me verify the dependency closure.");
-            assert_eq!(raw["signature"], "sig_opaque_xyz");
-            assert_eq!(raw["budget"], Value::Null);
+    // A thinking block is a block of its own: its text is the block's, and what the provider
+    // wants back with it (a signature, a budget) stays in `extra`, nulls included.
+    assert_eq!(
+        response.message.content[4],
+        ContentBlock::Thinking {
+            thinking: "Let me verify the dependency closure.".to_string(),
+            extra: BTreeMap::from([
+                (
+                    "signature".to_string(),
+                    Value::String("sig_opaque_xyz".to_string())
+                ),
+                ("budget".to_string(), Value::Null),
+            ]),
         }
-        other => panic!("expected ContentBlock::Unknown for thinking block, got {other:?}"),
+    );
+
+    // Verify an unrecognized provider block is still captured losslessly as Unknown.
+    match &response.message.content[6] {
+        ContentBlock::Unknown { raw } => {
+            assert_eq!(
+                raw,
+                &json!({"type": "redacted_thinking", "data": "opaque_encrypted_blob"})
+            );
+        }
+        other => panic!("expected ContentBlock::Unknown, got {other:?}"),
     }
 
     // Verify explicit `{"type": "unknown", "raw": ...}` also preserved losslessly.
@@ -188,7 +204,7 @@ fn golden_messages_blob_ref_provider_metadata_extra_and_unknown_variant_roundtri
     );
     assert_eq!(response.extra.get("null_marker"), Some(&Value::Null));
 
-    // Exact lossless round-trip back to JSON (including unrecognized "thinking" block!).
+    // Exact lossless round-trip back to JSON (the thinking block and the unrecognized one too).
     let reserialized = serde_json::to_value(&response).expect("reserialize ModelResponse");
     assert_eq!(reserialized, expected_json);
     assert_schema_keys_snake_case(&reserialized, "messages_and_tools");
@@ -209,6 +225,19 @@ fn golden_messages_blob_ref_provider_metadata_extra_and_unknown_variant_roundtri
     assert_eq!(colliding_val["type"], "unknown");
     let colliding_rt: ContentBlock = serde_json::from_value(colliding_val).unwrap();
     assert_eq!(colliding_rt, colliding);
+
+    // `"thinking"` now names a known block, so an `Unknown` whose raw object carries that tag
+    // is written wrapped too, exactly as one that collides with `"text"`.
+    let mistagged = ContentBlock::Unknown {
+        raw: json!({"type": "thinking", "budget": null}),
+    };
+    let mistagged_val = serde_json::to_value(&mistagged).unwrap();
+    assert_eq!(mistagged_val["type"], "unknown");
+    let mistagged_rt: ContentBlock = serde_json::from_value(mistagged_val).unwrap();
+    assert_eq!(mistagged_rt, mistagged);
+
+    // A `thinking` object without its text is not a Thinking block.
+    assert!(serde_json::from_value::<ContentBlock>(json!({"type": "thinking"})).is_err());
 }
 
 #[derive(Deserialize)]

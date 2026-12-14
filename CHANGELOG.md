@@ -4,6 +4,21 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-15
+
+**No API is removed relative to `0.2.0`.** One block reads differently: a `thinking` block is `ContentBlock::Thinking`, no longer `Unknown`.
+
+### Added
+
+- `ContentBlock::Thinking { thinking, extra }`: a model's reasoning as a block of its own beside `Text`, on the wire as `{"type": "thinking", "thinking": "…", "extra": {…}}` ([ADR-0005](docs/adr/0005-thinking-is-a-block-of-its-own-and-the-loop-only-carries-it.md)). The loop carries it and never reads it: it is not the text of a message (`SubagentCompleted.final_text` leaves it out), it neither opens nor closes an assistant-tool group, and a Fork's seed copies it with its entry. Whether a model is shown its earlier thinking again is the `Host`'s and its provider adapters' business; what a provider wants back with a block, a signature for one, travels in `extra`. `ContentBlock::thinking(…)` builds one.
+- `tests/thinking_block.rs`: the block through the loop's external interface.
+
+### Changed
+
+- A `thinking` object no longer reads as `ContentBlock::Unknown`. A field a provider put beside `thinking` at the top level of the object is dropped, as it always was from a known block; a `Host` that needs one writes it under `extra`.
+- A `ContentBlock::Unknown` whose raw object carries the `thinking` tag is written wrapped as `{"type": "unknown", "raw": …}`, like one that collides with any other known tag.
+- The message golden fixture keeps its thinking block with the provider's fields under `extra`, and carries a `redacted_thinking` block for what is still unknown.
+
 ## [0.2.0] - 2026-12-08
 
 **Everything below is breaking relative to `0.1.1`.**

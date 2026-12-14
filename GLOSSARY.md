@@ -48,6 +48,12 @@ _Avoid_: Callback, EffectResult
 An authoritative state fact confirmed and emitted by the Runtime during a step.
 _Avoid_: Notification, StreamDelta
 
+### Transcript Content
+
+**Thinking**:
+A model's reasoning, recorded in a transcript as a block of its own beside the text a person reads. The Runtime carries it and never reads it: it is not the text of a message, and whether a model is shown its earlier Thinking again is decided outside the Runtime.
+_Avoid_: Reasoning (as the name of the block), ReasoningContent, ChainOfThought, HiddenText
+
 ### Mid-Run Control & Lifecycle
 
 **WaitingApproval**:
