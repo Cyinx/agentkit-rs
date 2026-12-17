@@ -10,6 +10,7 @@ impl Runtime {
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
+        finalize: Option<&str>,
         // Stale incarnation: idempotently ignore + emit diagnostic event.
         if result.runtime_incarnation < self.runtime_incarnation {
             self.emit_ignored_result(&result, IgnoredResultReason::StaleIncarnation, now, output);
@@ -43,6 +44,7 @@ impl Runtime {
                     now,
                     output,
                 );
+                    finalize,
             }
             OperationResultPayload::AuthorizeTool(auth_res) => {
                 self.handle_authorize_tool_result(
@@ -70,6 +72,7 @@ impl Runtime {
                     now,
                     output,
                 );
+                    finalize,
             }
         }
     }
@@ -154,6 +157,7 @@ impl Runtime {
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
+        finalize: Option<&str>,
         let Some(thread) = self.threads.get_mut(&thread_id) else {
             return;
         };
@@ -236,6 +240,7 @@ impl Runtime {
                         ToolBatch::new(
                             tool_calls,
                             &self.config.tools,
+                            finalize,
                             self.config.tool_authorization_mode,
                             self.config.enable_collab_tools,
                             assistant_entry_id,
@@ -276,7 +281,8 @@ impl Runtime {
                 // Automatic overflow compaction: ONLY when auto_compact_on_overflow == true,
                 // zero partial output was emitted downstream, and this run has not already
                 // attempted overflow compaction (prevents ContextOverflow infinite loops).
-                let can_overflow_compact = failure_kind == ModelFailureKind::ContextOverflow
+                let can_overflow_compact = finalize.is_none()
+                    && failure_kind == ModelFailureKind::ContextOverflow
                     && !model_res.emitted_partial_output
                     && self.config.compaction_policy.auto_compact_on_overflow
                     && run.overflow_compactions == 0;
@@ -323,7 +329,8 @@ impl Runtime {
 
                 let retries_remaining =
                     run.attempt.saturating_sub(1) < self.config.model_retry_policy.max_retries;
-                let can_retry = !model_res.emitted_partial_output
+                let can_retry = finalize.is_none()
+                    && !model_res.emitted_partial_output
                     && failure_kind.is_retryable()
                     && retries_remaining;
 
@@ -395,60 +402,69 @@ impl Runtime {
             .get_mut(&thread_id)
             .and_then(|t| t.active_run.as_mut())
         {
-            if !run.pending_steers.is_empty() {
-                run.step_id = self.counters.alloc_step_id();
-                run.attempt = 1;
-                run.phase = RunPhase::AwaitModel;
-                run.needs_model_dispatch = true;
-                return;
-            }
-            if let Some(follow_up) = run.pending_follow_ups.pop_front() {
-                let next_step_id = self.counters.alloc_step_id();
-                let follow_up_command_id = follow_up.command_id;
-                run.step_id = next_step_id;
-                run.attempt = 1;
-                run.phase = RunPhase::AwaitModel;
-                run.needs_model_dispatch = true;
-
-                let user_message = CanonicalMessage {
-                    role: MessageRole::User,
-                    content: follow_up.content,
-                    provider_metadata: BTreeMap::new(),
-                    extra: BTreeMap::new(),
-                };
-                if let Some(fu_entry_id) = self.append_entry(
-                    &thread_id,
-                    Some(run_id),
-                    Some(next_step_id),
-                    TranscriptEntryKind::Message {
-                        message: user_message,
-                    },
-                    now,
-                    output,
-                ) {
-                    output.events.push(self.durable_event(
-                        thread_id.clone(),
-                        Some(follow_up_command_id.clone()),
-                        Some(run_id),
-                        Some(next_step_id),
-                        now,
-                        RuntimeEventPayload::MessageAppended {
-                            entry_id: fu_entry_id,
-                            role: MessageRole::User,
-                        },
-                    ));
-                    output.events.push(self.durable_event(
-                        thread_id,
-                        Some(follow_up_command_id),
-                        Some(run_id),
-                        Some(next_step_id),
-                        now,
-                        RuntimeEventPayload::FollowUpApplied {
-                            entry_id: fu_entry_id,
-                        },
-                    ));
+            if finalize.is_some() {
+                // Pending steers/follow-ups would continue the run with a new model call,
+                // which finalization forbids; leave the run active for final settlement.
+                if !run.pending_steers.is_empty() || !run.pending_follow_ups.is_empty() {
+                    return;
                 }
-                return;
+            } else {
+                if !run.pending_steers.is_empty() {
+                    run.step_id = self.counters.alloc_step_id();
+                    run.attempt = 1;
+                    run.phase = RunPhase::AwaitModel;
+                    run.needs_model_dispatch = true;
+                    return;
+                }
+                if let Some(follow_up) = run.pending_follow_ups.pop_front() {
+                    let next_step_id = self.counters.alloc_step_id();
+                    let follow_up_command_id = follow_up.command_id;
+                    run.step_id = next_step_id;
+                    run.attempt = 1;
+                    run.phase = RunPhase::AwaitModel;
+                    run.needs_model_dispatch = true;
+
+        finalize: Option<&str>,
+                    let user_message = CanonicalMessage {
+                        role: MessageRole::User,
+                        content: follow_up.content,
+                        provider_metadata: BTreeMap::new(),
+                        extra: BTreeMap::new(),
+                    };
+                    if let Some(fu_entry_id) = self.append_entry(
+                        &thread_id,
+                        Some(run_id),
+                        Some(next_step_id),
+                        TranscriptEntryKind::Message {
+                            message: user_message,
+                        },
+                        now,
+                        output,
+                    ) {
+                        output.events.push(self.durable_event(
+                            thread_id.clone(),
+                            Some(follow_up_command_id.clone()),
+                            Some(run_id),
+                            Some(next_step_id),
+                            now,
+                            RuntimeEventPayload::MessageAppended {
+                                entry_id: fu_entry_id,
+                                role: MessageRole::User,
+                            },
+                        ));
+                        output.events.push(self.durable_event(
+                            thread_id,
+                            Some(follow_up_command_id),
+                            Some(run_id),
+                            Some(next_step_id),
+                            now,
+                            RuntimeEventPayload::FollowUpApplied {
+                                entry_id: fu_entry_id,
+                            },
+                        ));
+                    }
+                    return;
+                }
             }
         }
 
@@ -478,7 +494,8 @@ impl Runtime {
             output,
         );
 
-        let started_threshold_compact = threshold_reached
+        let started_threshold_compact = finalize.is_none()
+            && threshold_reached
             && self.start_compaction(
                 thread_id.clone(),
                 CompactionReason::Threshold,
@@ -488,7 +505,8 @@ impl Runtime {
                 output,
             );
 
-        if !started_threshold_compact
+        if finalize.is_none()
+            && !started_threshold_compact
             && let Some(next_prompt) = self
                 .threads
                 .get_mut(&thread_id)

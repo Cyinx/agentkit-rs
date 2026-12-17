@@ -260,6 +260,7 @@ impl Runtime {
         &mut self,
         command: RuntimeCommand,
         now: LogicalTime,
+        finalizing: bool,
         output: &mut StepOutput,
     ) {
         let command_id = command.command_id().clone();
@@ -299,6 +300,10 @@ impl Runtime {
                     self.handle_resolve_approval(cmd, now, output).err()
                 }
                 RuntimeCommand::Wait(cmd) => self.handle_wait_command(cmd, now, output).err(),
+                // Finalization must not start new compaction work.
+                RuntimeCommand::Compact(_) if finalizing => Some(CoreError::Finalizing {
+                    command: "compact".to_string(),
+                }),
                 RuntimeCommand::Compact(cmd) => self.handle_compact(cmd, now, output).err(),
             },
         };

@@ -236,6 +236,9 @@ pub enum CoreError {
         command: String,
     },
 
+    #[error("cannot start `{command}` during finalization")]
+    Finalizing { command: String },
+
     #[error("wrong operation kind for {operation_id}: expected {expected:?}, got {actual:?}")]
     #[serde(rename = "wrong_kind")]
     WrongOperationKind {
@@ -374,6 +377,7 @@ impl CoreError {
             Self::ThreadBusy { .. } => "busy",
             Self::ThreadClosed { .. } => "thread_closed",
             Self::InvalidStateForCommand { .. } => "invalid_state_for_command",
+            Self::Finalizing { .. } => "finalizing",
             Self::WrongOperationKind { .. } => "wrong_kind",
             Self::UnknownOperationId { .. } => "unknown_operation_id",
             Self::MismatchedThreadId { .. } => "mismatched_thread_id",

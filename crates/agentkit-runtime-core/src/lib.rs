@@ -74,7 +74,7 @@ pub use protocol::{
     ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome,
     ToolOperationResult, WaitCommand,
 };
-pub use runtime::Runtime;
+pub use runtime::{Runtime, StepMode};
 pub use types::{
     AttachThreadSpec, BlobRef, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS,
     DurabilityClass, GraphView, MessageRole, ModelResponse, ModelRetryPolicy, PendingApprovalView,

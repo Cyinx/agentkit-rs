@@ -45,11 +45,23 @@ mod collab_tools;
 mod commands;
 mod compaction;
 mod deadlines;
+mod finalize;
 mod recover;
 mod results;
 mod settle;
 mod slots;
 mod state;
+
+/// How [`Runtime::step_with_mode`] treats work that would need a new external operation.
+///
+/// [`StepMode::Normal`] is the ordinary step semantics preserved by [`Runtime::step`].
+/// [`StepMode::Finalize`] admits and settles already-received inputs in this step, preserving
+/// runs that can finish naturally, but refuses to allocate new external work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepMode {
+    Normal,
+    Finalize { reason: String },
+}
 
 use self::state::{
     ActiveCompaction, ActiveRun, CollabActionProgress, QueuedUserInput, RunStepContext,
@@ -364,6 +376,26 @@ impl Runtime {
     /// other than the logical clock moved: a tick that only advances time and ignores stale
     /// receipts reports `false`.
     pub fn step(&mut self, logical_time: LogicalTime) -> Result<StepOutput, CoreError> {
+        self.step_with_mode(logical_time, StepMode::Normal)
+    }
+
+    /// Runs the deterministic state machine in `mode`.
+    ///
+    /// `Normal` preserves [`Runtime::step`] semantics. `Finalize` processes deadlines, already
+    /// arrived results, and already ingested commands with the same admission and revalidation
+    /// rules, but applies finalization before allocating new external work: it keeps runs that
+    /// complete naturally, preserves quiescent valid approvals, and aborts or settles everything
+    /// else without emitting model, authorization, tool, collaboration, compaction, or retry
+    /// operations (cancellations of existing work are allowed).
+    pub fn step_with_mode(
+        &mut self,
+        logical_time: LogicalTime,
+        mode: StepMode,
+    ) -> Result<StepOutput, CoreError> {
+        let finalize_reason = match &mode {
+            StepMode::Normal => None,
+            StepMode::Finalize { reason } => Some(reason.as_str()),
+        };
         // Phase 1: Monotonic time validation with zero state change on failure.
         if logical_time < self.last_logical_time {
             return Err(CoreError::NonMonotonicTime {
@@ -390,7 +422,7 @@ impl Runtime {
         let mut remaining_results = Vec::new();
         for res in buffered_results {
             if res.operation_kind == OperationKind::RunTool {
-                self.apply_operation_result(res, logical_time, &mut output);
+                self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
             } else {
                 remaining_results.push(res);
             }
@@ -429,28 +461,33 @@ impl Runtime {
             }
         }
 
+        let finalizing = finalize_reason.is_some();
         for cmd in abort_close_commands {
-            self.apply_command(cmd, logical_time, &mut output);
+            self.apply_command(cmd, logical_time, finalizing, &mut output);
         }
         for cmd in resolve_approval_commands {
-            self.apply_command(cmd, logical_time, &mut output);
+            self.apply_command(cmd, logical_time, finalizing, &mut output);
         }
         for res in non_model_results {
-            self.apply_operation_result(res, logical_time, &mut output);
+            self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
         }
         for cmd in mid_run_commands {
-            self.apply_command(cmd, logical_time, &mut output);
+            self.apply_command(cmd, logical_time, finalizing, &mut output);
         }
         for res in model_results {
-            self.apply_operation_result(res, logical_time, &mut output);
+            self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
         }
         for cmd in normal_commands {
-            self.apply_command(cmd, logical_time, &mut output);
+            self.apply_command(cmd, logical_time, finalizing, &mut output);
         }
 
-        // Phase 5: Grant available concurrency slots (FIFO), advance threads deterministically,
-        // then compute the earliest pending wakeup.
-        self.phase_advance_threads(logical_time, &mut output);
+        // Phase 5: Grant available concurrency slots (FIFO) and advance threads
+        // deterministically, or settle all remaining work without starting new external work.
+        // Then compute the earliest pending wakeup.
+        match finalize_reason {
+            Some(reason) => self.phase_finalize(reason, logical_time, &mut output),
+            None => self.phase_advance_threads(logical_time, &mut output),
+        }
         self.phase_compute_wakeup(&mut output);
 
         output.state_changed = self.step_changed_durable_state(&output);

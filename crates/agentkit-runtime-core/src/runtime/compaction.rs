@@ -139,12 +139,14 @@ impl Runtime {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_compaction_result(
         &mut self,
         thread_id: ThreadId,
         operation_id: OperationId,
         comp_res: CompactionOperationResult,
         now: LogicalTime,
+        finalize: Option<&str>,
         output: &mut StepOutput,
     ) {
         let Some(comp) = self.threads.get_mut(&thread_id).and_then(|t| {
@@ -301,7 +303,16 @@ impl Runtime {
                 thread.active_run = Some(suspended_run);
                 thread.queued_prompts.extend(queued_prompts);
             }
-            self.enqueue_slot_waiter(thread_id, is_sub);
+            if finalize.is_none() {
+                self.enqueue_slot_waiter(thread_id, is_sub);
+            }
+        } else if finalize.is_some() {
+            // Finalization completes the compaction but must not auto-dequeue a new run.
+            if let Some(thread) = self.threads.get_mut(&thread_id) {
+                thread.status = comp.return_status_on_idle;
+                thread.queued_prompts.extend(queued_prompts);
+            }
+            self.on_thread_became_wakeable(&thread_id, None, now, output);
         } else if let Some(first_prompt) = queued_prompts.pop_front() {
             if let Some(thread) = self.threads.get_mut(&thread_id) {
                 thread.status = ThreadStatus::Idle;
