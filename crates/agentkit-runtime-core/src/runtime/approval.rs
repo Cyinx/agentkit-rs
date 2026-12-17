@@ -77,6 +77,7 @@ impl Runtime {
         if let Some(rec) = self.issued_ops.get_mut(&cmd.operation_id) {
             rec.status = IssuedOpStatus::Completed;
         }
+        output.call_facts.extend(res.call_facts);
         for payload in res.events {
             output.events.push(self.durable_event(
                 cmd.thread_id.clone(),

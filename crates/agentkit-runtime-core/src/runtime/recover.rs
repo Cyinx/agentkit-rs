@@ -4,14 +4,48 @@
 
 use super::*;
 use crate::checkpoint::{
-    ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CoreCheckpoint,
-    RecoveryPolicy, WaitSourceCheckpoint,
+    ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CheckpointExecutionFact,
+    CoreCheckpoint, CoreCheckpointV3, RecoveryPolicy, SCHEMA_VERSION, WaitSourceCheckpoint,
 };
 use crate::identity::CallScope;
 use crate::tool_batch::{BatchExecContext, QuiescentApprovalRecovery};
 
 /// Why unfinished work is settled the way it is during recovery.
 const RECOVER_INTERRUPTED: &str = "interrupted during runtime recovery";
+
+/// Checkpoint forms accepted by [`Runtime::recover`]: the existing v2 `CoreCheckpoint` and
+/// the explicit v3 form decoded by [`crate::checkpoint::decode_checkpoint_str`].
+pub trait RecoverCheckpoint {
+    /// Validates the checkpoint and returns its shared body plus retained execution
+    /// facts (empty for legacy v2 form).
+    fn into_recovery_parts(
+        self,
+    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError>;
+}
+
+impl RecoverCheckpoint for CoreCheckpoint {
+    fn into_recovery_parts(
+        self,
+    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError> {
+        self.validate()?;
+        Ok((self, Vec::new()))
+    }
+}
+
+impl RecoverCheckpoint for CoreCheckpointV3 {
+    fn into_recovery_parts(
+        self,
+    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError> {
+        self.validate()?;
+        let CoreCheckpointV3 {
+            mut body,
+            execution_facts,
+            ..
+        } = self;
+        body.schema_version = SCHEMA_VERSION;
+        Ok((body, execution_facts))
+    }
+}
 
 /// One `Thread`'s checkpoint slice, held back until the recovery pass reaches that thread.
 struct RecoverPayload {
@@ -41,9 +75,41 @@ impl Runtime {
     ///
     /// The returned `state_changed` is always `true`: the incarnation bump alone is a durable
     /// change the caller has to commit.
-    pub fn recover(
+    pub fn recover<C: RecoverCheckpoint>(
+        config: RuntimeConfig,
+        checkpoint: C,
+        active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
+        logical_time: LogicalTime,
+        policy: RecoveryPolicy,
+    ) -> Result<(Self, StepOutput), CoreError> {
+        let (checkpoint, execution_facts) = checkpoint.into_recovery_parts()?;
+        Self::recover_internal(
+            config,
+            checkpoint,
+            &execution_facts,
+            active_entries,
+            logical_time,
+            policy,
+        )
+    }
+
+    /// Recovers from an explicitly decoded v3 checkpoint, restoring retained execution
+    /// operation identities for completed items of active/suspended batches. Legacy v2
+    /// checkpoints continue to use [`Runtime::recover`] and stay marked `legacy_partial`.
+    pub fn recover_v3(
+        config: RuntimeConfig,
+        checkpoint: CoreCheckpointV3,
+        active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
+        logical_time: LogicalTime,
+        policy: RecoveryPolicy,
+    ) -> Result<(Self, StepOutput), CoreError> {
+        Self::recover(config, checkpoint, active_entries, logical_time, policy)
+    }
+
+    fn recover_internal(
         config: RuntimeConfig,
         checkpoint: CoreCheckpoint,
+        execution_facts: &[CheckpointExecutionFact],
         active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
         logical_time: LogicalTime,
         policy: RecoveryPolicy,
@@ -151,12 +217,19 @@ impl Runtime {
                 deferred_waiters.push((tid.clone(), payload));
                 continue;
             }
-            runtime.recover_thread_non_wait(tid, payload, logical_time, policy, &mut output);
+            runtime.recover_thread_non_wait(
+                tid,
+                payload,
+                logical_time,
+                policy,
+                execution_facts,
+                &mut output,
+            );
         }
 
         // Pass B: waiters, now that every descendant status is final.
         for (tid, payload) in deferred_waiters {
-            runtime.recover_thread_wait(&tid, payload, logical_time, &mut output);
+            runtime.recover_thread_wait(&tid, payload, logical_time, execution_facts, &mut output);
         }
 
         runtime.phase_compute_wakeup(&mut output);
@@ -164,12 +237,14 @@ impl Runtime {
         Ok((runtime, output))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn recover_thread_non_wait(
         &mut self,
         tid: &ThreadId,
         payload: RecoverPayload,
         now: LogicalTime,
         policy: RecoveryPolicy,
+        execution_facts: &[CheckpointExecutionFact],
         output: &mut StepOutput,
     ) {
         let RecoverPayload {
@@ -253,6 +328,7 @@ impl Runtime {
                         self.runtime_incarnation.0.saturating_sub(1),
                     ),
                 });
+                batch.apply_execution_facts(tid, run_id, step_id, execution_facts);
             }
             let ctx = RunStepContext {
                 thread_id: tid,
@@ -278,7 +354,12 @@ impl Runtime {
                     &mut self.counters,
                 );
                 match recovery {
-                    QuiescentApprovalRecovery::Preserved { dispatches, events } => {
+                    QuiescentApprovalRecovery::Preserved {
+                        dispatches,
+                        events,
+                        call_facts,
+                    } => {
+                        output.call_facts.extend(call_facts);
                         for payload in events {
                             output.events.push(self.durable_event(
                                 tid.clone(),
@@ -312,7 +393,12 @@ impl Runtime {
                             thread.active_run = Some(recovered_run);
                         }
                     }
-                    QuiescentApprovalRecovery::ExpiredAndSettled { events, reason } => {
+                    QuiescentApprovalRecovery::ExpiredAndSettled {
+                        events,
+                        call_facts,
+                        reason,
+                    } => {
+                        output.call_facts.extend(call_facts);
                         for payload in events {
                             output.events.push(self.durable_event(
                                 tid.clone(),
@@ -339,6 +425,7 @@ impl Runtime {
             let mut aggregate_se = SideEffectStatus::None;
             if let Some(mut batch) = batch {
                 let settle = batch.settle_for_recover(RECOVER_INTERRUPTED);
+                output.call_facts.extend(settle.call_facts);
                 for payload in settle.events {
                     output.events.push(self.durable_event(
                         tid.clone(),
@@ -396,6 +483,7 @@ impl Runtime {
         tid: &ThreadId,
         payload: RecoverPayload,
         now: LogicalTime,
+        execution_facts: &[CheckpointExecutionFact],
         output: &mut StepOutput,
     ) {
         let RecoverPayload {
@@ -475,19 +563,22 @@ impl Runtime {
                             self.runtime_incarnation.0.saturating_sub(1),
                         ),
                     });
-                    if let Some(payload) =
+                    batch.apply_execution_facts(tid, run_id, step_id, execution_facts);
+                    if let Some(settlement) =
                         batch.complete_collab_ok(call_index, result_json, SideEffectStatus::None)
                     {
+                        output.call_facts.push(settlement.fact);
                         output.events.push(self.durable_event(
                             tid.clone(),
                             Some(trigger_command_id.clone()),
                             Some(run_id),
                             Some(step_id),
                             now,
-                            payload,
+                            settlement.event,
                         ));
                     }
                     let settle = batch.settle_for_recover(RECOVER_INTERRUPTED);
+                    output.call_facts.extend(settle.call_facts);
                     for payload in settle.events {
                         output.events.push(self.durable_event(
                             tid.clone(),

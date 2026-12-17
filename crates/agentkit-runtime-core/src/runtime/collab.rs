@@ -344,7 +344,7 @@ impl Runtime {
                         return;
                     };
                     let is_sub = thread.parent_thread_id.is_some();
-                    let completion_ev = thread
+                    let completion = thread
                         .active_run
                         .as_mut()
                         .and_then(|r| r.tool_batch.as_mut())
@@ -361,17 +361,18 @@ impl Runtime {
                             run.run_timeout.pause(now);
                         }
                     }
-                    (completion_ev, wake_for_slot, is_sub)
+                    (completion, wake_for_slot, is_sub)
                 };
 
-                if let Some(ev_payload) = wake_info.0 {
+                if let Some(settlement) = wake_info.0 {
+                    output.call_facts.push(settlement.fact);
                     output.events.push(self.durable_event(
                         waiter_id.clone(),
                         Some(trigger_command_id),
                         Some(run_id),
                         Some(step_id),
                         now,
-                        ev_payload,
+                        settlement.event,
                     ));
                 }
                 if wake_info.1 {

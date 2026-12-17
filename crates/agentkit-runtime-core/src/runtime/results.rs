@@ -100,13 +100,14 @@ impl Runtime {
         let step_id = run.step_id;
         let trigger_command_id = run.trigger_command_id.clone();
 
-        let payloads = batch.apply_authorize_result(
+        let batch_out = batch.apply_authorize_result(
             operation_id,
             auth_res,
             now,
             self.config.default_approval_timeout_ms,
         );
-        for payload in payloads {
+        output.call_facts.extend(batch_out.call_facts);
+        for payload in batch_out.events {
             output.events.push(self.durable_event(
                 thread_id.clone(),
                 Some(trigger_command_id.clone()),
@@ -139,14 +140,15 @@ impl Runtime {
         let step_id = run.step_id;
         let trigger_command_id = run.trigger_command_id.clone();
 
-        if let Some(payload) = batch.apply_tool_result(operation_id, tool_res) {
+        if let Some(settlement) = batch.apply_tool_result(operation_id, tool_res) {
+            output.call_facts.push(settlement.fact);
             output.events.push(self.durable_event(
                 thread_id,
                 Some(trigger_command_id),
                 Some(run_id),
                 Some(step_id),
                 now,
-                payload,
+                settlement.event,
             ));
         }
     }

@@ -431,6 +431,7 @@ fn request_approval_has_no_operation_result_and_resolve_approval_rejects_all_mis
         attempt: None,
         payload: OperationResultPayload::RunTool(ToolOperationResult {
             outcome: Ok(json!({})),
+            evidence: None,
         }),
     };
     assert!(matches!(

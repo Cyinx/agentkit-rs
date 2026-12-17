@@ -671,6 +671,15 @@ fn finalize_keeps_approved_decision_and_settles_unstarted_tool_once() {
         1,
         "approved-unstarted tool settles once"
     );
+    assert_eq!(
+        finalized
+            .call_facts
+            .iter()
+            .map(|fact| fact.disposition)
+            .collect::<Vec<_>>(),
+        vec![agentkit_runtime_core::CallDisposition::NotStarted],
+        "the approved but unstarted tool keeps its decision and not-started disposition"
+    );
     assert!(finalized.events.iter().any(|event| matches!(
         &event.payload,
         RuntimeEventPayload::ToolCallCompleted {
@@ -703,5 +712,213 @@ fn finalize_keeps_approved_decision_and_settles_unstarted_tool_once() {
             .count(),
         1,
         "the approved tool is paired exactly once"
+    );
+}
+
+#[test]
+fn finalize_settles_retryable_model_failure_as_shutdown_without_retry() {
+    let config = RuntimeConfig::new(SessionId::new("session-finalize-retry"));
+    let mut runtime = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
+    let root = ThreadId::new("root");
+    runtime
+        .attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
+    runtime
+        .ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+            CommandId::new("prompt"),
+            root.clone(),
+            "retry me",
+        )))
+        .expect("prompt");
+    let step = runtime
+        .step(LogicalTime::from_millis(100))
+        .expect("model step");
+    let model = match find_op(&step, |op| matches!(op, Operation::RunModel(_))) {
+        Operation::RunModel(model) => model.clone(),
+        _ => unreachable!(),
+    };
+    runtime
+        .ingest_result(OperationResult::model_err(
+            model.runtime_incarnation,
+            model.operation_id,
+            root.clone(),
+            model.run_id,
+            model.step_id,
+            model.attempt,
+            false,
+            agentkit_runtime_core::OperationError::model(
+                agentkit_runtime_core::ModelFailureKind::RateLimited,
+                "slow down",
+            ),
+        ))
+        .expect("model error");
+    let finalized = runtime
+        .step_with_mode(
+            LogicalTime::from_millis(110),
+            StepMode::Finalize {
+                reason: "daemon shutdown".to_string(),
+            },
+        )
+        .expect("finalize");
+    assert!(
+        finalized.operations.is_empty(),
+        "{:?}",
+        finalized.operations
+    );
+    assert!(!finalized.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::ModelRetryScheduled { .. }
+    )));
+    assert!(finalized.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::RunSettled {
+            outcome: RunOutcome::Aborted {
+                reason: Some(reason),
+                ..
+            },
+            ..
+        } if reason == "daemon shutdown"
+    )));
+    assert_eq!(
+        runtime.inspect_thread(&root).unwrap().status,
+        ThreadStatus::Idle
+    );
+}
+
+#[test]
+fn finalize_expires_quiescent_approval_once_without_starting_tool() {
+    let config = RuntimeConfig::new(SessionId::new("session-finalize-expired")).with_tool(
+        agentkit_runtime_core::ToolSpec {
+            name: "danger".to_string(),
+            read_only: false,
+            sequential: false,
+            interrupts_run: false,
+            schema_version: None,
+            metadata: Default::default(),
+        },
+    );
+    let mut runtime = Runtime::new(config, LogicalTime::from_millis(100)).expect("runtime");
+    let root = ThreadId::new("root");
+    runtime
+        .attach_thread(AttachThreadSpec::new(root.clone()))
+        .expect("attach");
+    runtime
+        .ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+            CommandId::new("prompt"),
+            root.clone(),
+            "call danger",
+        )))
+        .expect("prompt");
+    let step = runtime
+        .step(LogicalTime::from_millis(100))
+        .expect("model step");
+    let model = match find_op(&step, |op| matches!(op, Operation::RunModel(_))) {
+        Operation::RunModel(model) => model.clone(),
+        _ => unreachable!(),
+    };
+    runtime
+        .ingest_result(OperationResult::model_ok(
+            model.runtime_incarnation,
+            model.operation_id,
+            root.clone(),
+            model.run_id,
+            model.step_id,
+            model.attempt,
+            false,
+            tool_call_response(),
+        ))
+        .expect("model");
+    let step = runtime
+        .step(LogicalTime::from_millis(110))
+        .expect("auth step");
+    let auth = match find_op(&step, |op| matches!(op, Operation::AuthorizeTool(_))) {
+        Operation::AuthorizeTool(op) => op.clone(),
+        _ => unreachable!(),
+    };
+    runtime
+        .ingest_result(OperationResult::authorize_tool_ok(
+            auth.runtime_incarnation,
+            auth.operation_id,
+            root.clone(),
+            auth.run_id,
+            auth.step_id,
+            auth.call_id.clone(),
+            ToolAuthorizationDecision::require_approval(serde_json::json!({}), "pol-1")
+                .expect("require approval")
+                .with_approval_timeout_ms(50),
+        ))
+        .expect("authorize");
+    let step = runtime
+        .step(LogicalTime::from_millis(120))
+        .expect("approval request");
+    assert!(
+        step.operations
+            .iter()
+            .any(|op| matches!(op, Operation::RequestApproval(_)))
+    );
+    assert_eq!(
+        runtime.inspect_thread(&root).unwrap().status,
+        ThreadStatus::WaitingApproval
+    );
+    let finalized = runtime
+        .step_with_mode(
+            LogicalTime::from_millis(200),
+            StepMode::Finalize {
+                reason: "daemon shutdown".to_string(),
+            },
+        )
+        .expect("finalize");
+    assert!(
+        finalized.operations.is_empty(),
+        "{:?}",
+        finalized.operations
+    );
+    assert!(finalized.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::ApprovalResolved {
+            outcome: agentkit_runtime_core::ApprovalResolutionOutcome::Expired,
+            ..
+        }
+    )));
+    assert!(finalized.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::ToolCallCompleted {
+            is_error: true,
+            side_effect_status: SideEffectStatus::None,
+            error_code: Some(code),
+            ..
+        } if code == "approval_expired"
+    )));
+    assert_eq!(
+        finalized
+            .call_facts
+            .iter()
+            .map(|fact| fact.disposition)
+            .collect::<Vec<_>>(),
+        vec![agentkit_runtime_core::CallDisposition::NotStarted]
+    );
+    assert!(finalized.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::RunSettled {
+            outcome: RunOutcome::Aborted {
+                reason: Some(reason),
+                ..
+            },
+            ..
+        } if reason == "daemon shutdown"
+    )));
+    let view = runtime.inspect_thread(&root).unwrap();
+    assert_eq!(view.status, ThreadStatus::Idle);
+    assert!(runtime.pending_approvals().is_empty());
+    assert_eq!(
+        view.transcript
+            .iter()
+            .filter(|entry| matches!(
+                &entry.kind,
+                agentkit_runtime_core::TranscriptEntryKind::Message { message }
+                    if message.role == MessageRole::Tool
+            ))
+            .count(),
+        1
     );
 }

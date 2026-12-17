@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
 
-use crate::checkpoint::{CoreCheckpoint, SCHEMA_VERSION};
+use crate::checkpoint::{
+    CheckpointCoverage, CheckpointExecutionFact, CoreCheckpoint, CoreCheckpointV3, SCHEMA_VERSION,
+    SCHEMA_VERSION_V3,
+};
 use crate::collab::{
     ActiveWait, BuiltInCollabKind, ChildNotice, CloseAgentArgs, SPAWN_APPROVAL_POLICY_VERSION,
     SpawnAgentArgs, SpawnMode, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult, WaitSource,
@@ -62,6 +65,7 @@ pub enum StepMode {
     Normal,
     Finalize { reason: String },
 }
+pub use self::recover::RecoverCheckpoint;
 
 use self::state::{
     ActiveCompaction, ActiveRun, CollabActionProgress, QueuedUserInput, RunStepContext,
@@ -591,6 +595,47 @@ impl Runtime {
                 .collect(),
         }
     }
+    /// Writes the current checkpoint with complete execution coverage and retained execution
+    /// operation identities for completed items of active/suspended batches. v2 checkpoints
+    /// remain readable through [`crate::checkpoint::decode_checkpoint_value`] and
+    /// [`Runtime::recover`].
+    pub fn checkpoint_v3(&self) -> CoreCheckpointV3 {
+        let mut body = self.checkpoint();
+        body.schema_version = SCHEMA_VERSION_V3;
+        let mut execution_facts = Vec::new();
+        for thread in self.threads.values() {
+            let mut runs = Vec::new();
+            if let Some(run) = &thread.active_run {
+                runs.push(run);
+            }
+            if let Some(run) = thread
+                .active_compaction
+                .as_ref()
+                .and_then(|compaction| compaction.suspended_run.as_ref())
+            {
+                runs.push(run);
+            }
+            for run in runs {
+                let Some(batch) = &run.tool_batch else {
+                    continue;
+                };
+                for (call_index, execution_id) in batch.completed_execution_ids() {
+                    execution_facts.push(CheckpointExecutionFact {
+                        thread_id: thread.thread_id.clone(),
+                        run_id: run.run_id,
+                        step_id: run.step_id,
+                        call_index,
+                        execution_id,
+                    });
+                }
+            }
+        }
+        CoreCheckpointV3 {
+            body,
+            coverage: CheckpointCoverage::Complete,
+            execution_facts,
+        }
+    }
 
     /// Derives `state_changed` so that it never under-reports: an admitted command, a new
     /// thread or entry, any operation, any non-`Diagnostic` event, or an unobserved mutation
@@ -605,6 +650,7 @@ impl Runtime {
             || !output.new_threads.is_empty()
             || !output.new_entries.is_empty()
             || !output.operations.is_empty()
+            || !output.call_facts.is_empty()
             || output
                 .events
                 .iter()

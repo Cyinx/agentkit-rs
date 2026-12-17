@@ -155,6 +155,7 @@ impl Runtime {
         );
         let (run_id, step_id, trigger_command_id) =
             (run.run_id, run.step_id, run.trigger_command_id.clone());
+        output.call_facts.extend(adv.call_facts);
         for payload in adv.events {
             output.events.push(self.durable_event(
                 tid.clone(),

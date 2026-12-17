@@ -186,6 +186,7 @@ impl Runtime {
                         rec.status = IssuedOpStatus::TimedOut;
                     }
                 }
+                output.call_facts.extend(exp.call_facts);
                 for payload in exp.events {
                     output.events.push(self.durable_event(
                         tid.clone(),

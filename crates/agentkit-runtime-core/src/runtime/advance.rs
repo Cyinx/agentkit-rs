@@ -69,6 +69,7 @@ impl Runtime {
                         break;
                     };
 
+                    output.call_facts.extend(adv.call_facts);
                     for payload in adv.events {
                         output.events.push(self.durable_event(
                             tid.clone(),

@@ -504,20 +504,21 @@ impl Runtime {
         side_effect_status: SideEffectStatus,
         output: &mut StepOutput,
     ) {
-        let ev = self
+        let settlement = self
             .threads
             .get_mut(ctx.thread_id)
             .and_then(|t| t.active_run.as_mut())
             .and_then(|r| r.tool_batch.as_mut())
             .and_then(|b| b.complete_collab_ok(call_index, content, side_effect_status));
-        if let Some(payload) = ev {
+        if let Some(settlement) = settlement {
+            output.call_facts.push(settlement.fact);
             output.events.push(self.durable_event(
                 ctx.thread_id.clone(),
                 Some(ctx.trigger_cmd.clone()),
                 Some(ctx.run_id),
                 Some(ctx.step_id),
                 ctx.now,
-                payload,
+                settlement.event,
             ));
         }
     }
@@ -531,20 +532,21 @@ impl Runtime {
         side_effect_status: SideEffectStatus,
         output: &mut StepOutput,
     ) {
-        let ev = self
+        let settlement = self
             .threads
             .get_mut(ctx.thread_id)
             .and_then(|t| t.active_run.as_mut())
             .and_then(|r| r.tool_batch.as_mut())
             .and_then(|b| b.complete_collab_err(call_index, code, message, side_effect_status));
-        if let Some(payload) = ev {
+        if let Some(settlement) = settlement {
+            output.call_facts.push(settlement.fact);
             output.events.push(self.durable_event(
                 ctx.thread_id.clone(),
                 Some(ctx.trigger_cmd.clone()),
                 Some(ctx.run_id),
                 Some(ctx.step_id),
                 ctx.now,
-                payload,
+                settlement.event,
             ));
         }
     }

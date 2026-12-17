@@ -627,11 +627,151 @@ pub struct AuthorizeToolOperationResult {
     pub outcome: Result<ToolAuthorizationDecision, OperationError>,
 }
 
+/// Whether a tool call can be shown to have started and whether a final execution receipt
+/// was obtained. Command exit codes belong to the tool adapter and are never inferred here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallDisposition {
+    /// Proven not to have started (or no execution intent was ever issued).
+    NotStarted,
+    /// A final successful execution receipt returned.
+    ReturnedOk,
+    /// A final error execution receipt returned.
+    ReturnedError,
+    /// Execution started but ended without a final receipt (cancel/timeout/recovery).
+    Interrupted,
+}
+
+/// Effect scope that trusted evidence has not covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RemainingEffect {
+    /// No remaining object effect (not started, trusted read-only, or proven no change).
+    #[default]
+    None,
+    /// The call completed by contract without evidence of specific object changes.
+    Unverified,
+    /// A write may have happened and the remaining scope is not known.
+    Unknown,
+}
+
+/// Trusted, pure-data evidence supplied by the Host tool adapter for one execution receipt.
+///
+/// The Runtime never derives verified object changes from tool output text, tool names, exit
+/// codes, or model statements. Legacy receipts without evidence remain accepted and are
+/// classified conservatively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct ToolEvidence {
+    /// Trusted adapter/evidence source that produced the observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Opaque references to objects whose change the adapter verified (for example a path plus
+    /// content digest). Non-empty means a `verified` effect exists independently of
+    /// `remaining_effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_refs: Vec<String>,
+    /// Effect scope not covered by `verified_refs`.
+    #[serde(default)]
+    pub remaining_effect: RemainingEffect,
+    /// Description of the scope still unknown, when `remaining_effect` is `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_scope: Option<String>,
+    /// Why the remaining effect is unverified or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_reason: Option<String>,
+}
+
+impl ToolEvidence {
+    pub fn verified(verified_refs: Vec<String>) -> Self {
+        Self {
+            verified_refs,
+            ..Self::default()
+        }
+    }
+
+    pub fn unverified() -> Self {
+        Self {
+            remaining_effect: RemainingEffect::Unverified,
+            ..Self::default()
+        }
+    }
+
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            remaining_effect: RemainingEffect::Unknown,
+            uncertainty_reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    pub fn with_remaining_effect(mut self, remaining_effect: RemainingEffect) -> Self {
+        self.remaining_effect = remaining_effect;
+        self
+    }
+
+    pub fn with_unknown_scope(mut self, unknown_scope: impl Into<String>) -> Self {
+        self.unknown_scope = Some(unknown_scope.into());
+        self
+    }
+
+    pub fn with_uncertainty_reason(mut self, reason: impl Into<String>) -> Self {
+        self.uncertainty_reason = Some(reason.into());
+        self
+    }
+}
+
+/// First-settlement execution fact for one tool call.
+///
+/// Emitted once together with the matching `ToolCallCompleted` event, including facts for
+/// synthetic terminal outcomes produced by cancellation, timeout, shutdown, or recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CallFact {
+    /// Stable identity of the original tool call.
+    pub call: CallRef,
+    /// Operation identity of the actual `RunTool` execution intent, when one was issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<OpRef>,
+    pub disposition: CallDisposition,
+    /// Trusted adapter/evidence source that produced the evidence, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Verified object references reported by trusted Host evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_refs: Vec<String>,
+    /// Effect scope not covered by verified evidence or a trusted no-effect result.
+    #[serde(default)]
+    pub remaining_effect: RemainingEffect,
+    /// Description of the still-unknown scope, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_scope: Option<String>,
+    /// Explanation of why the remaining scope is unverified or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolOperationResult {
     #[serde(with = "snake_case_result")]
     pub outcome: Result<Value, OperationError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ToolEvidence>,
+}
+
+impl ToolOperationResult {
+    pub fn with_evidence(mut self, evidence: ToolEvidence) -> Self {
+        self.evidence = Some(evidence);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -806,8 +946,33 @@ impl OperationResult {
             attempt: None,
             payload: OperationResultPayload::RunTool(ToolOperationResult {
                 outcome: Ok(output),
+                evidence: None,
             }),
         }
+    }
+
+    /// Compatible tool success receipt carrying trusted, pure-data evidence from the adapter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_ok_with_evidence(
+        runtime_incarnation: RuntimeIncarnation,
+        operation_id: OperationId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        step_id: StepId,
+        call_id: ToolCallId,
+        output: Value,
+        evidence: ToolEvidence,
+    ) -> Self {
+        Self::tool_ok(
+            runtime_incarnation,
+            operation_id,
+            thread_id,
+            run_id,
+            step_id,
+            call_id,
+            output,
+        )
+        .with_tool_evidence(evidence)
     }
 
     pub fn tool_err(
@@ -830,8 +995,41 @@ impl OperationResult {
             attempt: None,
             payload: OperationResultPayload::RunTool(ToolOperationResult {
                 outcome: Err(error),
+                evidence: None,
             }),
         }
+    }
+
+    /// Compatible tool error receipt carrying trusted, pure-data evidence for partial effects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_err_with_evidence(
+        runtime_incarnation: RuntimeIncarnation,
+        operation_id: OperationId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        step_id: StepId,
+        call_id: ToolCallId,
+        error: OperationError,
+        evidence: ToolEvidence,
+    ) -> Self {
+        Self::tool_err(
+            runtime_incarnation,
+            operation_id,
+            thread_id,
+            run_id,
+            step_id,
+            call_id,
+            error,
+        )
+        .with_tool_evidence(evidence)
+    }
+
+    /// Attaches trusted tool evidence to a `RunTool` receipt; no-op for other result kinds.
+    pub fn with_tool_evidence(mut self, evidence: ToolEvidence) -> Self {
+        if let OperationResultPayload::RunTool(result) = &mut self.payload {
+            result.evidence = Some(evidence);
+        }
+        self
     }
 
     pub fn compaction_ok(
@@ -1216,6 +1414,10 @@ pub struct StepOutput {
     pub new_entries: Vec<ThreadEntryDelta>,
     pub operations: Vec<Operation>,
     pub events: Vec<RuntimeEvent>,
+    /// First-settlement execution facts for tool calls finalized during this step, paired with
+    /// their `ToolCallCompleted` events. Empty for legacy outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_facts: Vec<CallFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_wakeup: Option<LogicalTime>,
 }

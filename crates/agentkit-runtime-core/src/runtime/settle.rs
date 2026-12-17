@@ -69,6 +69,7 @@ impl Runtime {
                 payload,
             ));
         }
+        output.call_facts.extend(cancel_res.call_facts);
         let aggregate_side_effect_status = cancel_res.aggregate_side_effect_status;
         self.commit_tool_batch_to_transcript(ctx, batch, output);
         (cancel_res.ops_to_cancel, aggregate_side_effect_status)

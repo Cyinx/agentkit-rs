@@ -646,6 +646,7 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         }],
         operations: Vec::new(),
         events: Vec::new(),
+        call_facts: Vec::new(),
         next_wakeup: Some(LogicalTime::from_millis(500)),
     };
     let op_err = OperationError::timeout("timed out", SideEffectStatus::None);
@@ -1944,6 +1945,7 @@ fn golden_step_output_roundtrip_in_snake_case() {
                 },
             },
         ],
+        call_facts: Vec::new(),
         next_wakeup: Some(LogicalTime::from_millis(60_000)),
     };
 

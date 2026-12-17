@@ -533,6 +533,7 @@ fn operation_result_protocol_errors_return_core_error_while_async_races_are_idem
             attempt: Some(op.attempt),
             payload: OperationResultPayload::RunTool(ToolOperationResult {
                 outcome: Ok(serde_json::json!({"ok": true})),
+                evidence: None,
             }),
         })
         .expect_err("wrong_kind must fail");

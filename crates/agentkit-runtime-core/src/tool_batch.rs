@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::checkpoint::{
-    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, RecoveryPolicy, ToolBatchCheckpoint,
-    ToolCallItemCheckpoint, ToolCallItemStateCheckpoint,
+    BatchExecutionModeCheckpoint, CheckpointExecutionFact, FrozenApprovalCheckpoint,
+    RecoveryPolicy, ToolBatchCheckpoint, ToolCallItemCheckpoint, ToolCallItemStateCheckpoint,
 };
 use crate::collab::{BuiltInCollabKind, classify_builtin_collab_tool};
 use crate::error::SideEffectStatus;
@@ -16,9 +16,9 @@ use crate::ids::{
 };
 use crate::protocol::{
     ApprovalDecision, ApprovalRejectionAction, ApprovalResolutionOutcome, AuthorizeToolOperation,
-    AuthorizeToolOperationResult, Operation, OperationKind, RequestApprovalOperation,
-    RunToolOperation, RuntimeEventPayload, ToolAuthorizationDecision, ToolAuthorizationOutcome,
-    ToolOperationResult,
+    AuthorizeToolOperationResult, CallDisposition, CallFact, Operation, OperationKind,
+    RemainingEffect, RequestApprovalOperation, RunToolOperation, RuntimeEventPayload,
+    ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolEvidence, ToolOperationResult,
 };
 use crate::types::{
     CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, MessageRole, PendingApprovalView,
@@ -153,6 +153,7 @@ pub(crate) enum ToolCallItemState {
     Completed {
         outcome: ResolvedToolOutcome,
         event_emitted: bool,
+        disposition: CallDisposition,
     },
 }
 
@@ -169,6 +170,8 @@ pub(crate) struct ToolCallItem {
     pub(crate) state: ToolCallItemState,
     pub(crate) call_ref: Option<CallRef>,
     pub(crate) runtime_incarnation: Option<RuntimeIncarnation>,
+    /// Actual `RunTool` execution operation identity, once that intent was issued.
+    pub(crate) execution: Option<OpRef>,
 }
 
 impl ToolCallItem {
@@ -189,10 +192,6 @@ impl ToolCallItem {
         self.op_ref_with(self.runtime_incarnation?, operation_id)
     }
 
-    fn completion_event_payload(&self, outcome: &ResolvedToolOutcome) -> RuntimeEventPayload {
-        self.completion_event_payload_with_op(outcome, None)
-    }
-
     fn completion_event_payload_with_op(
         &self,
         outcome: &ResolvedToolOutcome,
@@ -208,23 +207,98 @@ impl ToolCallItem {
         )
     }
 
-    fn emit_pending_completion_event(&mut self) -> Option<RuntimeEventPayload> {
-        let call_ref = self.call_ref.clone();
+    /// Builds the paired completion event and first-settlement fact for one terminal item.
+    fn settlement(
+        &self,
+        outcome: &ResolvedToolOutcome,
+        disposition: CallDisposition,
+        execution: Option<OpRef>,
+        evidence: Option<&ToolEvidence>,
+        synthetic_reason: Option<String>,
+        event_op_ref: Option<OpRef>,
+    ) -> ToolCallSettlement {
+        ToolCallSettlement {
+            event: self.completion_event_payload_with_op(outcome, event_op_ref),
+            fact: call_fact_for_item(
+                self,
+                disposition,
+                execution,
+                evidence,
+                Some(outcome),
+                synthetic_reason,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_with_fact(
+        &mut self,
+        outcome: ResolvedToolOutcome,
+        disposition: CallDisposition,
+        execution: Option<OpRef>,
+        evidence: Option<&ToolEvidence>,
+        synthetic_reason: Option<String>,
+        event_op_ref: Option<OpRef>,
+        events: &mut Vec<RuntimeEventPayload>,
+        call_facts: &mut Vec<CallFact>,
+    ) {
+        let settlement = self.settlement(
+            &outcome,
+            disposition,
+            execution,
+            evidence,
+            synthetic_reason,
+            event_op_ref,
+        );
+        events.push(settlement.event);
+        call_facts.push(settlement.fact);
+        self.state = ToolCallItemState::Completed {
+            outcome,
+            event_emitted: true,
+            disposition,
+        };
+    }
+
+    fn emit_pending_completion_event(&mut self) -> Option<ToolCallSettlement> {
+        let (call_ref, execution, disposition) = (
+            self.call_ref.clone(),
+            self.execution.clone(),
+            match &self.state {
+                ToolCallItemState::Completed { disposition, .. } => *disposition,
+                _ => return None,
+            },
+        );
         if let ToolCallItemState::Completed {
             outcome,
             event_emitted,
+            disposition: stored_disposition,
         } = &mut self.state
             && !*event_emitted
         {
             *event_emitted = true;
-            return Some(build_completion_event_payload(
-                self.call_index,
-                &self.call_id,
-                &self.tool_name,
-                outcome,
-                call_ref,
-                None,
-            ));
+            let outcome = outcome.clone();
+            let settlement = ToolCallSettlement {
+                event: build_completion_event_payload(
+                    self.call_index,
+                    &self.call_id,
+                    &self.tool_name,
+                    &outcome,
+                    call_ref.clone(),
+                    None,
+                ),
+                fact: call_fact_for_item_raw(
+                    call_ref,
+                    execution,
+                    disposition,
+                    None,
+                    Some(&outcome),
+                    self.read_only,
+                    self.collab_kind.is_some(),
+                    None,
+                ),
+            };
+            *stored_disposition = disposition;
+            return Some(settlement);
         }
         None
     }
@@ -280,9 +354,22 @@ pub(crate) struct PendingCollabAction {
     pub(crate) already_approved: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ToolCallSettlement {
+    pub(crate) event: RuntimeEventPayload,
+    pub(crate) fact: CallFact,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ToolBatchOutput {
+    pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
+}
+
 pub(crate) struct BatchAdvanceResult {
     pub(crate) dispatches: Vec<DispatchedToolOp>,
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
     pub(crate) next_phase: Option<RunPhase>,
     /// `true` when zero active authorization/execution work remains in the runnable frontier
     /// and at least one call is paused in `AwaitingApproval` (quiescent `WaitingApproval`).
@@ -297,6 +384,7 @@ pub(crate) struct BatchCancelResult {
     pub(crate) ops_to_cancel: Vec<(OperationId, OperationKind)>,
     pub(crate) cancelled_approval_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
     pub(crate) aggregate_side_effect_status: SideEffectStatus,
 }
 
@@ -304,17 +392,20 @@ pub(crate) struct BatchSteerResult {
     pub(crate) ops_to_cancel: Vec<(OperationId, OperationKind)>,
     pub(crate) cancelled_approval_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
 }
 
 pub(crate) struct ApprovalResolutionResult {
     pub(crate) resolved: bool,
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
     pub(crate) abort_run: Option<String>,
 }
 
 pub(crate) struct ApprovalExpirationResult {
     pub(crate) expired_op_ids: Vec<OperationId>,
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
     pub(crate) abort_run: Option<String>,
 }
 
@@ -322,15 +413,18 @@ pub(crate) enum QuiescentApprovalRecovery {
     Preserved {
         dispatches: Vec<DispatchedToolOp>,
         events: Vec<RuntimeEventPayload>,
+        call_facts: Vec<CallFact>,
     },
     ExpiredAndSettled {
         events: Vec<RuntimeEventPayload>,
+        call_facts: Vec<CallFact>,
         reason: String,
     },
 }
 
 pub(crate) struct BatchRecoverSettleResult {
     pub(crate) events: Vec<RuntimeEventPayload>,
+    pub(crate) call_facts: Vec<CallFact>,
     pub(crate) aggregate_side_effect_status: SideEffectStatus,
 }
 
@@ -405,6 +499,7 @@ impl ToolBatch {
                         SideEffectStatus::None,
                     ),
                     event_emitted: false,
+                    disposition: CallDisposition::NotStarted,
                 }
             } else if !seen_call_ids.insert(call.call_id.clone()) {
                 ToolCallItemState::Completed {
@@ -414,6 +509,7 @@ impl ToolBatch {
                         SideEffectStatus::None,
                     ),
                     event_emitted: false,
+                    disposition: CallDisposition::NotStarted,
                 }
             } else if collab_kind.is_some() {
                 if !enable_collab_tools {
@@ -427,6 +523,7 @@ impl ToolBatch {
                             SideEffectStatus::None,
                         ),
                         event_emitted: false,
+                        disposition: CallDisposition::NotStarted,
                     }
                 } else {
                     match canonicalize_object_arguments(&call.arguments) {
@@ -437,6 +534,7 @@ impl ToolBatch {
                                 SideEffectStatus::None,
                             ),
                             event_emitted: false,
+                            disposition: CallDisposition::NotStarted,
                         },
                         Ok((canonical_arguments, args_hash)) => ToolCallItemState::PendingCollab {
                             canonical_arguments,
@@ -452,6 +550,7 @@ impl ToolBatch {
                         SideEffectStatus::None,
                     ),
                     event_emitted: false,
+                    disposition: CallDisposition::NotStarted,
                 }
             } else {
                 match canonicalize_object_arguments(&call.arguments) {
@@ -462,6 +561,7 @@ impl ToolBatch {
                             SideEffectStatus::None,
                         ),
                         event_emitted: false,
+                        disposition: CallDisposition::NotStarted,
                     },
                     Ok((canonical_arguments, args_hash)) => match auth_mode {
                         ToolAuthorizationMode::Always => ToolCallItemState::Pending,
@@ -488,6 +588,7 @@ impl ToolBatch {
                 state,
                 call_ref: Some(scope.call_ref(call_index)),
                 runtime_incarnation: Some(scope.runtime_incarnation),
+                execution: None,
             });
         }
 
@@ -544,9 +645,11 @@ impl ToolBatch {
                 state: ToolCallItemState::Completed {
                     outcome,
                     event_emitted: false,
+                    disposition: CallDisposition::NotStarted,
                 },
                 call_ref: Some(scope.call_ref(call_index)),
                 runtime_incarnation: Some(scope.runtime_incarnation),
+                execution: None,
             });
         }
         Self {
@@ -566,6 +669,48 @@ impl ToolBatch {
             }
             item.runtime_incarnation = Some(scope.runtime_incarnation);
         }
+    }
+
+    /// Restores retained execution operation identities for completed active-batch items
+    /// represented as v3 `CheckpointExecutionFact`s. Missing facts stay missing; they are
+    /// never borrowed from authorization or approval operations.
+    pub(crate) fn apply_execution_facts(
+        &mut self,
+        thread_id: &ThreadId,
+        run_id: RunId,
+        step_id: StepId,
+        facts: &[CheckpointExecutionFact],
+    ) {
+        for item in &mut self.items {
+            if item.execution.is_some()
+                || !matches!(item.state, ToolCallItemState::Completed { .. })
+            {
+                continue;
+            }
+            if let Some(fact) = facts.iter().find(|fact| {
+                fact.thread_id == *thread_id
+                    && fact.run_id == run_id
+                    && fact.step_id == step_id
+                    && fact.call_index == item.call_index
+            }) {
+                item.execution = item.op_ref(fact.execution_id);
+            }
+        }
+    }
+
+    /// Execution operation ids of completed active-batch items, for v3 checkpoint writing.
+    pub(crate) fn completed_execution_ids(&self) -> Vec<(usize, OperationId)> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                if !matches!(item.state, ToolCallItemState::Completed { .. }) {
+                    return None;
+                }
+                let execution = item.execution.as_ref()?;
+                let operation_id = execution.operation_id.parse::<u64>().ok()?;
+                Some((item.call_index, OperationId(operation_id)))
+            })
+            .collect()
     }
 
     /// `CallRef` of the batch item currently bound to `operation_id`, when it has one.
@@ -710,7 +855,7 @@ impl ToolBatch {
         auth_res: AuthorizeToolOperationResult,
         now: LogicalTime,
         default_approval_timeout_ms: Option<u64>,
-    ) -> Vec<RuntimeEventPayload> {
+    ) -> ToolBatchOutput {
         let Some(item) = self.items.iter_mut().find(|item| {
             matches!(
                 item.state,
@@ -719,12 +864,13 @@ impl ToolBatch {
                 } if active_op == operation_id
             )
         }) else {
-            return Vec::new();
+            return ToolBatchOutput::default();
         };
 
         let call_ref = item.call_ref.clone();
         let op_ref = item.op_ref(operation_id);
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
         match auth_res.outcome {
             Ok(ToolAuthorizationDecision::Allow {
                 canonical_arguments,
@@ -749,11 +895,16 @@ impl ToolBatch {
                         args_hash: None,
                         reason: Some(reason),
                     });
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 Ok((_, computed_hash)) if computed_hash != args_hash => {
                     let reason = format!(
@@ -774,11 +925,16 @@ impl ToolBatch {
                         args_hash: Some(computed_hash),
                         reason: Some(reason),
                     });
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 Ok((canonical_value, computed_hash)) => {
                     events.push(RuntimeEventPayload::ToolAuthorizationResolved {
@@ -814,11 +970,16 @@ impl ToolBatch {
                     args_hash: None,
                     reason: Some(reason),
                 });
-                events.push(item.completion_event_payload(&outcome));
-                item.state = ToolCallItemState::Completed {
+                item.complete_with_fact(
                     outcome,
-                    event_emitted: true,
-                };
+                    CallDisposition::NotStarted,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut events,
+                    &mut call_facts,
+                );
             }
             Ok(ToolAuthorizationDecision::RequireApproval {
                 canonical_arguments,
@@ -846,11 +1007,16 @@ impl ToolBatch {
                         args_hash: None,
                         reason: Some(reason),
                     });
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 } else {
                     match canonicalize_object_arguments(&canonical_arguments) {
                         Err(reason) => {
@@ -869,11 +1035,16 @@ impl ToolBatch {
                                 args_hash: None,
                                 reason: Some(reason),
                             });
-                            events.push(item.completion_event_payload(&outcome));
-                            item.state = ToolCallItemState::Completed {
+                            item.complete_with_fact(
                                 outcome,
-                                event_emitted: true,
-                            };
+                                CallDisposition::NotStarted,
+                                None,
+                                None,
+                                None,
+                                None,
+                                &mut events,
+                                &mut call_facts,
+                            );
                         }
                         Ok((_, computed_hash)) if computed_hash != args_hash => {
                             let reason = format!(
@@ -894,11 +1065,16 @@ impl ToolBatch {
                                 args_hash: Some(computed_hash),
                                 reason: Some(reason),
                             });
-                            events.push(item.completion_event_payload(&outcome));
-                            item.state = ToolCallItemState::Completed {
+                            item.complete_with_fact(
                                 outcome,
-                                event_emitted: true,
-                            };
+                                CallDisposition::NotStarted,
+                                None,
+                                None,
+                                None,
+                                None,
+                                &mut events,
+                                &mut call_facts,
+                            );
                         }
                         Ok((canonical_value, computed_hash)) => {
                             let timeout_ms = approval_timeout_ms
@@ -947,14 +1123,19 @@ impl ToolBatch {
                     args_hash: None,
                     reason: Some(op_err.message),
                 });
-                events.push(item.completion_event_payload(&outcome));
-                item.state = ToolCallItemState::Completed {
+                item.complete_with_fact(
                     outcome,
-                    event_emitted: true,
-                };
+                    CallDisposition::NotStarted,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut events,
+                    &mut call_facts,
+                );
             }
         }
-        events
+        ToolBatchOutput { events, call_facts }
     }
 
     pub(crate) fn apply_resolve_approval(
@@ -975,6 +1156,7 @@ impl ToolBatch {
             return ApprovalResolutionResult {
                 resolved: false,
                 events: Vec::new(),
+                call_facts: Vec::new(),
                 abort_run: None,
             };
         };
@@ -987,11 +1169,13 @@ impl ToolBatch {
             return ApprovalResolutionResult {
                 resolved: false,
                 events: Vec::new(),
+                call_facts: Vec::new(),
                 abort_run: None,
             };
         };
 
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
         match decision {
             ApprovalDecision::Approve => {
                 events.push(RuntimeEventPayload::ApprovalResolved {
@@ -1022,6 +1206,7 @@ impl ToolBatch {
                 ApprovalResolutionResult {
                     resolved: true,
                     events,
+                    call_facts,
                     abort_run: None,
                 }
             }
@@ -1044,11 +1229,16 @@ impl ToolBatch {
                     outcome: ApprovalResolutionOutcome::Denied,
                     reason: reason.clone(),
                 });
-                events.push(item.completion_event_payload(&outcome));
-                item.state = ToolCallItemState::Completed {
+                item.complete_with_fact(
                     outcome,
-                    event_emitted: true,
-                };
+                    CallDisposition::NotStarted,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut events,
+                    &mut call_facts,
+                );
                 let abort_run = if spec.on_reject == ApprovalRejectionAction::AbortRun {
                     Some(deny_reason)
                 } else {
@@ -1057,6 +1247,7 @@ impl ToolBatch {
                 ApprovalResolutionResult {
                     resolved: true,
                     events,
+                    call_facts,
                     abort_run,
                 }
             }
@@ -1067,6 +1258,7 @@ impl ToolBatch {
     pub(crate) fn expire_due_approvals(&mut self, now: LogicalTime) -> ApprovalExpirationResult {
         let mut expired_op_ids = Vec::new();
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
         let mut abort_run: Option<String> = None;
 
         for item in &mut self.items {
@@ -1102,11 +1294,16 @@ impl ToolBatch {
                 outcome: ApprovalResolutionOutcome::Expired,
                 reason: Some(reason.clone()),
             });
-            events.push(item.completion_event_payload(&outcome));
-            item.state = ToolCallItemState::Completed {
+            item.complete_with_fact(
                 outcome,
-                event_emitted: true,
-            };
+                CallDisposition::NotStarted,
+                None,
+                None,
+                None,
+                None,
+                &mut events,
+                &mut call_facts,
+            );
             if spec.on_reject == ApprovalRejectionAction::AbortRun && abort_run.is_none() {
                 abort_run = Some(reason);
             }
@@ -1115,6 +1312,7 @@ impl ToolBatch {
         ApprovalExpirationResult {
             expired_op_ids,
             events,
+            call_facts,
             abort_run,
         }
     }
@@ -1123,7 +1321,7 @@ impl ToolBatch {
         &mut self,
         operation_id: OperationId,
         tool_res: ToolOperationResult,
-    ) -> Option<RuntimeEventPayload> {
+    ) -> Option<ToolCallSettlement> {
         let item = self.items.iter_mut().find(|item| {
             matches!(
                 item.state,
@@ -1134,7 +1332,8 @@ impl ToolBatch {
             )
         })?;
 
-        let outcome = match tool_res.outcome {
+        let ToolOperationResult { outcome, evidence } = tool_res;
+        let outcome = match outcome {
             Ok(content) => ResolvedToolOutcome {
                 content,
                 is_error: false,
@@ -1150,17 +1349,33 @@ impl ToolBatch {
             }
         };
 
-        let event = item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id));
+        let disposition = if outcome.is_error {
+            CallDisposition::ReturnedError
+        } else {
+            CallDisposition::ReturnedOk
+        };
+        let event_op_ref = item.op_ref(operation_id);
+        let execution = item.execution.clone().or_else(|| event_op_ref.clone());
+        item.execution = execution.clone();
+        let settlement = item.settlement(
+            &outcome,
+            disposition,
+            execution,
+            evidence.as_ref(),
+            None,
+            event_op_ref,
+        );
         let interrupts = item.interrupts_run && !outcome.is_error;
         let call_index = item.call_index;
         item.state = ToolCallItemState::Completed {
             outcome,
             event_emitted: true,
+            disposition,
         };
         if interrupts && self.interrupted_by_tool.is_none() {
             self.interrupted_by_tool = Some(call_index);
         }
-        Some(event)
+        Some(settlement)
     }
 
     pub(crate) fn complete_collab_ok(
@@ -1168,7 +1383,7 @@ impl ToolBatch {
         call_index: usize,
         content: Value,
         side_effect_status: SideEffectStatus,
-    ) -> Option<RuntimeEventPayload> {
+    ) -> Option<ToolCallSettlement> {
         let item = self.items.get_mut(call_index)?;
         let outcome = ResolvedToolOutcome {
             content,
@@ -1176,12 +1391,20 @@ impl ToolBatch {
             side_effect_status,
             error_code: None,
         };
-        let event = item.completion_event_payload(&outcome);
+        let settlement = item.settlement(
+            &outcome,
+            CallDisposition::ReturnedOk,
+            None,
+            None,
+            None,
+            None,
+        );
         item.state = ToolCallItemState::Completed {
             outcome,
             event_emitted: true,
+            disposition: CallDisposition::ReturnedOk,
         };
-        Some(event)
+        Some(settlement)
     }
 
     pub(crate) fn complete_collab_err(
@@ -1190,22 +1413,30 @@ impl ToolBatch {
         code: impl Into<String>,
         message: impl Into<String>,
         side_effect_status: SideEffectStatus,
-    ) -> Option<RuntimeEventPayload> {
+    ) -> Option<ToolCallSettlement> {
         let item = self.items.get_mut(call_index)?;
         let outcome = ResolvedToolOutcome::error(code, message, side_effect_status);
-        let event = item.completion_event_payload(&outcome);
+        let settlement = item.settlement(
+            &outcome,
+            CallDisposition::ReturnedError,
+            None,
+            None,
+            None,
+            None,
+        );
         item.state = ToolCallItemState::Completed {
             outcome,
             event_emitted: true,
+            disposition: CallDisposition::ReturnedError,
         };
-        Some(event)
+        Some(settlement)
     }
 
     pub(crate) fn complete_waiting_agents_interrupted_by_steer(
         &mut self,
         call_index: usize,
         wait_result_json: Value,
-    ) -> Option<RuntimeEventPayload> {
+    ) -> Option<ToolCallSettlement> {
         let item = self.items.get_mut(call_index)?;
         if !matches!(item.state, ToolCallItemState::WaitingAgents) {
             return None;
@@ -1221,12 +1452,20 @@ impl ToolBatch {
             side_effect_status: SideEffectStatus::None,
             error_code: Some("interrupted_by_steer".to_string()),
         };
-        let event = item.completion_event_payload(&outcome);
+        let settlement = item.settlement(
+            &outcome,
+            CallDisposition::Interrupted,
+            None,
+            None,
+            Some("wait_agents interrupted by user steer".to_string()),
+            None,
+        );
         item.state = ToolCallItemState::Completed {
             outcome,
             event_emitted: true,
+            disposition: CallDisposition::Interrupted,
         };
-        Some(event)
+        Some(settlement)
     }
 
     pub(crate) fn request_collab_approval(&mut self, call_index: usize, spec: FrozenApprovalSpec) {
@@ -1248,10 +1487,12 @@ impl ToolBatch {
         let mut ops_to_cancel = Vec::new();
         let mut cancelled_approval_op_ids = Vec::new();
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
 
         for item in &mut self.items {
-            if let Some(ev) = item.emit_pending_completion_event() {
-                events.push(ev);
+            if let Some(settlement) = item.emit_pending_completion_event() {
+                events.push(settlement.event);
+                call_facts.push(settlement.fact);
                 continue;
             }
             match &item.state {
@@ -1261,22 +1502,33 @@ impl ToolBatch {
                     ops_to_cancel.push((operation_id, OperationKind::RunTool));
                     let outcome =
                         ResolvedToolOutcome::error(code, reason, SideEffectStatus::Unknown);
-                    events.push(
-                        item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id)),
-                    );
-                    item.state = ToolCallItemState::Completed {
+                    let event_op_ref = item.op_ref(operation_id);
+                    let execution = item.execution.clone().or_else(|| event_op_ref.clone());
+                    item.execution = execution.clone();
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::Interrupted,
+                        execution,
+                        None,
+                        Some(reason.to_string()),
+                        event_op_ref,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::Authorizing { operation_id } => {
                     ops_to_cancel.push((*operation_id, OperationKind::AuthorizeTool));
                     let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
@@ -1294,11 +1546,16 @@ impl ToolBatch {
                         reason: Some(reason.to_string()),
                     });
                     let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::Pending
                 | ToolCallItemState::PendingApprovalRequest { .. }
@@ -1307,11 +1564,16 @@ impl ToolBatch {
                 | ToolCallItemState::ApprovedCollab { .. }
                 | ToolCallItemState::WaitingAgents => {
                     let outcome = ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
             }
         }
@@ -1321,6 +1583,7 @@ impl ToolBatch {
             ops_to_cancel,
             cancelled_approval_op_ids,
             events,
+            call_facts,
             aggregate_side_effect_status,
         }
     }
@@ -1334,10 +1597,12 @@ impl ToolBatch {
         let mut ops_to_cancel = Vec::new();
         let mut cancelled_approval_op_ids = Vec::new();
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
 
         for item in &mut self.items {
-            if let Some(ev) = item.emit_pending_completion_event() {
-                events.push(ev);
+            if let Some(settlement) = item.emit_pending_completion_event() {
+                events.push(settlement.event);
+                call_facts.push(settlement.fact);
                 continue;
             }
             match &item.state {
@@ -1349,11 +1614,16 @@ impl ToolBatch {
                         "tool call skipped due to user steer",
                         SideEffectStatus::None,
                     );
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
@@ -1375,11 +1645,16 @@ impl ToolBatch {
                         "tool call skipped due to user steer",
                         SideEffectStatus::None,
                     );
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::WaitingAgents => {
                     let outcome = ResolvedToolOutcome::error(
@@ -1387,11 +1662,16 @@ impl ToolBatch {
                         "wait_agents interrupted by user steer",
                         SideEffectStatus::None,
                     );
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::Interrupted,
+                        None,
+                        None,
+                        Some("wait_agents interrupted by user steer".to_string()),
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::Pending
                 | ToolCallItemState::PendingApprovalRequest { .. }
@@ -1403,11 +1683,16 @@ impl ToolBatch {
                         "tool call skipped due to user steer",
                         SideEffectStatus::None,
                     );
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
             }
         }
@@ -1416,6 +1701,7 @@ impl ToolBatch {
             ops_to_cancel,
             cancelled_approval_op_ids,
             events,
+            call_facts,
         }
     }
 
@@ -1493,6 +1779,7 @@ impl ToolBatch {
                     ToolCallItemState::Completed {
                         outcome,
                         event_emitted,
+                        ..
                     } => ToolCallItemStateCheckpoint::Completed {
                         content: outcome.content.clone(),
                         is_error: outcome.is_error,
@@ -1580,15 +1867,20 @@ impl ToolBatch {
                         side_effect_status,
                         error_code,
                         event_emitted,
-                    } => ToolCallItemState::Completed {
-                        outcome: ResolvedToolOutcome {
+                    } => {
+                        let outcome = ResolvedToolOutcome {
                             content,
                             is_error,
                             side_effect_status,
                             error_code,
-                        },
-                        event_emitted,
-                    },
+                        };
+                        let disposition = legacy_completed_disposition(&outcome, event_emitted);
+                        ToolCallItemState::Completed {
+                            outcome,
+                            event_emitted,
+                            disposition,
+                        }
+                    }
                 };
                 ToolCallItem {
                     call_index: item.call_index,
@@ -1602,6 +1894,7 @@ impl ToolBatch {
                     state,
                     call_ref: None,
                     runtime_incarnation: None,
+                    execution: None,
                 }
             })
             .collect();
@@ -1702,6 +1995,7 @@ impl ToolBatch {
 
         let mut dispatches = Vec::new();
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
 
         if any_valid && !abort_triggered_by_expiry {
             for item in &mut self.items {
@@ -1734,11 +2028,16 @@ impl ToolBatch {
                         outcome: ApprovalResolutionOutcome::Expired,
                         reason: Some(reason.clone()),
                     });
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 } else {
                     let new_op_id = counters.alloc_operation_id();
                     emit_approval_request(
@@ -1756,7 +2055,11 @@ impl ToolBatch {
                     };
                 }
             }
-            QuiescentApprovalRecovery::Preserved { dispatches, events }
+            QuiescentApprovalRecovery::Preserved {
+                dispatches,
+                events,
+                call_facts,
+            }
         } else {
             let expire_reason = if recovery_policy == RecoveryPolicy::ExpireApprovals {
                 "approval expired by recovery policy".to_string()
@@ -1764,18 +2067,21 @@ impl ToolBatch {
                 "approval deadline expired during recover".to_string()
             };
             for item in &mut self.items {
-                if let Some(ev) = item.emit_pending_completion_event() {
-                    events.push(ev);
+                if let Some(settlement) = item.emit_pending_completion_event() {
+                    events.push(settlement.event);
+                    call_facts.push(settlement.fact);
                     continue;
                 }
                 match std::mem::replace(&mut item.state, ToolCallItemState::Pending) {
                     ToolCallItemState::Completed {
                         outcome,
                         event_emitted,
+                        disposition,
                     } => {
                         item.state = ToolCallItemState::Completed {
                             outcome,
                             event_emitted,
+                            disposition,
                         };
                     }
                     ToolCallItemState::AwaitingApproval { operation_id, spec } => {
@@ -1808,11 +2114,16 @@ impl ToolBatch {
                         });
                         let outcome =
                             ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
-                        events.push(item.completion_event_payload(&outcome));
-                        item.state = ToolCallItemState::Completed {
+                        item.complete_with_fact(
                             outcome,
-                            event_emitted: true,
-                        };
+                            CallDisposition::NotStarted,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &mut events,
+                            &mut call_facts,
+                        );
                     }
                     _ => {
                         let outcome = ResolvedToolOutcome::error(
@@ -1820,16 +2131,22 @@ impl ToolBatch {
                             expire_reason.clone(),
                             SideEffectStatus::None,
                         );
-                        events.push(item.completion_event_payload(&outcome));
-                        item.state = ToolCallItemState::Completed {
+                        item.complete_with_fact(
                             outcome,
-                            event_emitted: true,
-                        };
+                            CallDisposition::NotStarted,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &mut events,
+                            &mut call_facts,
+                        );
                     }
                 }
             }
             QuiescentApprovalRecovery::ExpiredAndSettled {
                 events,
+                call_facts,
                 reason: expire_reason,
             }
         }
@@ -1843,10 +2160,12 @@ impl ToolBatch {
     ///   unstarted calls as `interrupted` with `side_effect_status = None`.
     pub(crate) fn settle_for_recover(&mut self, reason: &str) -> BatchRecoverSettleResult {
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
 
         for item in &mut self.items {
-            if let Some(ev) = item.emit_pending_completion_event() {
-                events.push(ev);
+            if let Some(settlement) = item.emit_pending_completion_event() {
+                events.push(settlement.event);
+                call_facts.push(settlement.fact);
                 continue;
             }
             match &item.state {
@@ -1858,13 +2177,19 @@ impl ToolBatch {
                         reason,
                         SideEffectStatus::Unknown,
                     );
-                    events.push(
-                        item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id)),
-                    );
-                    item.state = ToolCallItemState::Completed {
+                    let event_op_ref = item.op_ref(operation_id);
+                    let execution = item.execution.clone().or_else(|| event_op_ref.clone());
+                    item.execution = execution.clone();
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::Interrupted,
+                        execution,
+                        None,
+                        Some(reason.to_string()),
+                        event_op_ref,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
@@ -1882,11 +2207,16 @@ impl ToolBatch {
                     });
                     let outcome =
                         ResolvedToolOutcome::error("interrupted", reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
                 ToolCallItemState::Authorizing { .. }
                 | ToolCallItemState::Pending
@@ -1897,11 +2227,16 @@ impl ToolBatch {
                 | ToolCallItemState::WaitingAgents => {
                     let outcome =
                         ResolvedToolOutcome::error("interrupted", reason, SideEffectStatus::None);
-                    events.push(item.completion_event_payload(&outcome));
-                    item.state = ToolCallItemState::Completed {
+                    item.complete_with_fact(
                         outcome,
-                        event_emitted: true,
-                    };
+                        CallDisposition::NotStarted,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut events,
+                        &mut call_facts,
+                    );
                 }
             }
         }
@@ -1909,6 +2244,7 @@ impl ToolBatch {
         let aggregate_side_effect_status = self.aggregate_side_effect_status();
         BatchRecoverSettleResult {
             events,
+            call_facts,
             aggregate_side_effect_status,
         }
     }
@@ -1920,6 +2256,7 @@ impl ToolBatch {
     ) -> BatchAdvanceResult {
         let mut dispatches = Vec::new();
         let mut events = Vec::new();
+        let mut call_facts = Vec::new();
 
         // If a RunInterruptingTool has already succeeded cleanly, skip all trailing calls
         // without dispatching them so the batch can commit paired results and settle into WaitingInput.
@@ -1939,19 +2276,26 @@ impl ToolBatch {
                             "skipped because a preceding RunInterruptingTool settled the run into WaitingInput",
                             SideEffectStatus::None,
                         );
-                        events.push(item.completion_event_payload(&outcome));
-                        item.state = ToolCallItemState::Completed {
+                        item.complete_with_fact(
                             outcome,
-                            event_emitted: true,
-                        };
+                            CallDisposition::NotStarted,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &mut events,
+                            &mut call_facts,
+                        );
                     }
-                } else if let Some(ev) = item.emit_pending_completion_event() {
-                    events.push(ev);
+                } else if let Some(settlement) = item.emit_pending_completion_event() {
+                    events.push(settlement.event);
+                    call_facts.push(settlement.fact);
                 }
             }
             return BatchAdvanceResult {
                 dispatches,
                 events,
+                call_facts,
                 next_phase: None,
                 waiting_approval_quiescent: false,
                 waiting_agents: false,
@@ -1975,8 +2319,9 @@ impl ToolBatch {
                 };
 
                 for item in &mut self.items {
-                    if let Some(ev) = item.emit_pending_completion_event() {
-                        state.events.push(ev);
+                    if let Some(settlement) = item.emit_pending_completion_event() {
+                        state.events.push(settlement.event);
+                        call_facts.push(settlement.fact);
                         continue;
                     }
                     match advance_item(item, ctx, &mut state) {
@@ -2016,6 +2361,7 @@ impl ToolBatch {
                 BatchAdvanceResult {
                     dispatches,
                     events,
+                    call_facts,
                     next_phase,
                     waiting_approval_quiescent,
                     waiting_agents,
@@ -2036,8 +2382,9 @@ impl ToolBatch {
                 };
 
                 for item in &mut self.items {
-                    if let Some(ev) = item.emit_pending_completion_event() {
-                        state.events.push(ev);
+                    if let Some(settlement) = item.emit_pending_completion_event() {
+                        state.events.push(settlement.event);
+                        call_facts.push(settlement.fact);
                         continue;
                     }
                     match advance_item(item, ctx, &mut state) {
@@ -2077,6 +2424,7 @@ impl ToolBatch {
                 BatchAdvanceResult {
                     dispatches,
                     events,
+                    call_facts,
                     next_phase,
                     waiting_approval_quiescent,
                     waiting_agents: false,
@@ -2154,6 +2502,7 @@ fn advance_item(
                 call_id: item.call_id.clone(),
                 approval_deadline: None,
             });
+            item.runtime_incarnation = Some(ctx.runtime_incarnation);
             item.state = ToolCallItemState::Authorizing {
                 operation_id: op_id,
             };
@@ -2168,6 +2517,7 @@ fn advance_item(
             };
             let op_id = state.counters.alloc_operation_id();
             emit_approval_request(item, ctx, op_id, &spec, state.dispatches, state.events);
+            item.runtime_incarnation = Some(ctx.runtime_incarnation);
             item.state = ToolCallItemState::AwaitingApproval {
                 operation_id: op_id,
                 spec,
@@ -2271,11 +2621,14 @@ fn emit_run_tool(
         policy_version: exec.policy_version,
         metadata: exec.metadata,
     });
+    let execution = item.op_ref_with(ctx.runtime_incarnation, op_id);
     dispatches.push(DispatchedToolOp {
         operation: op,
         call_id: item.call_id.clone(),
         approval_deadline: None,
     });
+    item.runtime_incarnation = Some(ctx.runtime_incarnation);
+    item.execution = execution;
     item.state = ToolCallItemState::Running {
         operation_id: op_id,
         canonical_arguments: exec.canonical_arguments,
@@ -2358,6 +2711,172 @@ fn canonicalize_object_arguments(arguments: &Value) -> Result<(Value, String), S
     let canonical_value: Value = serde_json::from_str(&canonical_json)
         .map_err(|err| format!("failed to parse canonical JSON object: {err}"))?;
     Ok((canonical_value, hash))
+}
+
+fn call_fact_for_item(
+    item: &ToolCallItem,
+    disposition: CallDisposition,
+    execution: Option<OpRef>,
+    evidence: Option<&ToolEvidence>,
+    outcome: Option<&ResolvedToolOutcome>,
+    synthetic_reason: Option<String>,
+) -> CallFact {
+    call_fact_for_item_raw(
+        item.call_ref.clone(),
+        execution,
+        disposition,
+        evidence,
+        outcome,
+        item.read_only,
+        item.collab_kind.is_some(),
+        synthetic_reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_fact_for_item_raw(
+    call: Option<CallRef>,
+    execution: Option<OpRef>,
+    disposition: CallDisposition,
+    evidence: Option<&ToolEvidence>,
+    outcome: Option<&ResolvedToolOutcome>,
+    read_only: bool,
+    is_collab: bool,
+    synthetic_reason: Option<String>,
+) -> CallFact {
+    let call = call.expect("settled tool call must carry a CallRef");
+    let (source, verified_refs, remaining_effect, unknown_scope, uncertainty_reason) =
+        if let Some(evidence) = evidence {
+            // A Host may describe an unknown remaining scope without also spelling out the
+            // enum; an explicit unknown_scope still means Unknown rather than proven None.
+            let remaining_effect = if evidence.remaining_effect == RemainingEffect::None
+                && evidence.unknown_scope.is_some()
+            {
+                RemainingEffect::Unknown
+            } else {
+                evidence.remaining_effect
+            };
+            let reason = evidence.uncertainty_reason.clone().or_else(|| {
+                if remaining_effect == RemainingEffect::Unknown {
+                    synthetic_reason.clone()
+                } else {
+                    None
+                }
+            });
+            (
+                evidence.source.clone(),
+                evidence.verified_refs.clone(),
+                remaining_effect,
+                evidence.unknown_scope.clone(),
+                reason,
+            )
+        } else {
+            let side_effect_status = outcome
+                .map(|outcome| outcome.side_effect_status)
+                .unwrap_or(SideEffectStatus::None);
+            let error_code = outcome.and_then(|outcome| outcome.error_code.clone());
+            match disposition {
+                CallDisposition::NotStarted => {
+                    (None, Vec::new(), RemainingEffect::None, None, None)
+                }
+                CallDisposition::ReturnedOk => {
+                    let remaining = if read_only || is_collab {
+                        RemainingEffect::None
+                    } else {
+                        RemainingEffect::Unverified
+                    };
+                    (None, Vec::new(), remaining, None, None)
+                }
+                CallDisposition::ReturnedError => {
+                    if read_only || is_collab {
+                        (None, Vec::new(), RemainingEffect::None, None, None)
+                    } else if side_effect_status == SideEffectStatus::Unknown {
+                        let reason = synthetic_reason.or(error_code);
+                        (None, Vec::new(), RemainingEffect::Unknown, None, reason)
+                    } else {
+                        (None, Vec::new(), RemainingEffect::Unverified, None, None)
+                    }
+                }
+                CallDisposition::Interrupted => {
+                    if read_only || is_collab {
+                        (
+                            None,
+                            Vec::new(),
+                            RemainingEffect::None,
+                            None,
+                            synthetic_reason,
+                        )
+                    } else {
+                        (
+                            None,
+                            Vec::new(),
+                            RemainingEffect::Unknown,
+                            None,
+                            synthetic_reason,
+                        )
+                    }
+                }
+            }
+        };
+    CallFact {
+        call,
+        execution,
+        disposition,
+        source,
+        verified_refs,
+        remaining_effect,
+        unknown_scope,
+        uncertainty_reason,
+    }
+}
+
+fn legacy_completed_disposition(
+    outcome: &ResolvedToolOutcome,
+    event_emitted: bool,
+) -> CallDisposition {
+    if !event_emitted
+        && matches!(
+            outcome.error_code.as_deref(),
+            Some(
+                "malformed_tool_call"
+                    | "duplicate_tool_call_id"
+                    | "collab_tools_disabled"
+                    | "malformed_arguments"
+                    | "unknown_tool"
+                    | "skipped_by_steer"
+            )
+        )
+    {
+        return CallDisposition::NotStarted;
+    }
+    if outcome.is_error {
+        if outcome.side_effect_status == SideEffectStatus::Unknown
+            && matches!(
+                outcome.error_code.as_deref(),
+                Some("interrupted" | "interrupted_by_steer" | "aborted" | "timeout")
+            )
+        {
+            CallDisposition::Interrupted
+        } else if matches!(
+            outcome.error_code.as_deref(),
+            Some(
+                "tool_denied"
+                    | "approval_denied"
+                    | "approval_expired"
+                    | "skipped_by_steer"
+                    | "skipped_by_run_interrupting_tool"
+                    | "malformed_arguments"
+                    | "unknown_tool"
+                    | "duplicate_tool_call_id"
+            )
+        ) {
+            CallDisposition::NotStarted
+        } else {
+            CallDisposition::ReturnedError
+        }
+    } else {
+        CallDisposition::ReturnedOk
+    }
 }
 
 fn side_effect_status_str(status: SideEffectStatus) -> &'static str {

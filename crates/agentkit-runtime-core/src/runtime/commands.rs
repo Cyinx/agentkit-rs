@@ -34,6 +34,7 @@ impl Runtime {
             });
 
         let mut wait_event_payloads = Vec::new();
+        let mut wait_call_facts = Vec::new();
         let (run_id, step_id, batch_res, wake_for_slot, is_sub) = {
             let Some(thread) = self.threads.get_mut(&cmd.thread_id) else {
                 return Err(CoreError::ThreadNotFound {
@@ -67,10 +68,11 @@ impl Runtime {
                     && let Some(batch) = run.tool_batch.as_mut()
                 {
                     let res_json = serde_json::to_value(wait_res).unwrap_or(Value::Null);
-                    if let Some(payload) =
+                    if let Some(settlement) =
                         batch.complete_waiting_agents_interrupted_by_steer(*call_index, res_json)
                     {
-                        wait_event_payloads.push(payload);
+                        wait_event_payloads.push(settlement.event);
+                        wait_call_facts.push(settlement.fact);
                     }
                 }
             }
@@ -100,6 +102,7 @@ impl Runtime {
             payload: RuntimeEventPayload::SteerQueued,
         });
 
+        output.call_facts.extend(wait_call_facts);
         for payload in wait_event_payloads {
             output.events.push(self.durable_event(
                 cmd.thread_id.clone(),
@@ -117,6 +120,7 @@ impl Runtime {
                     rec.status = IssuedOpStatus::Cancelled;
                 }
             }
+            output.call_facts.extend(res.call_facts);
             for payload in res.events {
                 output.events.push(self.durable_event(
                     cmd.thread_id.clone(),
@@ -246,6 +250,7 @@ impl Runtime {
         }
         Ok(())
     }
+
     /// Settles a Prompt that was accepted while `Compacting` and never started because a
     /// same-step compaction completion met finalization. It keeps its command id and gets no
     /// invented `RunId`, matching other unstarted queued prompts.
