@@ -7,7 +7,7 @@ use crate::checkpoint::{
     RecoveryPolicy, ToolBatchCheckpoint, ToolCallItemCheckpoint, ToolCallItemStateCheckpoint,
 };
 use crate::collab::{BuiltInCollabKind, classify_builtin_collab_tool};
-use crate::error::SideEffectStatus;
+use crate::error::{SideEffectStatus, ToolFailureKind};
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
 use crate::identity::{CallRef, CallScope, OpRef};
 use crate::ids::{
@@ -402,6 +402,10 @@ pub(crate) struct BatchAdvanceResult {
     pub(crate) pending_collab_action: Option<PendingCollabAction>,
     pub(crate) ready_to_commit: bool,
     pub(crate) interrupted_run: bool,
+    /// First write-pause interception reason remembered by this batch, when present.
+    pub(crate) write_paused_reason: Option<String>,
+    /// Aggregate side-effect status of the batch's completed items.
+    pub(crate) aggregate_side_effect_status: SideEffectStatus,
 }
 
 pub(crate) struct BatchCancelResult {
@@ -458,6 +462,10 @@ pub(crate) struct ToolBatch {
     pub(crate) items: Vec<ToolCallItem>,
     pub(crate) interrupted_by_tool: Option<usize>,
     pub(crate) assistant_entry_id: Option<EntryId>,
+    /// Reason recorded when a proven pre-start write interception showed the task paused writes.
+    /// Recovery reconstructs it from a completed item's structured `tool_write_paused` error
+    /// code, so no checkpoint layout field is added.
+    pub(crate) write_pause_reason: Option<String>,
 }
 
 impl ToolBatch {
@@ -621,6 +629,7 @@ impl ToolBatch {
             items,
             interrupted_by_tool: None,
             assistant_entry_id,
+            write_pause_reason: None,
         }
     }
 
@@ -681,6 +690,7 @@ impl ToolBatch {
             items,
             interrupted_by_tool: None,
             assistant_entry_id,
+            write_pause_reason: None,
         }
     }
 
@@ -1358,9 +1368,15 @@ impl ToolBatch {
         })?;
 
         let ToolOperationResult { outcome, evidence } = tool_res;
+        let write_pause_message = match &outcome {
+            Err(error) if !item.read_only && error.is_write_paused_not_started() => {
+                Some(error.message.clone())
+            }
+            _ => None,
+        };
         let explicit_not_started = matches!(
             &outcome,
-            Err(error) if error.is_tool_not_started()
+            Err(error) if error.is_tool_not_started() || error.is_write_paused_not_started()
         );
         let event_op_ref = item.op_ref(operation_id);
         let execution = item.execution.clone().or_else(|| event_op_ref.clone());
@@ -1414,7 +1430,17 @@ impl ToolBatch {
         if interrupts && self.interrupted_by_tool.is_none() {
             self.interrupted_by_tool = Some(call_index);
         }
+        if proven_not_started
+            && let Some(reason) = write_pause_message
+            && self.write_pause_reason.is_none()
+        {
+            self.write_pause_reason = Some(reason);
+        }
         Some(settlement)
+    }
+
+    pub(crate) fn write_pause_reason(&self) -> Option<String> {
+        self.write_pause_reason.clone()
     }
 
     pub(crate) fn complete_collab_ok(
@@ -1865,7 +1891,7 @@ impl ToolBatch {
             BatchExecutionModeCheckpoint::Sequential => BatchExecutionMode::Sequential,
             BatchExecutionModeCheckpoint::Shared => BatchExecutionMode::Shared,
         };
-        let items = cp
+        let items: Vec<ToolCallItem> = cp
             .items
             .into_iter()
             .map(|item| {
@@ -1960,11 +1986,28 @@ impl ToolBatch {
                 }
             })
             .collect();
+        let write_pause_reason = items.iter().find_map(|item| match &item.state {
+            ToolCallItemState::Completed { outcome, .. }
+                if outcome.error_code.as_deref() == Some(ToolFailureKind::WritePaused.code()) =>
+            {
+                Some(
+                    outcome
+                        .content
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or("task writes paused")
+                        .to_string(),
+                )
+            }
+            _ => None,
+        });
         Self {
             mode,
             items,
             interrupted_by_tool: cp.interrupted_by_tool,
             assistant_entry_id: cp.assistant_entry_id,
+            write_pause_reason,
         }
     }
 
@@ -2319,6 +2362,7 @@ impl ToolBatch {
         let mut dispatches = Vec::new();
         let mut events = Vec::new();
         let mut call_facts = Vec::new();
+        let pause_reason = self.write_pause_reason.clone();
 
         // If a RunInterruptingTool has already succeeded cleanly, skip all trailing calls
         // without dispatching them so the batch can commit paired results and settle into WaitingInput.
@@ -2364,6 +2408,8 @@ impl ToolBatch {
                 pending_collab_action: None,
                 ready_to_commit: true,
                 interrupted_run: true,
+                write_paused_reason: pause_reason,
+                aggregate_side_effect_status: self.aggregate_side_effect_status(),
             };
         }
 
@@ -2384,6 +2430,16 @@ impl ToolBatch {
                     if let Some(settlement) = item.emit_pending_completion_event() {
                         state.events.push(settlement.event);
                         call_facts.push(settlement.fact);
+                        continue;
+                    }
+                    if let Some(reason) = pause_reason.as_deref()
+                        && block_unstarted_write_for_pause(
+                            item,
+                            reason,
+                            &mut *state.events,
+                            &mut call_facts,
+                        )
+                    {
                         continue;
                     }
                     match advance_item(item, ctx, &mut state) {
@@ -2430,6 +2486,8 @@ impl ToolBatch {
                     pending_collab_action,
                     ready_to_commit,
                     interrupted_run: false,
+                    write_paused_reason: pause_reason,
+                    aggregate_side_effect_status: self.aggregate_side_effect_status(),
                 }
             }
             BatchExecutionMode::Shared => {
@@ -2447,6 +2505,16 @@ impl ToolBatch {
                     if let Some(settlement) = item.emit_pending_completion_event() {
                         state.events.push(settlement.event);
                         call_facts.push(settlement.fact);
+                        continue;
+                    }
+                    if let Some(reason) = pause_reason.as_deref()
+                        && block_unstarted_write_for_pause(
+                            item,
+                            reason,
+                            &mut *state.events,
+                            &mut call_facts,
+                        )
+                    {
                         continue;
                     }
                     match advance_item(item, ctx, &mut state) {
@@ -2493,12 +2561,14 @@ impl ToolBatch {
                     pending_collab_action: None,
                     ready_to_commit,
                     interrupted_run: false,
+                    write_paused_reason: pause_reason,
+                    aggregate_side_effect_status: self.aggregate_side_effect_status(),
                 }
             }
         }
     }
 
-    fn aggregate_side_effect_status(&self) -> SideEffectStatus {
+    pub(crate) fn aggregate_side_effect_status(&self) -> SideEffectStatus {
         let mut saw_committed = false;
         for item in &self.items {
             if let ToolCallItemState::Completed { outcome, .. } = &item.state {
@@ -2538,6 +2608,40 @@ struct AdvanceState<'a> {
     counters: &'a mut IdCounters,
     dispatches: &'a mut Vec<DispatchedToolOp>,
     events: &'a mut Vec<RuntimeEventPayload>,
+}
+
+fn block_unstarted_write_for_pause(
+    item: &mut ToolCallItem,
+    pause_reason: &str,
+    events: &mut Vec<RuntimeEventPayload>,
+    call_facts: &mut Vec<CallFact>,
+) -> bool {
+    if item.read_only
+        || !matches!(
+            item.state,
+            ToolCallItemState::ReadyToRun { .. }
+                | ToolCallItemState::PendingCollab { .. }
+                | ToolCallItemState::ApprovedCollab { .. }
+        )
+    {
+        return false;
+    }
+    let outcome = ResolvedToolOutcome::error(
+        ToolFailureKind::WritePaused.code(),
+        pause_reason,
+        SideEffectStatus::None,
+    );
+    item.complete_with_fact(
+        outcome,
+        CallDisposition::NotStarted,
+        None,
+        None,
+        None,
+        None,
+        events,
+        call_facts,
+    );
+    true
 }
 
 fn advance_item(

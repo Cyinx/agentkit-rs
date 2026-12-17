@@ -66,6 +66,8 @@ pub enum ToolFailureKind {
     WorkerPanic,
     /// Interception before the tool started; only paired with a matching never-started proof.
     NotStarted,
+    /// Interception before a write started because the task paused new writes.
+    WritePaused,
 }
 
 impl ToolFailureKind {
@@ -78,6 +80,7 @@ impl ToolFailureKind {
             Self::MalformedArguments => "malformed_arguments",
             Self::WorkerPanic => "tool_worker_panic",
             Self::NotStarted => "tool_not_started",
+            Self::WritePaused => "tool_write_paused",
         }
     }
 }
@@ -208,6 +211,31 @@ impl OperationError {
                 failure_kind: ToolFailureKind::NotStarted,
             }
             && self.side_effect_status == SideEffectStatus::None
+    }
+
+    /// Explicit pre-start write interception caused by a task-wide write pause. Runtime never
+    /// derives this from message text; the structured kind and clean side-effect status decide.
+    pub fn write_paused(message: impl Into<String>) -> Self {
+        Self::tool(
+            ToolFailureKind::WritePaused,
+            message,
+            SideEffectStatus::None,
+        )
+    }
+
+    /// Structural write-pause marker. Terminal blocked-Run errors may carry the aggregate
+    /// side-effect status of real in-flight results, so cleanliness is checked separately when
+    /// accepting an interception receipt.
+    pub fn is_write_paused(&self) -> bool {
+        self.kind
+            == OperationErrorKind::Tool {
+                failure_kind: ToolFailureKind::WritePaused,
+            }
+    }
+
+    /// Whether this is a clean pre-start write-pause interception receipt.
+    pub fn is_write_paused_not_started(&self) -> bool {
+        self.is_write_paused() && self.side_effect_status == SideEffectStatus::None
     }
 }
 

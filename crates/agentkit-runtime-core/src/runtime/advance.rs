@@ -134,7 +134,27 @@ impl Runtime {
                             .and_then(|t| t.active_run.as_ref())
                             .is_some_and(|r| !r.pending_steers.is_empty());
 
-                        if adv.interrupted_run && !has_pending_steers {
+                        if let Some(reason) = adv.write_paused_reason {
+                            // A proven pre-start write interception paused this batch: every
+                            // started call has now settled, so the blocked run ends with a
+                            // machine-readable reason instead of dispatching another model turn.
+                            if let Some(thread) = self.threads.get_mut(&tid) {
+                                thread.status = ThreadStatus::Errored;
+                                thread.active_run = None;
+                            }
+                            let error = OperationError::write_paused(reason)
+                                .with_side_effect_status(adv.aggregate_side_effect_status);
+                            self.settle_run_draining_queue(
+                                &tid,
+                                run_id,
+                                step_id,
+                                &trigger_cmd,
+                                RunOutcome::Failed { error },
+                                now,
+                                output,
+                            );
+                            made_progress = true;
+                        } else if adv.interrupted_run && !has_pending_steers {
                             // A RunInterruptingTool completed cleanly: the run ends in
                             // WaitingInput and trailing queued prompts may start now.
                             let outcome = RunOutcome::InputRequired {

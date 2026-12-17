@@ -382,10 +382,19 @@ impl Runtime {
                                 payload,
                             ));
                         }
+                        let write_pause_reason = batch.write_pause_reason();
+                        let batch_side_effect = batch.aggregate_side_effect_status();
                         self.commit_tool_batch_to_transcript(ctx, batch, output);
-                        let outcome = RunOutcome::Interrupted {
-                            reason,
-                            side_effect_status: SideEffectStatus::None,
+                        let outcome = if let Some(reason) = write_pause_reason {
+                            RunOutcome::Failed {
+                                error: OperationError::write_paused(reason)
+                                    .with_side_effect_status(batch_side_effect),
+                            }
+                        } else {
+                            RunOutcome::Interrupted {
+                                reason,
+                                side_effect_status: SideEffectStatus::None,
+                            }
                         };
                         self.settle_recovered_run_errored(ctx, outcome, output);
                     }
@@ -396,6 +405,7 @@ impl Runtime {
             // Everything else settles honestly with zero replay: unfinished `RunTool` calls
             // are `interrupted` with unknown side effects.
             let mut aggregate_se = SideEffectStatus::None;
+            let mut write_pause_reason = None;
             if let Some(mut batch) = batch {
                 let settle = batch.settle_for_recover(RECOVER_INTERRUPTED);
                 output.call_facts.extend(settle.call_facts);
@@ -410,11 +420,19 @@ impl Runtime {
                     ));
                 }
                 aggregate_se = settle.aggregate_side_effect_status;
+                write_pause_reason = batch.write_pause_reason();
                 self.commit_tool_batch_to_transcript(ctx, batch, output);
             }
-            let outcome = RunOutcome::Interrupted {
-                reason: RECOVER_INTERRUPTED.to_string(),
-                side_effect_status: aggregate_se,
+            let outcome = if let Some(reason) = write_pause_reason {
+                RunOutcome::Failed {
+                    error: OperationError::write_paused(reason)
+                        .with_side_effect_status(aggregate_se),
+                }
+            } else {
+                RunOutcome::Interrupted {
+                    reason: RECOVER_INTERRUPTED.to_string(),
+                    side_effect_status: aggregate_se,
+                }
             };
             self.settle_recovered_run_errored(ctx, outcome, output);
             return;
@@ -525,6 +543,7 @@ impl Runtime {
                 ));
 
                 let mut aggregate_se = SideEffectStatus::None;
+                let mut write_pause_reason = None;
                 if let Some(batch_cp) = active_run.and_then(|r| r.tool_batch) {
                     let mut batch = ToolBatch::from_checkpoint(batch_cp);
                     batch.bind_call_scope(&CallScope {
@@ -563,6 +582,7 @@ impl Runtime {
                         ));
                     }
                     aggregate_se = settle.aggregate_side_effect_status;
+                    write_pause_reason = batch.write_pause_reason();
                     self.commit_tool_batch_to_transcript(
                         RunStepContext {
                             thread_id: tid,
@@ -576,9 +596,16 @@ impl Runtime {
                     );
                 }
 
-                let outcome = RunOutcome::Interrupted {
-                    reason: "interrupted during runtime recovery (wait recovered)".to_string(),
-                    side_effect_status: aggregate_se,
+                let outcome = if let Some(reason) = write_pause_reason {
+                    RunOutcome::Failed {
+                        error: OperationError::write_paused(reason)
+                            .with_side_effect_status(aggregate_se),
+                    }
+                } else {
+                    RunOutcome::Interrupted {
+                        reason: "interrupted during runtime recovery (wait recovered)".to_string(),
+                        side_effect_status: aggregate_se,
+                    }
                 };
                 self.settle_recovered_run_errored(
                     RunStepContext {

@@ -1090,6 +1090,29 @@ impl OperationResult {
         .with_tool_evidence(evidence)
     }
 
+    /// Explicit pre-start write-pause interception receipt. The Runtime requires a matching
+    /// same-step `never_started` proof and then blocks the remaining batch's writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_paused(
+        runtime_incarnation: RuntimeIncarnation,
+        operation_id: OperationId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        step_id: StepId,
+        call_id: ToolCallId,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::tool_err(
+            runtime_incarnation,
+            operation_id,
+            thread_id,
+            run_id,
+            step_id,
+            call_id,
+            OperationError::write_paused(message),
+        )
+    }
+
     /// Explicit pre-start interception receipt; the Runtime requires a matching same-step
     /// `never_started` proof before classifying it as `NotStarted`.
     #[allow(clippy::too_many_arguments)]
