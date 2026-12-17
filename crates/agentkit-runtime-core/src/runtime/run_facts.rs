@@ -60,9 +60,7 @@ impl Runtime {
             if let RuntimeEventPayload::RunSettled { run_facts, .. } = &mut event.payload
                 && run_facts.is_none()
                 && let Some(run_id) = event.run_id
-                && let Some(facts) = self
-                    .run_facts
-                    .get(&(event.thread_id.clone(), run_id))
+                && let Some(facts) = self.run_facts.get(&(event.thread_id.clone(), run_id))
             {
                 *run_facts = Some(*facts);
             }
@@ -201,11 +199,9 @@ impl Runtime {
                     .copied()
             });
         let last = if thread.last_run_outcome.is_some() {
-            thread.last_run_id.and_then(|run_id| {
-                self.run_facts
-                    .get(&(thread_id.clone(), run_id))
-                    .copied()
-            })
+            thread
+                .last_run_id
+                .and_then(|run_id| self.run_facts.get(&(thread_id.clone(), run_id)).copied())
         } else {
             None
         };

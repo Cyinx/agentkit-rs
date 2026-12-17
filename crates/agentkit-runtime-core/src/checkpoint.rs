@@ -841,10 +841,7 @@ impl CoreCheckpointV3 {
                 .iter()
                 .find(|t| t.thread_id == entry.thread_id)
                 .ok_or_else(|| CoreError::CorruptedCheckpoint {
-                    message: format!(
-                        "run facts reference unknown thread `{}`",
-                        entry.thread_id
-                    ),
+                    message: format!("run facts reference unknown thread `{}`", entry.thread_id),
                 })?;
             let found = match entry.scope {
                 RunFactScope::Active => thread
@@ -857,8 +854,7 @@ impl CoreCheckpointV3 {
                     .and_then(|compaction| compaction.suspended_run.as_ref())
                     .is_some_and(|run| run.run_id == entry.run_id),
                 RunFactScope::LastTerminal => {
-                    thread.last_run_id == Some(entry.run_id)
-                        && thread.last_run_outcome.is_some()
+                    thread.last_run_id == Some(entry.run_id) && thread.last_run_outcome.is_some()
                 }
             };
             if !found {
