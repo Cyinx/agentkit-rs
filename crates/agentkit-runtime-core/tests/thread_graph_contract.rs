@@ -530,8 +530,9 @@ fn fork_copies_active_compacted_window_into_new_entries_with_forked_from() {
     assert_eq!(view.forked_from, Some((root.clone(), EntryId(10))));
     assert_eq!(view.parent_thread_id, Some(root.clone()));
     assert_eq!(view.depth, 1);
-    // The child's whole history is the seed, so its window starts at its first entry.
-    assert_eq!(view.active_from_entry_id, None);
+    // The child's seed explicitly retains its window start so recovery can prove the first
+    // copied entry is present.
+    assert_eq!(view.active_from_entry_id, Some(EntryId(5)));
     assert_eq!(view.leaf_id, Some(EntryId(12)));
     assert_eq!(view.entry_count, 7);
     assert_eq!(view.status, ThreadStatus::Running);
@@ -1043,12 +1044,12 @@ fn compaction_then_fork_round_trips_through_recover() {
     let child = out.new_threads[0].thread_id.clone();
 
     // Parent has compacted window starting at EntryId(5); forked child holds the copied seed
-    // starting at EntryId(5) with `active_from_entry_id == None` (the seed IS its full history).
+    // and explicitly retains the same window start.
     let cp = d.rt.checkpoint();
     let root_cp = cp.threads.iter().find(|t| t.thread_id == root).unwrap();
     let child_cp = cp.threads.iter().find(|t| t.thread_id == child).unwrap();
     assert_eq!(root_cp.active_from_entry_id, Some(EntryId(5)));
-    assert_eq!(child_cp.active_from_entry_id, None);
+    assert_eq!(child_cp.active_from_entry_id, Some(EntryId(5)));
     assert_eq!(child_cp.forked_from, Some((root.clone(), EntryId(10))));
 
     // Simulate a SessionStore supplying each thread's inclusive active window.
@@ -1073,7 +1074,7 @@ fn compaction_then_fork_round_trips_through_recover() {
     assert_eq!(rec_root.status, ThreadStatus::Errored);
     assert_eq!(rec_child.status, ThreadStatus::Errored);
     assert_eq!(rec_child.forked_from, Some((root.clone(), EntryId(10))));
-    assert_eq!(rec_child.active_from_entry_id, None);
+    assert_eq!(rec_child.active_from_entry_id, Some(EntryId(5)));
     assert_eq!(entry_ids(&rec_child), vec![5, 6, 7, 8, 9, 10, 12]);
 
     // The recovered forked child can accept a new Prompt on top of its compacted seed.

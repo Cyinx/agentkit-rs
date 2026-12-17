@@ -256,9 +256,15 @@ impl Runtime {
                 }
             }
         };
-        // Copied entries keep their original `entry_id`s under the child's id. The child's whole
-        // stored history is this seed, so its active window simply starts at its first entry
-        // (`active_from_entry_id == None`), whatever the parent's window looked like.
+        // Copied entries keep their original `entry_id`s under the child's id. A Fork seed
+        // explicitly retains its window start so recovery can prove the first copied entry
+        // was not dropped; a parent window compacted before the copy keeps that compacted
+        // start here even if the parent compacts again later.
+        let fork_window_start = if args.mode == SpawnMode::Fork {
+            seed_entries.first().map(|e| e.entry_id)
+        } else {
+            None
+        };
         let child_id = self.alloc_unique_child_thread_id(&parent_id);
         let suppress_notify = args
             .suppress_parent_notify
@@ -270,19 +276,18 @@ impl Runtime {
             });
         }
         self.known_thread_ids.insert(child_id.clone());
-        self.threads.insert(
+        let mut child_state = ThreadState::new(
             child_id.clone(),
-            ThreadState::new(
-                child_id.clone(),
-                Some(parent_id.clone()),
-                forked_from.clone(),
-                child_depth,
-                ctx.now,
-                child_system_prompt,
-                seed_entries,
-                suppress_notify,
-            ),
+            Some(parent_id.clone()),
+            forked_from.clone(),
+            child_depth,
+            ctx.now,
+            child_system_prompt,
+            seed_entries,
+            suppress_notify,
         );
+        child_state.active_from_entry_id = fork_window_start;
+        self.threads.insert(child_id.clone(), child_state);
         output.new_threads.push(ThreadHeader {
             thread_id: child_id.clone(),
             parent_thread_id: Some(parent_id.clone()),

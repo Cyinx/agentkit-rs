@@ -11,8 +11,8 @@ use agentkit_runtime_core::{
     AttachThreadSpec, CanonicalMessage, CommandId, CompactionPolicy, CompactionSummary,
     ContentBlock, CoreCheckpoint, CoreError, EntryId, LogicalTime, MessageRole, ModelResponse,
     Operation, OperationResult, PromptCommand, RecoveryPolicy, Runtime, RuntimeCommand,
-    RuntimeConfig, SessionId, StepOutput, ThreadId, ToolAuthorizationDecision, ToolCall,
-    ToolCallId, ToolSpec, TranscriptEntry,
+    RuntimeConfig, SessionId, StepOutput, ThreadId, ThreadStatus, ToolAuthorizationDecision,
+    ToolAuthorizationMode, ToolCall, ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind,
 };
 use serde_json::{Value, json};
 
@@ -265,6 +265,7 @@ fn fork_after_two_compactions_recovers_latest_summary_and_allows_parent_id_gap()
         "entry 9 belongs to the child; the parent's legal gap must be accepted"
     );
     // The retained first copied entry may point at a predecessor outside the child window.
+    assert_eq!(child_view.active_from_entry_id, Some(EntryId(2)));
     assert_eq!(child_view.transcript[0].entry_id, EntryId(2));
     assert_eq!(child_view.transcript[0].parent_entry_id, Some(EntryId(1)));
     assert!(
@@ -480,4 +481,343 @@ fn uncompacted_window_rejects_missing_entries_while_cross_thread_gaps_are_legal(
         recover_error(cfg, rt.checkpoint(), b_missing_first).code(),
         "corrupted_checkpoint"
     );
+}
+
+fn fork_config() -> RuntimeConfig {
+    let mut cfg = RuntimeConfig::new(SessionId::new("fork-window-validation"))
+        .with_enable_collab_tools(true)
+        .with_tool_authorization_mode(ToolAuthorizationMode::SkipInTests);
+    cfg.compaction_policy = CompactionPolicy::default().with_keep_recent_messages(1);
+    cfg
+}
+
+/// Uncompressed parent `[1 prompt, 2 assistant text, 3 prompt]`, then Fork; the child seed
+/// is `[1, 2, 3]` followed by its own task prompt. Deleting entry 1 leaves text entry 2 at
+/// the front with its predecessor 1 outside the window.
+fn uncompressed_text_fork() -> (RuntimeConfig, Runtime, ThreadId, ThreadId) {
+    let cfg = fork_config();
+    let mut rt = Runtime::new(cfg.clone(), at(0)).unwrap();
+    let root = tid("r");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p1"),
+        root.clone(),
+        "first prompt",
+    )))
+    .unwrap();
+    let out = rt.step(at(1)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(&m, text_response("first reply")))
+        .unwrap();
+    rt.step(at(2)).unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p2"),
+        root.clone(),
+        "fork now",
+    )))
+    .unwrap();
+    let out = rt.step(at(3)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(
+        &m,
+        calls_response(&[(
+            "fork-call",
+            "spawn_agent",
+            json!({"mode": "fork", "task": "child task"}),
+        )]),
+    ))
+    .unwrap();
+    let fork = rt.step(at(4)).unwrap();
+    let child = fork.new_threads[0].thread_id.clone();
+    (cfg, rt, root, child)
+}
+
+#[test]
+fn new_fork_seed_retains_window_start_and_rejects_missing_first_text_entry() {
+    let (cfg, rt, _root, child) = uncompressed_text_fork();
+    let view = rt.inspect_thread(&child).unwrap();
+    let ids: Vec<u64> = view.transcript.iter().map(|e| e.entry_id.0).collect();
+    assert_eq!(ids[0], 1);
+    assert_eq!(view.active_from_entry_id, Some(EntryId(1)));
+    assert_eq!(view.transcript[0].parent_entry_id, None);
+    assert_eq!(view.transcript[1].entry_id, EntryId(2));
+    assert_eq!(view.transcript[1].parent_entry_id, Some(EntryId(1)));
+    assert!(
+        matches!(
+            &view.transcript[1].kind,
+            TranscriptEntryKind::Message { message } if message.role == MessageRole::Assistant
+        ),
+        "the next retained entry after the first prompt is ordinary text too"
+    );
+
+    let checkpoint = rt.checkpoint();
+    let child_cp = checkpoint
+        .threads
+        .iter()
+        .find(|t| t.thread_id == child)
+        .unwrap();
+    assert_eq!(child_cp.active_from_entry_id, Some(EntryId(1)));
+    let windows = collect_windows(&rt);
+
+    Runtime::recover(
+        cfg.clone(),
+        checkpoint.clone(),
+        windows.clone(),
+        at(10),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .expect("complete new Fork window recovers");
+
+    // Dropping the first prompt leaves assistant text 2 with parent 1 outside the window.
+    // Before the Fork seed retained its start this was accepted silently.
+    let mut missing_first = windows;
+    missing_first
+        .get_mut(&child)
+        .unwrap()
+        .retain(|e| e.entry_id != EntryId(1));
+    let err = recover_error(cfg, checkpoint, missing_first);
+    assert_eq!(err.code(), "corrupted_checkpoint", "{err:?}");
+}
+
+/// Parent compacts once, forks a child, then the parent compacts again. The child keeps the
+/// window start it copied even though the parent moved on.
+#[test]
+fn compacted_parent_fork_keeps_seed_window_start_when_parent_compacts_again() {
+    let cfg = fork_config();
+    let mut rt = Runtime::new(cfg.clone(), at(0)).unwrap();
+    let root = tid("r");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p1"),
+        root.clone(),
+        "first prompt",
+    )))
+    .unwrap();
+    let out = rt.step(at(1)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(&m, text_response("first reply")))
+        .unwrap();
+    rt.step(at(2)).unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p2"),
+        root.clone(),
+        "second prompt",
+    )))
+    .unwrap();
+    let out = rt.step(at(3)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(&m, text_response("second reply")))
+        .unwrap();
+    rt.step(at(4)).unwrap();
+
+    compact(&mut rt, "S1", 5);
+    let seed_start = rt
+        .inspect_thread(&root)
+        .unwrap()
+        .active_from_entry_id
+        .expect("parent is compacted before the fork");
+    let seed_ids_before_fork: Vec<u64> = rt
+        .inspect_thread(&root)
+        .unwrap()
+        .transcript
+        .iter()
+        .map(|e| e.entry_id.0)
+        .collect();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p3"),
+        root.clone(),
+        "fork now",
+    )))
+    .unwrap();
+    let out = rt.step(at(7)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(
+        &m,
+        calls_response(&[(
+            "fork-call",
+            "spawn_agent",
+            json!({"mode": "fork", "task": "child task"}),
+        )]),
+    ))
+    .unwrap();
+    let fork = rt.step(at(8)).unwrap();
+    let child = fork.new_threads[0].thread_id.clone();
+    let child_view = rt.inspect_thread(&child).unwrap();
+    assert_eq!(child_view.active_from_entry_id, Some(seed_start));
+    let child_ids_after_fork: Vec<u64> =
+        child_view.transcript.iter().map(|e| e.entry_id.0).collect();
+    assert_eq!(
+        &child_ids_after_fork[..seed_ids_before_fork.len()],
+        seed_ids_before_fork.as_slice(),
+        "the child copied the parent's compacted active window"
+    );
+    assert_eq!(
+        child_view.transcript[0].parent_entry_id,
+        Some(EntryId(seed_start.0 - 1)),
+        "the compacted seed still starts at the trimmed boundary"
+    );
+
+    // Settle or abort the parent's post-spawn run so it can compact a second time.
+    let mut now = 9;
+    if let Some(m) = fork.operations.iter().find_map(|op| match op {
+        Operation::RunModel(m) if m.thread_id == root => Some(m.clone()),
+        _ => None,
+    }) {
+        rt.ingest_result(model_ok(&m, text_response("after fork")))
+            .unwrap();
+        rt.step(at(now)).unwrap();
+        now += 1;
+    }
+    if rt.inspect_thread(&root).unwrap().status == ThreadStatus::Running {
+        rt.ingest_command(RuntimeCommand::Abort(agentkit_runtime_core::AbortCommand {
+            command_id: CommandId::new("abort-root"),
+            thread_id: root.clone(),
+            reason: None,
+        }))
+        .unwrap();
+        rt.step(at(now)).unwrap();
+        now += 1;
+    }
+    compact(&mut rt, "S2", now);
+
+    let parent_after = rt.inspect_thread(&root).unwrap();
+    assert!(
+        parent_after
+            .transcript
+            .iter()
+            .any(|e| matches!(e.kind, TranscriptEntryKind::Compaction { .. })),
+        "the parent really compacted again"
+    );
+    let child_after = rt.inspect_thread(&child).unwrap();
+    assert_eq!(child_after.active_from_entry_id, Some(seed_start));
+    assert_eq!(
+        child_after
+            .transcript
+            .iter()
+            .map(|e| e.entry_id.0)
+            .collect::<Vec<_>>(),
+        child_ids_after_fork,
+        "a later parent compaction must not change the child's copied window"
+    );
+
+    let checkpoint = rt.checkpoint();
+    let windows = collect_windows(&rt);
+    let (recovered, _) = Runtime::recover(
+        cfg.clone(),
+        checkpoint.clone(),
+        windows.clone(),
+        at(now + 10),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .expect("compacted parent + fork child recover after a second parent compaction");
+    assert_eq!(
+        recovered
+            .inspect_thread(&child)
+            .unwrap()
+            .active_from_entry_id,
+        Some(seed_start)
+    );
+
+    // Missing first copied entry is rejected with the explicit seed start.
+    let mut missing_first = windows.clone();
+    missing_first
+        .get_mut(&child)
+        .unwrap()
+        .retain(|e| e.entry_id != seed_start);
+    assert_eq!(
+        recover_error(cfg.clone(), checkpoint.clone(), missing_first).code(),
+        "corrupted_checkpoint"
+    );
+
+    // Legacy v2 checkpoints did not record the Fork seed start. A legal replay whose parent
+    // window was compacted before the copy must still recover (not falsely rejected).
+    let mut legacy = checkpoint;
+    let child_legacy = legacy
+        .threads
+        .iter_mut()
+        .find(|t| t.thread_id == child)
+        .unwrap();
+    child_legacy.active_from_entry_id = None;
+    let (legacy_recovered, _) = Runtime::recover(
+        cfg,
+        legacy,
+        windows,
+        at(now + 20),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .expect("legacy v2 fork with an outside first predecessor remains recoverable");
+    assert_eq!(
+        legacy_recovered
+            .inspect_thread(&child)
+            .unwrap()
+            .active_from_entry_id,
+        None
+    );
+}
+
+#[test]
+fn new_fork_seed_rejects_missing_first_ordinary_text_entry() {
+    let cfg = fork_config();
+    let mut rt = Runtime::new(cfg.clone(), at(0)).unwrap();
+    let root = tid("r");
+    let entry = |id: u64, parent: Option<u64>, role: MessageRole, text: &str| TranscriptEntry {
+        entry_id: EntryId(id),
+        parent_entry_id: parent.map(EntryId),
+        logical_time: at(0),
+        run_id: None,
+        step_id: None,
+        kind: TranscriptEntryKind::Message {
+            message: CanonicalMessage::text(role, text),
+        },
+    };
+    let mut spec = AttachThreadSpec::new(root.clone());
+    spec.initial_entries = vec![
+        entry(1, None, MessageRole::Assistant, "first ordinary text"),
+        entry(2, Some(1), MessageRole::User, "second ordinary text"),
+    ];
+    rt.attach_thread(spec).unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p1"),
+        root.clone(),
+        "fork now",
+    )))
+    .unwrap();
+    let out = rt.step(at(1)).unwrap();
+    let m = model_for(&out, "r");
+    rt.ingest_result(model_ok(
+        &m,
+        calls_response(&[(
+            "fork-call",
+            "spawn_agent",
+            json!({"mode": "fork", "task": "child task"}),
+        )]),
+    ))
+    .unwrap();
+    let fork = rt.step(at(2)).unwrap();
+    let child = fork.new_threads[0].thread_id.clone();
+    let view = rt.inspect_thread(&child).unwrap();
+    assert_eq!(view.active_from_entry_id, Some(EntryId(1)));
+    assert_eq!(view.transcript[0].entry_id, EntryId(1));
+    assert_eq!(view.transcript[1].entry_id, EntryId(2));
+    assert!(matches!(
+        &view.transcript[1].kind,
+        TranscriptEntryKind::Message { message } if message.role == MessageRole::User
+    ));
+
+    let checkpoint = rt.checkpoint();
+    let mut missing_first = collect_windows(&rt);
+    missing_first
+        .get_mut(&child)
+        .unwrap()
+        .retain(|e| e.entry_id != EntryId(1));
+    let err = recover_error(cfg, checkpoint, missing_first);
+    assert_eq!(err.code(), "corrupted_checkpoint", "{err:?}");
 }

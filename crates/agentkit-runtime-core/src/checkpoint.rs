@@ -21,14 +21,12 @@ use crate::ids::{
 use crate::protocol::{ApprovalRejectionAction, PromptCommand, RunOutcome};
 use crate::types::{ContentBlock, RunPhase, SystemPrompt, ThreadStatus, validate_thread_id};
 
-/// Schema version written by `Runtime::checkpoint` for existing hosts in this ticket.
-///
-/// The v3 schema is readable through [`decode_checkpoint_value`] and [`CoreCheckpointV3`],
-/// while the production write path stays on v2 until a compatible host enables v3 writes.
-pub const SCHEMA_VERSION: u32 = 2;
-
-/// Explicit v2 checkpoint schema version accepted by the compatibility reader.
+/// Explicit v2 checkpoint schema version; the production write path stays on v2 for
+/// existing hosts until a compatible host enables v3 writes.
 pub const SCHEMA_VERSION_V2: u32 = 2;
+
+/// Current production checkpoint schema version (v2); alias of [`SCHEMA_VERSION_V2`].
+pub const SCHEMA_VERSION: u32 = SCHEMA_VERSION_V2;
 
 /// Explicit v3 checkpoint schema version readable through the compatibility reader.
 pub const SCHEMA_VERSION_V3: u32 = 3;

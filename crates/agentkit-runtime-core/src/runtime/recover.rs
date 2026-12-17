@@ -657,20 +657,15 @@ fn validate_active_entries(
                         first.entry_id
                     )));
                 }
-                if let Some(parent) = first.parent_entry_id
-                    && parent.0 >= from.0
-                {
-                    return Err(corrupted(format!(
-                        "active entries for thread `{tid}` start at {from} but first parent_entry_id is {parent}"
-                    )));
-                }
             }
             None => {
                 if let Some(parent) = first.parent_entry_id {
-                    // Only a Fork copies a seed whose first entry points at a predecessor
-                    // outside the retained window. Without a compaction boundary, any other
-                    // thread must start at its true first entry (parent None), otherwise the
-                    // caller dropped the required first entry.
+                    // A legacy v2 Fork seed did not record its window start, so a parent
+                    // window compacted before the copy can legitimately leave the first
+                    // copied entry pointing at a trimmed predecessor. New Fork seeds record
+                    // their start in `active_from_entry_id`; for this legacy case we can only
+                    // bound the copied prefix by `forked_from` and cannot prove a missing
+                    // leading text entry, so legal v2 replays are not rejected here.
                     let Some((_, fork_leaf)) = &thread.forked_from else {
                         return Err(corrupted(format!(
                             "active entries for thread `{tid}` start at {} with outside parent {parent}, but the thread is neither compacted nor forked",
