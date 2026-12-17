@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 
 use agentkit_runtime_core::{
-    AttachThreadSpec, AuthorizeToolOperation, CanonicalMessage, CommandId, ContentBlock,
+    AttachThreadSpec, AuthorizeToolOperation, CallRef, CanonicalMessage, CommandId, ContentBlock,
     CoreCheckpoint, DurabilityClass, IgnoredResultReason, LogicalTime, MessageRole, ModelResponse,
     ModelRetryPolicy, Operation, OperationError, OperationErrorKind, OperationId, OperationResult,
-    PromptCommand, RecoveryPolicy, RunModelOperation, RunOutcome, RunPhase, RunToolOperation,
-    Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId,
-    StepOutput, ThreadId, ThreadStatus, ThreadView, ToolAuthorizationDecision, ToolCall,
-    ToolCallId, ToolSpec, TranscriptEntry, TranscriptEntryKind, jcs_canonicalize,
+    PromptCommand, RecoveryPolicy, RunId, RunModelOperation, RunOutcome, RunPhase,
+    RunToolOperation, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    RuntimeIncarnation, SessionId, StepId, StepOutput, ThreadId, ThreadStatus, ThreadView,
+    ToolAuthorizationDecision, ToolCall, ToolCallId, ToolSpec, TranscriptEntry,
+    TranscriptEntryKind, jcs_canonicalize,
 };
 use serde_json::{Value, json};
 
@@ -240,6 +241,29 @@ impl H {
     }
 }
 
+/// The recorded assistant message keeps the model's original attributes and adds the
+/// runtime-derived call reference on each ordered ToolUse block.
+fn history_assistant(message: &CanonicalMessage, session: &str) -> CanonicalMessage {
+    let mut message = message.clone();
+    let mut call_index = 0usize;
+    for block in &mut message.content {
+        if let ContentBlock::ToolUse { extra, .. } = block {
+            extra.insert(
+                "call_ref".to_string(),
+                json!(CallRef::from_ids(
+                    &SessionId::new(session),
+                    &ThreadId::new("root"),
+                    RunId(1),
+                    StepId(1),
+                    call_index,
+                )),
+            );
+            call_index += 1;
+        }
+    }
+    message
+}
+
 fn assert_conflict(h: &mut H, response: ModelResponse) {
     let op = h.prompt("run tools");
     let entries = h.view().entry_count;
@@ -390,6 +414,7 @@ fn from_message_projection_and_multi_call_fidelity_survive_authorization() {
 
     let mut h = H::new(cfg("fidelity", vec![spec("write_file", true)]));
     let op = h.prompt("write both");
+    let expected_history = history_assistant(&message, "fidelity");
     let mut out = h.reply(&op, projected);
     for c in [&c0, &c1] {
         let auth = expect_op!(&out, AuthorizeTool);
@@ -397,7 +422,7 @@ fn from_message_projection_and_multi_call_fidelity_survive_authorization() {
             (&auth.call_id, &auth.raw_arguments),
             (&c.call_id, &c.arguments)
         );
-        assert_eq!(h.last_assistant(), message);
+        assert_eq!(h.last_assistant(), expected_history);
         let canonical = json!({"path": format!("/workspace/{}", c.call_id),
             "content": c.arguments["content"], "mode": "0644"});
         h.allow(&auth, canonical.clone());
@@ -464,7 +489,10 @@ fn legacy_array_only_is_rejected_and_explicit_entry_fills_content_and_positions(
         (auth.call_id, auth.raw_arguments),
         (calls[0].call_id.clone(), calls[0].arguments.clone())
     );
-    assert_eq!(h.last_assistant(), converted.message);
+    assert_eq!(
+        h.last_assistant(),
+        history_assistant(&converted.message, "legacy-ok")
+    );
 }
 
 #[test]

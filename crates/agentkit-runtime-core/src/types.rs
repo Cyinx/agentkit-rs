@@ -7,6 +7,7 @@ use crate::collab::{ChildNotice, DEFAULT_MAX_CHILDREN_PER_PARENT, DEFAULT_MAX_DE
 use crate::compaction::{CompactionPolicy, CompactionReason};
 use crate::error::CoreError;
 use crate::hash::sha256_hex;
+use crate::identity::{CallRef, OpRef};
 use crate::ids::{
     EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId, ThreadId,
     ToolCallId,
@@ -858,6 +859,12 @@ pub struct PendingApprovalView {
     pub approval_deadline: LogicalTime,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
+    /// Stable call identity of the pending approval's tool call; absent on old records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ref: Option<CallRef>,
+    /// Operation identity of this approval request; absent on old records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_ref: Option<OpRef>,
 }
 
 /// Immutable read-only projection of a single `Thread`.

@@ -7,6 +7,7 @@ use crate::collab::{SpawnMode, WaitMode, WaitResult};
 use crate::compaction::{CompactionReason, CompactionSummary};
 use crate::error::{CoreError, ModelFailureKind, OperationError, SideEffectStatus};
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
+use crate::identity::{CallRef, OpRef};
 use crate::ids::{
     CommandId, EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId, ThreadId,
     ToolCallId,
@@ -978,6 +979,10 @@ pub enum RuntimeEventPayload {
         args_hash: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_ref: Option<CallRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_ref: Option<OpRef>,
     },
     ApprovalRequested {
         operation_id: OperationId,
@@ -994,6 +999,10 @@ pub enum RuntimeEventPayload {
         approval_deadline: LogicalTime,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         metadata: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_ref: Option<CallRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_ref: Option<OpRef>,
     },
     ApprovalResolved {
         operation_id: OperationId,
@@ -1003,6 +1012,10 @@ pub enum RuntimeEventPayload {
         outcome: ApprovalResolutionOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_ref: Option<CallRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_ref: Option<OpRef>,
     },
     ApprovalResolutionRejected {
         operation_id: OperationId,
@@ -1017,6 +1030,10 @@ pub enum RuntimeEventPayload {
         side_effect_status: SideEffectStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_ref: Option<CallRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_ref: Option<OpRef>,
     },
     ModelRetryScheduled {
         failed_operation_id: OperationId,

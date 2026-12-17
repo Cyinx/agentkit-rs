@@ -825,6 +825,8 @@ fn authorize_tool_results_decisions_and_tool_events_roundtrip_uniformly_in_snake
                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                 ),
                 reason: None,
+                call_ref: None,
+                op_ref: None,
             },
         },
         RuntimeEvent {
@@ -842,6 +844,8 @@ fn authorize_tool_results_decisions_and_tool_events_roundtrip_uniformly_in_snake
                 is_error: false,
                 side_effect_status: SideEffectStatus::None,
                 error_code: None,
+                call_ref: None,
+                op_ref: None,
             },
         },
     ];
@@ -887,6 +891,8 @@ fn approval_events_views_policies_and_strict_resolve_command_roundtrip_snake_cas
                 policy_version: "pol-v1".to_string(),
                 approval_deadline: LogicalTime::from_millis(60_300),
                 metadata: BTreeMap::from([("risk".to_string(), json!("medium"))]),
+                call_ref: None,
+                op_ref: None,
             },
         },
         RuntimeEvent {
@@ -904,6 +910,8 @@ fn approval_events_views_policies_and_strict_resolve_command_roundtrip_snake_cas
                 tool_name: "shell".to_string(),
                 outcome: ApprovalResolutionOutcome::Approved,
                 reason: Some("looks safe".to_string()),
+                call_ref: None,
+                op_ref: None,
             },
         },
         RuntimeEvent {
@@ -944,6 +952,8 @@ fn approval_events_views_policies_and_strict_resolve_command_roundtrip_snake_cas
         policy_version: "pol-v1".to_string(),
         approval_deadline: LogicalTime::from_millis(60_300),
         metadata: BTreeMap::new(),
+        call_ref: None,
+        op_ref: None,
     };
     let pv_val = serde_json::to_value(&pending_view).unwrap();
     assert_schema_keys_snake_case(&pv_val, "pending_approval_view");
@@ -2011,6 +2021,8 @@ fn golden_read_views_roundtrip_in_snake_case() {
             policy_version: "pol-v2".to_string(),
             approval_deadline: LogicalTime::from_millis(50_000),
             metadata: BTreeMap::from([("tier".to_string(), json!("high"))]),
+            call_ref: None,
+            op_ref: None,
         }],
         active_wait: None,
         pending_child_notices: Vec::new(),

@@ -9,6 +9,7 @@ use crate::checkpoint::{
 use crate::collab::{BuiltInCollabKind, classify_builtin_collab_tool};
 use crate::error::SideEffectStatus;
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
+use crate::identity::{CallRef, CallScope, OpRef};
 use crate::ids::{
     EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId, ThreadId,
     ToolCallId,
@@ -166,17 +167,49 @@ pub(crate) struct ToolCallItem {
     pub(crate) schema_version: Option<String>,
     pub(crate) collab_kind: Option<BuiltInCollabKind>,
     pub(crate) state: ToolCallItemState,
+    pub(crate) call_ref: Option<CallRef>,
+    pub(crate) runtime_incarnation: Option<RuntimeIncarnation>,
 }
 
 impl ToolCallItem {
+    fn op_ref_with(
+        &self,
+        runtime_incarnation: RuntimeIncarnation,
+        operation_id: OperationId,
+    ) -> Option<OpRef> {
+        let call_ref = self.call_ref.as_ref()?;
+        Some(OpRef::new(
+            call_ref.session_id.clone(),
+            runtime_incarnation.0.to_string(),
+            operation_id.0.to_string(),
+        ))
+    }
+
+    fn op_ref(&self, operation_id: OperationId) -> Option<OpRef> {
+        self.op_ref_with(self.runtime_incarnation?, operation_id)
+    }
+
     fn completion_event_payload(&self, outcome: &ResolvedToolOutcome) -> RuntimeEventPayload {
-        build_completion_event_payload(self.call_index, &self.call_id, &self.tool_name, outcome)
+        self.completion_event_payload_with_op(outcome, None)
+    }
+
+    fn completion_event_payload_with_op(
+        &self,
+        outcome: &ResolvedToolOutcome,
+        op_ref: Option<OpRef>,
+    ) -> RuntimeEventPayload {
+        build_completion_event_payload(
+            self.call_index,
+            &self.call_id,
+            &self.tool_name,
+            outcome,
+            self.call_ref.clone(),
+            op_ref,
+        )
     }
 
     fn emit_pending_completion_event(&mut self) -> Option<RuntimeEventPayload> {
-        let call_index = self.call_index;
-        let call_id = &self.call_id;
-        let tool_name = &self.tool_name;
+        let call_ref = self.call_ref.clone();
         if let ToolCallItemState::Completed {
             outcome,
             event_emitted,
@@ -185,7 +218,12 @@ impl ToolCallItem {
         {
             *event_emitted = true;
             return Some(build_completion_event_payload(
-                call_index, call_id, tool_name, outcome,
+                self.call_index,
+                &self.call_id,
+                &self.tool_name,
+                outcome,
+                call_ref,
+                None,
             ));
         }
         None
@@ -209,6 +247,9 @@ impl ToolCallItem {
         );
         if let Some(code) = &outcome.error_code {
             extra.insert("error_code".to_string(), json!(code));
+        }
+        if let Some(call_ref) = &self.call_ref {
+            extra.insert("call_ref".to_string(), json!(call_ref));
         }
         CanonicalMessage {
             role: MessageRole::Tool,
@@ -308,6 +349,7 @@ impl ToolBatch {
         auth_mode: ToolAuthorizationMode,
         enable_collab_tools: bool,
         assistant_entry_id: Option<EntryId>,
+        scope: &CallScope,
     ) -> Self {
         let mut all_shared = true;
         for call in &calls {
@@ -444,6 +486,8 @@ impl ToolBatch {
                 schema_version,
                 collab_kind,
                 state,
+                call_ref: Some(scope.call_ref(call_index)),
+                runtime_incarnation: Some(scope.runtime_incarnation),
             });
         }
 
@@ -462,6 +506,7 @@ impl ToolBatch {
         calls: Vec<ToolCall>,
         tools: &[ToolSpec],
         assistant_entry_id: Option<EntryId>,
+        scope: &CallScope,
     ) -> Self {
         let mut items = Vec::with_capacity(calls.len());
         for (call_index, call) in calls.into_iter().enumerate() {
@@ -500,6 +545,8 @@ impl ToolBatch {
                     outcome,
                     event_emitted: false,
                 },
+                call_ref: Some(scope.call_ref(call_index)),
+                runtime_incarnation: Some(scope.runtime_incarnation),
             });
         }
         Self {
@@ -508,6 +555,34 @@ impl ToolBatch {
             interrupted_by_tool: None,
             assistant_entry_id,
         }
+    }
+
+    /// Re-attaches the runtime identity to a batch loaded from a checkpoint. Old operations keep
+    /// the incarnation they were issued under; new operations record the current one explicitly.
+    pub(crate) fn bind_call_scope(&mut self, scope: &CallScope) {
+        for item in &mut self.items {
+            if item.call_ref.is_none() {
+                item.call_ref = Some(scope.call_ref(item.call_index));
+            }
+            item.runtime_incarnation = Some(scope.runtime_incarnation);
+        }
+    }
+
+    /// `CallRef` of the batch item currently bound to `operation_id`, when it has one.
+    pub(crate) fn call_ref_for_operation(&self, operation_id: OperationId) -> Option<CallRef> {
+        self.items.iter().find_map(|item| {
+            let active = match &item.state {
+                ToolCallItemState::Authorizing { operation_id: id }
+                | ToolCallItemState::AwaitingApproval {
+                    operation_id: id, ..
+                }
+                | ToolCallItemState::Running {
+                    operation_id: id, ..
+                } => *id == operation_id,
+                _ => false,
+            };
+            if active { item.call_ref.clone() } else { None }
+        })
     }
 
     pub(crate) fn has_pending_approval(&self) -> bool {
@@ -559,6 +634,8 @@ impl ToolBatch {
                     policy_version: spec.policy_version.clone(),
                     approval_deadline: spec.approval_deadline,
                     metadata: spec.metadata.clone(),
+                    call_ref: item.call_ref.clone(),
+                    op_ref: item.op_ref_with(runtime_incarnation, *operation_id),
                 });
             }
         }
@@ -645,6 +722,8 @@ impl ToolBatch {
             return Vec::new();
         };
 
+        let call_ref = item.call_ref.clone();
+        let op_ref = item.op_ref(operation_id);
         let mut events = Vec::new();
         match auth_res.outcome {
             Ok(ToolAuthorizationDecision::Allow {
@@ -662,6 +741,8 @@ impl ToolBatch {
                     );
                     events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                         call_index: item.call_index,
+                        call_ref: call_ref.clone(),
+                        op_ref: op_ref.clone(),
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         decision: ToolAuthorizationOutcome::Failed,
@@ -685,6 +766,8 @@ impl ToolBatch {
                     );
                     events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                         call_index: item.call_index,
+                        call_ref: call_ref.clone(),
+                        op_ref: op_ref.clone(),
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         decision: ToolAuthorizationOutcome::Failed,
@@ -700,6 +783,8 @@ impl ToolBatch {
                 Ok((canonical_value, computed_hash)) => {
                     events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                         call_index: item.call_index,
+                        call_ref: call_ref.clone(),
+                        op_ref: op_ref.clone(),
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         decision: ToolAuthorizationOutcome::Allowed,
@@ -721,6 +806,8 @@ impl ToolBatch {
                     ResolvedToolOutcome::error(err_code, reason.clone(), SideEffectStatus::None);
                 events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                     call_index: item.call_index,
+                    call_ref: call_ref.clone(),
+                    op_ref: op_ref.clone(),
                     call_id: item.call_id.clone(),
                     tool_name: item.tool_name.clone(),
                     decision: ToolAuthorizationOutcome::Denied,
@@ -751,6 +838,8 @@ impl ToolBatch {
                     );
                     events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                         call_index: item.call_index,
+                        call_ref: call_ref.clone(),
+                        op_ref: op_ref.clone(),
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         decision: ToolAuthorizationOutcome::Failed,
@@ -772,6 +861,8 @@ impl ToolBatch {
                             );
                             events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                                 call_index: item.call_index,
+                                call_ref: call_ref.clone(),
+                                op_ref: op_ref.clone(),
                                 call_id: item.call_id.clone(),
                                 tool_name: item.tool_name.clone(),
                                 decision: ToolAuthorizationOutcome::Failed,
@@ -795,6 +886,8 @@ impl ToolBatch {
                             );
                             events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                                 call_index: item.call_index,
+                                call_ref: call_ref.clone(),
+                                op_ref: op_ref.clone(),
                                 call_id: item.call_id.clone(),
                                 tool_name: item.tool_name.clone(),
                                 decision: ToolAuthorizationOutcome::Failed,
@@ -814,6 +907,8 @@ impl ToolBatch {
                             let approval_deadline = now.saturating_add_millis(timeout_ms);
                             events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                                 call_index: item.call_index,
+                                call_ref: call_ref.clone(),
+                                op_ref: op_ref.clone(),
                                 call_id: item.call_id.clone(),
                                 tool_name: item.tool_name.clone(),
                                 decision: ToolAuthorizationOutcome::ApprovalRequired,
@@ -844,6 +939,8 @@ impl ToolBatch {
                 );
                 events.push(RuntimeEventPayload::ToolAuthorizationResolved {
                     call_index: item.call_index,
+                    call_ref: call_ref.clone(),
+                    op_ref: op_ref.clone(),
                     call_id: item.call_id.clone(),
                     tool_name: item.tool_name.clone(),
                     decision: ToolAuthorizationOutcome::Failed,
@@ -882,6 +979,8 @@ impl ToolBatch {
             };
         };
 
+        let call_ref = item.call_ref.clone();
+        let op_ref = item.op_ref(operation_id);
         let old_state = std::mem::replace(&mut item.state, ToolCallItemState::Pending);
         let ToolCallItemState::AwaitingApproval { spec, .. } = old_state else {
             item.state = old_state;
@@ -898,6 +997,8 @@ impl ToolBatch {
                 events.push(RuntimeEventPayload::ApprovalResolved {
                     operation_id,
                     call_index: item.call_index,
+                    call_ref: call_ref.clone(),
+                    op_ref: op_ref.clone(),
                     call_id: item.call_id.clone(),
                     tool_name: item.tool_name.clone(),
                     outcome: ApprovalResolutionOutcome::Approved,
@@ -936,6 +1037,8 @@ impl ToolBatch {
                 events.push(RuntimeEventPayload::ApprovalResolved {
                     operation_id,
                     call_index: item.call_index,
+                    call_ref: call_ref.clone(),
+                    op_ref: op_ref.clone(),
                     call_id: item.call_id.clone(),
                     tool_name: item.tool_name.clone(),
                     outcome: ApprovalResolutionOutcome::Denied,
@@ -981,6 +1084,8 @@ impl ToolBatch {
             };
 
             expired_op_ids.push(operation_id);
+            let call_ref = item.call_ref.clone();
+            let op_ref = item.op_ref(operation_id);
             let reason = "approval deadline expired".to_string();
             let outcome = ResolvedToolOutcome::error(
                 "approval_expired",
@@ -990,6 +1095,8 @@ impl ToolBatch {
             events.push(RuntimeEventPayload::ApprovalResolved {
                 operation_id,
                 call_index: item.call_index,
+                call_ref: call_ref.clone(),
+                op_ref: op_ref.clone(),
                 call_id: item.call_id.clone(),
                 tool_name: item.tool_name.clone(),
                 outcome: ApprovalResolutionOutcome::Expired,
@@ -1043,7 +1150,7 @@ impl ToolBatch {
             }
         };
 
-        let event = item.completion_event_payload(&outcome);
+        let event = item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id));
         let interrupts = item.interrupts_run && !outcome.is_error;
         let call_index = item.call_index;
         item.state = ToolCallItemState::Completed {
@@ -1150,10 +1257,13 @@ impl ToolBatch {
             match &item.state {
                 ToolCallItemState::Completed { .. } => {}
                 ToolCallItemState::Running { operation_id, .. } => {
-                    ops_to_cancel.push((*operation_id, OperationKind::RunTool));
+                    let operation_id = *operation_id;
+                    ops_to_cancel.push((operation_id, OperationKind::RunTool));
                     let outcome =
                         ResolvedToolOutcome::error(code, reason, SideEffectStatus::Unknown);
-                    events.push(item.completion_event_payload(&outcome));
+                    events.push(
+                        item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id)),
+                    );
                     item.state = ToolCallItemState::Completed {
                         outcome,
                         event_emitted: true,
@@ -1170,10 +1280,14 @@ impl ToolBatch {
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
+                    let call_ref = item.call_ref.clone();
+                    let op_ref = item.op_ref(op_id);
                     cancelled_approval_op_ids.push(op_id);
                     events.push(RuntimeEventPayload::ApprovalResolved {
                         operation_id: op_id,
                         call_index: item.call_index,
+                        call_ref,
+                        op_ref,
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         outcome: ApprovalResolutionOutcome::Aborted,
@@ -1243,10 +1357,14 @@ impl ToolBatch {
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
+                    let call_ref = item.call_ref.clone();
+                    let op_ref = item.op_ref(op_id);
                     cancelled_approval_op_ids.push(op_id);
                     events.push(RuntimeEventPayload::ApprovalResolved {
                         operation_id: op_id,
                         call_index: item.call_index,
+                        call_ref,
+                        op_ref,
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         outcome: ApprovalResolutionOutcome::Steered,
@@ -1482,6 +1600,8 @@ impl ToolBatch {
                     schema_version: item.schema_version,
                     collab_kind,
                     state,
+                    call_ref: None,
+                    runtime_incarnation: None,
                 }
             })
             .collect();
@@ -1596,6 +1716,8 @@ impl ToolBatch {
                         }
                     };
                 if now.is_due(spec.approval_deadline) {
+                    let call_ref = item.call_ref.clone();
+                    let op_ref = item.op_ref(old_op_id);
                     let reason = "approval deadline expired during recover".to_string();
                     let outcome = ResolvedToolOutcome::error(
                         "approval_expired",
@@ -1605,6 +1727,8 @@ impl ToolBatch {
                     events.push(RuntimeEventPayload::ApprovalResolved {
                         operation_id: old_op_id,
                         call_index: item.call_index,
+                        call_ref: call_ref.clone(),
+                        op_ref: op_ref.clone(),
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         outcome: ApprovalResolutionOutcome::Expired,
@@ -1625,6 +1749,7 @@ impl ToolBatch {
                         &mut dispatches,
                         &mut events,
                     );
+                    item.runtime_incarnation = Some(ctx.runtime_incarnation);
                     item.state = ToolCallItemState::AwaitingApproval {
                         operation_id: new_op_id,
                         spec,
@@ -1654,6 +1779,8 @@ impl ToolBatch {
                         };
                     }
                     ToolCallItemState::AwaitingApproval { operation_id, spec } => {
+                        let call_ref = item.call_ref.clone();
+                        let op_ref = item.op_ref(operation_id);
                         let is_expired = recovery_policy == RecoveryPolicy::ExpireApprovals
                             || now.is_due(spec.approval_deadline);
                         let (resolution_outcome, code, reason) = if is_expired {
@@ -1672,6 +1799,8 @@ impl ToolBatch {
                         events.push(RuntimeEventPayload::ApprovalResolved {
                             operation_id,
                             call_index: item.call_index,
+                            call_ref: call_ref.clone(),
+                            op_ref: op_ref.clone(),
                             call_id: item.call_id.clone(),
                             tool_name: item.tool_name.clone(),
                             outcome: resolution_outcome,
@@ -1722,13 +1851,16 @@ impl ToolBatch {
             }
             match &item.state {
                 ToolCallItemState::Completed { .. } => {}
-                ToolCallItemState::Running { .. } => {
+                ToolCallItemState::Running { operation_id, .. } => {
+                    let operation_id = *operation_id;
                     let outcome = ResolvedToolOutcome::error(
                         "interrupted",
                         reason,
                         SideEffectStatus::Unknown,
                     );
-                    events.push(item.completion_event_payload(&outcome));
+                    events.push(
+                        item.completion_event_payload_with_op(&outcome, item.op_ref(operation_id)),
+                    );
                     item.state = ToolCallItemState::Completed {
                         outcome,
                         event_emitted: true,
@@ -1736,9 +1868,13 @@ impl ToolBatch {
                 }
                 ToolCallItemState::AwaitingApproval { operation_id, .. } => {
                     let op_id = *operation_id;
+                    let call_ref = item.call_ref.clone();
+                    let op_ref = item.op_ref(op_id);
                     events.push(RuntimeEventPayload::ApprovalResolved {
                         operation_id: op_id,
                         call_index: item.call_index,
+                        call_ref,
+                        op_ref,
                         call_id: item.call_id.clone(),
                         tool_name: item.tool_name.clone(),
                         outcome: ApprovalResolutionOutcome::Aborted,
@@ -2179,6 +2315,8 @@ fn emit_approval_request(
     events.push(RuntimeEventPayload::ApprovalRequested {
         operation_id,
         call_index: item.call_index,
+        call_ref: item.call_ref.clone(),
+        op_ref: item.op_ref_with(ctx.runtime_incarnation, operation_id),
         call_id: item.call_id.clone(),
         tool_name: item.tool_name.clone(),
         canonical_arguments: spec.canonical_arguments.clone(),
@@ -2196,6 +2334,8 @@ fn build_completion_event_payload(
     call_id: &ToolCallId,
     tool_name: &str,
     outcome: &ResolvedToolOutcome,
+    call_ref: Option<CallRef>,
+    op_ref: Option<OpRef>,
 ) -> RuntimeEventPayload {
     RuntimeEventPayload::ToolCallCompleted {
         call_index,
@@ -2204,6 +2344,8 @@ fn build_completion_event_payload(
         is_error: outcome.is_error,
         side_effect_status: outcome.side_effect_status,
         error_code: outcome.error_code.clone(),
+        call_ref,
+        op_ref,
     }
 }
 

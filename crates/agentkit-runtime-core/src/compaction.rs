@@ -178,10 +178,27 @@ pub(crate) fn project_model_messages(
     }
 
     let (prior_summary, active_entries) = extract_active_branch(transcript);
-    messages.extend(prior_summary);
-    messages.extend(active_entries.into_iter().map(|(_, msg)| msg.clone()));
+    messages.extend(prior_summary.into_iter().map(strip_internal_refs));
+    messages.extend(
+        active_entries
+            .into_iter()
+            .map(|(_, msg)| strip_internal_refs(msg.clone())),
+    );
 
     messages
+}
+
+/// Removes runtime-internal call references before a history message is shown to a model.
+fn strip_internal_refs(mut message: CanonicalMessage) -> CanonicalMessage {
+    for block in &mut message.content {
+        match block {
+            ContentBlock::ToolUse { extra, .. } | ContentBlock::ToolResult { extra, .. } => {
+                extra.remove("call_ref");
+            }
+            _ => {}
+        }
+    }
+    message
 }
 
 /// Plans a deterministic single-path compaction over the active branch of `transcript`.
@@ -215,13 +232,13 @@ pub(crate) fn plan_compaction(
     let mut sanitized_messages: Vec<CanonicalMessage> = Vec::new();
     for msg in prior_summary {
         if msg.role != MessageRole::System {
-            sanitized_messages.push(msg);
+            sanitized_messages.push(strip_internal_refs(msg));
         }
     }
     for unit in &units[..split_unit_idx] {
         for (_, msg) in unit {
             if msg.role != MessageRole::System {
-                sanitized_messages.push((*msg).clone());
+                sanitized_messages.push(strip_internal_refs((*msg).clone()));
             }
         }
     }

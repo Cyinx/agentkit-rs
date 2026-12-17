@@ -1,6 +1,8 @@
 //! Applying authoritative `OperationResult` receipts: tool results, authorization decisions,
 //! and model responses (settle / steer / follow-up / retry / overflow compaction).
 
+use crate::identity::{CallRef, CallScope};
+
 use super::*;
 
 impl Runtime {
@@ -186,8 +188,26 @@ impl Runtime {
             Ok(response)
         });
         match outcome {
-            Ok(response) => {
+            Ok(mut response) => {
                 let tool_calls = response.tool_calls;
+                let call_scope = CallScope {
+                    session_id: self.config.session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    run_id,
+                    step_id,
+                    runtime_incarnation: self.runtime_incarnation,
+                };
+                let mut call_index = 0usize;
+                for block in &mut response.message.content {
+                    if let ContentBlock::ToolUse { extra, .. } = block {
+                        let call_ref = call_scope.call_ref(call_index);
+                        extra.insert(
+                            "call_ref".to_string(),
+                            serde_json::to_value(call_ref).unwrap_or(Value::Null),
+                        );
+                        call_index += 1;
+                    }
+                }
                 let role = response.message.role;
                 let assistant_entry_id = self.append_entry(
                     &thread_id,
@@ -236,6 +256,7 @@ impl Runtime {
                             tool_calls,
                             &self.config.tools,
                             assistant_entry_id,
+                            &call_scope,
                         )
                     } else {
                         ToolBatch::new(
@@ -244,6 +265,7 @@ impl Runtime {
                             self.config.tool_authorization_mode,
                             self.config.enable_collab_tools,
                             assistant_entry_id,
+                            &call_scope,
                         )
                     };
                     run.tool_batch = Some(batch);
@@ -514,5 +536,26 @@ impl Runtime {
         {
             self.start_or_settle_prompt(next_prompt, now, output);
         }
+    }
+}
+
+impl Runtime {
+    /// Returns the stable [`CallRef`] of the active tool-call item currently bound to
+    /// `operation_id`, so a host can attach the call identity to live tool output.
+    pub fn call_ref_for_operation(&self, operation_id: OperationId) -> Option<CallRef> {
+        for thread in self.threads.values() {
+            let suspended = thread
+                .active_compaction
+                .as_ref()
+                .and_then(|compaction| compaction.suspended_run.as_ref());
+            for run in thread.active_run.iter().chain(suspended) {
+                if let Some(batch) = &run.tool_batch
+                    && let Some(call_ref) = batch.call_ref_for_operation(operation_id)
+                {
+                    return Some(call_ref);
+                }
+            }
+        }
+        None
     }
 }

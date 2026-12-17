@@ -30,6 +30,7 @@ pub mod collab;
 pub mod compaction;
 pub mod error;
 pub mod hash;
+pub mod identity;
 pub mod ids;
 mod jcs;
 pub mod protocol;
@@ -59,6 +60,7 @@ pub use hash::{
     jcs_canonicalize, jcs_canonicalize_value, jcs_sha256_bytes, jcs_sha256_hex,
     jcs_sha256_value_bytes, jcs_sha256_value_hex, sha256_bytes, sha256_hex,
 };
+pub use identity::{CallRef, OpRef};
 pub use ids::{
     CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId,
     StepId, ThreadId, ToolCallId,

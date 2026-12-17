@@ -7,6 +7,7 @@ use crate::checkpoint::{
     ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CoreCheckpoint,
     RecoveryPolicy, WaitSourceCheckpoint,
 };
+use crate::identity::CallScope;
 use crate::tool_batch::{BatchExecContext, QuiescentApprovalRecovery};
 
 /// Why unfinished work is settled the way it is during recovery.
@@ -241,6 +242,17 @@ impl Runtime {
             let trigger_command_id = run_cp.trigger_command_id.clone();
             let mut run_cp = run_cp;
             let mut batch = run_cp.tool_batch.take().map(ToolBatch::from_checkpoint);
+            if let Some(batch) = batch.as_mut() {
+                batch.bind_call_scope(&CallScope {
+                    session_id: self.config.session_id.clone(),
+                    thread_id: tid.clone(),
+                    run_id,
+                    step_id,
+                    runtime_incarnation: RuntimeIncarnation(
+                        self.runtime_incarnation.0.saturating_sub(1),
+                    ),
+                });
+            }
             let ctx = RunStepContext {
                 thread_id: tid,
                 run_id,
@@ -453,6 +465,15 @@ impl Runtime {
                 let mut aggregate_se = SideEffectStatus::None;
                 if let Some(batch_cp) = active_run.and_then(|r| r.tool_batch) {
                     let mut batch = ToolBatch::from_checkpoint(batch_cp);
+                    batch.bind_call_scope(&CallScope {
+                        session_id: self.config.session_id.clone(),
+                        thread_id: tid.clone(),
+                        run_id,
+                        step_id,
+                        runtime_incarnation: RuntimeIncarnation(
+                            self.runtime_incarnation.0.saturating_sub(1),
+                        ),
+                    });
                     if let Some(payload) =
                         batch.complete_collab_ok(call_index, result_json, SideEffectStatus::None)
                     {

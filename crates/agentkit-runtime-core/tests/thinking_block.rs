@@ -312,18 +312,37 @@ fn a_fork_seed_carries_the_parents_thinking_blocks() {
         4,
         "three seed entries and the child's opening task"
     );
+    let content = assistant_content(&seed, EntryId(2));
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0], thinking_block());
+    let ContentBlock::ToolUse {
+        call_id,
+        name,
+        arguments,
+        extra,
+    } = &content[1]
+    else {
+        panic!("expected ToolUse, got {:?}", content[1]);
+    };
+    assert_eq!(call_id, &ToolCallId::new("c_read"));
+    assert_eq!(name, "read_file");
+    assert_eq!(arguments, &json!({"path": "lib.rs"}));
     assert_eq!(
-        assistant_content(&seed, EntryId(2)),
-        vec![
-            thinking_block(),
-            ContentBlock::ToolUse {
-                call_id: ToolCallId::new("c_read"),
-                name: "read_file".to_string(),
-                arguments: json!({"path": "lib.rs"}),
-                extra: BTreeMap::new(),
-            }
-        ],
-        "the seed keeps the parent's assistant entry as it was recorded"
+        extra.get("call_ref"),
+        Some(&json!({
+            "session_id": "sess-thinking-collab",
+            "thread_id": "root",
+            "run_id": "1",
+            "step_id": "1",
+            "call_index": "0",
+        })),
+        "the fork seed preserves the source call reference"
+    );
+    let mut original_extra = extra.clone();
+    original_extra.remove("call_ref");
+    assert!(
+        original_extra.is_empty(),
+        "the parent tool block's original attributes stay intact: {original_extra:?}"
     );
 }
 

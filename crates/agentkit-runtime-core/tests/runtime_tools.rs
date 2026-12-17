@@ -195,6 +195,7 @@ fn authorize_tool_allow_with_rewrite_passes_canonical_args_to_run_tool_and_settl
                 is_error: false,
                 side_effect_status: SideEffectStatus::Committed,
                 error_code: None,
+                ..
             } if cid == &call_id && tool_name == "write_file"
         )
     }));
