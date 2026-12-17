@@ -7,8 +7,9 @@ impl Runtime {
     /// Grants slots (FIFO) and advances every thread until a full pass makes no progress, so
     /// a slot released by one thread can be taken by another within the same step.
     pub(super) fn phase_advance_threads(&mut self, now: LogicalTime, output: &mut StepOutput) {
+        self.grant_available_slots(now);
         loop {
-            let mut made_progress = self.grant_available_slots(now);
+            let mut made_progress = false;
 
             let thread_ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
             for tid in thread_ids {
@@ -345,7 +346,10 @@ impl Runtime {
                 output.operations.push(Operation::RunModel(op));
             }
 
-            if !made_progress {
+            // A wait can complete after its parent was visited, even when no slot
+            // was released. Grant against the current queues before deciding to stop.
+            let granted = self.grant_available_slots(now);
+            if !made_progress && !granted {
                 break;
             }
         }

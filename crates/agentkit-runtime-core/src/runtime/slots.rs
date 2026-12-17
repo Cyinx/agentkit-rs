@@ -78,22 +78,26 @@ fn drain_slot_queue(
     let mut granted_any = false;
     let mut popped_any = false;
 
-    while active < limit {
-        let Some(tid) = queue.pop_front() else {
-            break;
-        };
-        popped_any = true;
-        if let Some(thread) = threads.get_mut(&tid)
-            && thread.parent_thread_id.is_some() == expect_sub
-            && thread.status == ThreadStatus::Running
-            && let Some(run) = thread.active_run.as_mut()
-            && !run.holds_slot
-            && run.phase == RunPhase::AwaitingSlot
-        {
+    while let Some(tid) = queue.front() {
+        let waiting = threads
+            .get_mut(tid)
+            .filter(|thread| {
+                thread.parent_thread_id.is_some() == expect_sub
+                    && thread.status == ThreadStatus::Running
+            })
+            .and_then(|thread| thread.active_run.as_mut())
+            .filter(|run| !run.holds_slot && run.phase == RunPhase::AwaitingSlot);
+        // Discard stale heads even at capacity, but never skip a valid FIFO waiter.
+        if let Some(run) = waiting {
+            if active >= limit {
+                break;
+            }
             grant_slot(run, now);
             active += 1;
             granted_any = true;
         }
+        queue.pop_front();
+        popped_any = true;
     }
 
     (granted_any, popped_any)
