@@ -11,6 +11,7 @@ impl Runtime {
         &mut self,
         reason: &str,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         if !self.main_slot_queue.is_empty() || !self.sub_slot_queue.is_empty() {
@@ -88,6 +89,7 @@ impl Runtime {
                         IssuedOpStatus::Cancelled,
                         Some(reason.to_string()),
                         now,
+                        proofs,
                         output,
                     );
                     self.settle_run_draining_queue(

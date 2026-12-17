@@ -18,6 +18,7 @@ use crate::compaction::{
 use crate::error::{
     CoreError, ModelFailureKind, OperationError, OperationErrorKind, SideEffectStatus,
 };
+use crate::identity::OpRef;
 use crate::ids::{
     CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId,
     ThreadId, ToolCallId,
@@ -31,7 +32,7 @@ use crate::protocol::{
     RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput,
     ThreadEntryDelta, ThreadHeader, ToolOperationResult, WaitCommand,
 };
-use crate::tool_batch::{FrozenApprovalSpec, PendingCollabAction, ToolBatch};
+use crate::tool_batch::{FrozenApprovalSpec, NeverStartedProofs, PendingCollabAction, ToolBatch};
 use crate::types::{
     AttachThreadSpec, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, DurabilityClass,
     GraphView, MessageRole, PendingApprovalView, RunPhase, RuntimeConfig, SystemPrompt,
@@ -399,7 +400,7 @@ impl Runtime {
     /// other than the logical clock moved: a tick that only advances time and ignores stale
     /// receipts reports `false`.
     pub fn step(&mut self, logical_time: LogicalTime) -> Result<StepOutput, CoreError> {
-        self.step_with_mode(logical_time, StepMode::Normal)
+        self.step_with_proofs(logical_time, StepMode::Normal, &[])
     }
 
     /// Runs the deterministic state machine in `mode`.
@@ -415,6 +416,22 @@ impl Runtime {
         logical_time: LogicalTime,
         mode: StepMode,
     ) -> Result<StepOutput, CoreError> {
+        self.step_with_proofs(logical_time, mode, &[])
+    }
+
+    /// Runs one deterministic step with pure-data Host `never_started` proofs.
+    ///
+    /// A proof is consumed only when it exactly matches the registered `RunTool` `OpRef` of an
+    /// item that is settled during this call (deadline, `Abort`, `CloseThread`, finalization,
+    /// etc.), or an explicit `tool_not_started` interception receipt arriving in the same call.
+    /// Proofs are not stored and never rewrite an already-arrived normal receipt.
+    pub fn step_with_proofs(
+        &mut self,
+        logical_time: LogicalTime,
+        mode: StepMode,
+        never_started: &[OpRef],
+    ) -> Result<StepOutput, CoreError> {
+        let proofs = NeverStartedProofs::new(self.runtime_incarnation, never_started);
         let finalize_reason = match &mode {
             StepMode::Normal => None,
             StepMode::Finalize { reason } => Some(reason.as_str()),
@@ -435,7 +452,7 @@ impl Runtime {
         let mut output = StepOutput::default();
 
         // Phase 2: Expire deadlines (now >= deadline).
-        self.phase_expire_deadlines(logical_time, &mut output);
+        self.phase_expire_deadlines(logical_time, proofs, &mut output);
 
         // Drain buffered inputs for Phases 3 & 4.
         let buffered_results: Vec<OperationResult> = self.pending_results.drain(..).collect();
@@ -445,7 +462,13 @@ impl Runtime {
         let mut remaining_results = Vec::new();
         for res in buffered_results {
             if res.operation_kind == OperationKind::RunTool {
-                self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
+                self.apply_operation_result(
+                    res,
+                    logical_time,
+                    finalize_reason,
+                    proofs,
+                    &mut output,
+                );
             } else {
                 remaining_results.push(res);
             }
@@ -485,30 +508,30 @@ impl Runtime {
         }
 
         for cmd in abort_close_commands {
-            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, proofs, &mut output);
         }
         for cmd in resolve_approval_commands {
-            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, proofs, &mut output);
         }
         for res in non_model_results {
-            self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
+            self.apply_operation_result(res, logical_time, finalize_reason, proofs, &mut output);
         }
         for cmd in mid_run_commands {
-            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, proofs, &mut output);
         }
         for res in model_results {
-            self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
+            self.apply_operation_result(res, logical_time, finalize_reason, proofs, &mut output);
         }
         for cmd in normal_commands {
-            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, proofs, &mut output);
         }
 
         // Phase 5: Grant available concurrency slots (FIFO) and advance threads
         // deterministically, or settle all remaining work without starting new external work.
         // Then compute the earliest pending wakeup.
         match finalize_reason {
-            Some(reason) => self.phase_finalize(reason, logical_time, &mut output),
-            None => self.phase_advance_threads(logical_time, &mut output),
+            Some(reason) => self.phase_finalize(reason, logical_time, proofs, &mut output),
+            None => self.phase_advance_threads(logical_time, proofs, &mut output),
         }
         self.phase_compute_wakeup(&mut output);
         self.finalize_run_facts(&mut output);

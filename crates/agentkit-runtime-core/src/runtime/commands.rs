@@ -471,6 +471,7 @@ impl Runtime {
         &mut self,
         cmd: AbortCommand,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> Result<(), CoreError> {
         self.remove_slot_waiter(&cmd.thread_id);
@@ -556,6 +557,7 @@ impl Runtime {
             IssuedOpStatus::Cancelled,
             cmd.reason.clone(),
             now,
+            proofs,
             output,
         );
         self.settle_run_draining_queue(

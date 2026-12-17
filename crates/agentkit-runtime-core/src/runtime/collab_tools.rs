@@ -13,12 +13,15 @@ impl Runtime {
         &mut self,
         ctx: RunStepContext<'_>,
         action: PendingCollabAction,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> CollabActionProgress {
         match action.kind {
             BuiltInCollabKind::SpawnAgent => self.execute_spawn_agent_action(ctx, action, output),
             BuiltInCollabKind::WaitAgents => self.execute_wait_agents_action(ctx, action, output),
-            BuiltInCollabKind::CloseAgent => self.execute_close_agent_action(ctx, action, output),
+            BuiltInCollabKind::CloseAgent => {
+                self.execute_close_agent_action(ctx, action, proofs, output)
+            }
         }
     }
 
@@ -26,6 +29,7 @@ impl Runtime {
         &mut self,
         ctx: RunStepContext<'_>,
         action: PendingCollabAction,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> CollabActionProgress {
         let caller_id = ctx.thread_id;
@@ -88,6 +92,7 @@ impl Runtime {
             Some(ctx.trigger_cmd.clone()),
             args.reason,
             ctx.now,
+            proofs,
             output,
         );
 

@@ -6,7 +6,12 @@ use super::*;
 impl Runtime {
     /// Grants slots (FIFO) and advances every thread until a full pass makes no progress, so
     /// a slot released by one thread can be taken by another within the same step.
-    pub(super) fn phase_advance_threads(&mut self, now: LogicalTime, output: &mut StepOutput) {
+    pub(super) fn phase_advance_threads(
+        &mut self,
+        now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
+        output: &mut StepOutput,
+    ) {
         self.grant_available_slots(now);
         loop {
             let mut made_progress = false;
@@ -103,7 +108,7 @@ impl Runtime {
                     };
 
                     if let Some(collab_action) = adv.pending_collab_action {
-                        match self.execute_collab_action(step_ctx, collab_action, output) {
+                        match self.execute_collab_action(step_ctx, collab_action, proofs, output) {
                             CollabActionProgress::ReAdvance { spawned_run } => {
                                 if spawned_run {
                                     made_progress = true;

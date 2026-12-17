@@ -51,9 +51,10 @@ impl Runtime {
         mut batch: ToolBatch,
         code: &str,
         reason: &str,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> (Vec<(OperationId, OperationKind)>, SideEffectStatus) {
-        let cancel_res = batch.settle_for_cancel(code, reason);
+        let cancel_res = batch.settle_for_cancel(code, reason, proofs);
         for approval_op_id in &cancel_res.cancelled_approval_op_ids {
             if let Some(rec) = self.issued_ops.get_mut(approval_op_id) {
                 rec.status = IssuedOpStatus::Cancelled;
@@ -90,6 +91,7 @@ impl Runtime {
         target_status: IssuedOpStatus,
         cancel_reason: Option<String>,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> SideEffectStatus {
         let mut ops_to_cancel: Vec<(OperationId, OperationKind)> = Vec::new();
@@ -107,7 +109,7 @@ impl Runtime {
         let mut side_effect_status = SideEffectStatus::None;
         if let Some(batch) = run.tool_batch {
             let (batch_ops, batch_status) =
-                self.cancel_batch_and_commit(ctx, batch, code, reason, output);
+                self.cancel_batch_and_commit(ctx, batch, code, reason, proofs, output);
             ops_to_cancel.extend(batch_ops);
             side_effect_status = batch_status;
         }
@@ -136,9 +138,9 @@ impl Runtime {
         &mut self,
         thread_id: &ThreadId,
         run: ActiveRun,
-        code: &str,
         reason: Option<String>,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         let (run_id, step_id, trigger_command_id) =
@@ -146,11 +148,12 @@ impl Runtime {
         let side_effect_status = self.cancel_active_run(
             thread_id,
             run,
-            code,
+            "aborted",
             reason.as_deref().unwrap_or("run aborted"),
             IssuedOpStatus::Cancelled,
             reason.clone(),
             now,
+            proofs,
             output,
         );
         self.record_run_outcome(

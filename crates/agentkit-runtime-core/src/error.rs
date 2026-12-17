@@ -64,6 +64,8 @@ pub enum ToolFailureKind {
     UnknownTool,
     MalformedArguments,
     WorkerPanic,
+    /// Interception before the tool started; only paired with a matching never-started proof.
+    NotStarted,
 }
 
 impl ToolFailureKind {
@@ -75,6 +77,7 @@ impl ToolFailureKind {
             Self::UnknownTool => "unknown_tool",
             Self::MalformedArguments => "malformed_arguments",
             Self::WorkerPanic => "tool_worker_panic",
+            Self::NotStarted => "tool_not_started",
         }
     }
 }
@@ -190,6 +193,21 @@ impl OperationError {
             side_effect_status,
             retry_after_ms: None,
         }
+    }
+
+    /// Explicit pre-start interception error. The Runtime only turns this into
+    /// `CallDisposition::NotStarted` when the same step carries the exact never-started proof.
+    pub fn tool_not_started(message: impl Into<String>) -> Self {
+        Self::tool(ToolFailureKind::NotStarted, message, SideEffectStatus::None)
+    }
+
+    /// Whether this error explicitly reports interception before the tool started.
+    pub fn is_tool_not_started(&self) -> bool {
+        self.kind
+            == OperationErrorKind::Tool {
+                failure_kind: ToolFailureKind::NotStarted,
+            }
+            && self.side_effect_status == SideEffectStatus::None
     }
 }
 

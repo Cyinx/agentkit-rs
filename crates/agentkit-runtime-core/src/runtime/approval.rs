@@ -7,6 +7,7 @@ impl Runtime {
         &mut self,
         cmd: ResolveApprovalCommand,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> Result<(), CoreError> {
         let resolution = {
@@ -94,6 +95,7 @@ impl Runtime {
                 "approval_denied",
                 abort_reason,
                 now,
+                proofs,
                 output,
             );
         } else if wake_for_slot {
@@ -104,12 +106,14 @@ impl Runtime {
 
     /// Tears down the active run after a denied or expired approval whose frozen policy is
     /// `ApprovalRejectionAction::AbortRun`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn abort_run_from_approval_policy(
         &mut self,
         thread_id: &ThreadId,
         code: &str,
         reason: String,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         self.remove_slot_waiter(thread_id);
@@ -135,6 +139,7 @@ impl Runtime {
             IssuedOpStatus::Cancelled,
             Some(reason.clone()),
             now,
+            proofs,
             output,
         );
         self.settle_run_draining_queue(

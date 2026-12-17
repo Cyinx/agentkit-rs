@@ -35,6 +35,7 @@ impl Runtime {
         &mut self,
         cmd: CloseThreadCommand,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> Result<(), CoreError> {
         let (affected, _) = self.close_subtree_parent_before_child(
@@ -42,6 +43,7 @@ impl Runtime {
             Some(cmd.command_id.clone()),
             Some("thread closed".to_string()),
             now,
+            proofs,
             output,
         );
         if affected.is_empty() {
@@ -65,12 +67,14 @@ impl Runtime {
     ///
     /// Closed `Thread`s stay in the graph forever (their IDs are never reused). Returns
     /// `(affected_thread_ids_in_parent_before_child_order, released_any_slot)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn close_subtree_parent_before_child(
         &mut self,
         root_target: &ThreadId,
         command_id: Option<CommandId>,
         reason: Option<String>,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) -> (Vec<ThreadId>, bool) {
         let targets = self.collect_subtree_parent_first(root_target);
@@ -115,9 +119,9 @@ impl Runtime {
                 self.cancel_and_settle_aborted_run(
                     &tid,
                     run,
-                    "aborted",
                     Some(close_reason.clone()),
                     now,
+                    proofs,
                     output,
                 );
             }

@@ -261,6 +261,7 @@ impl Runtime {
         command: RuntimeCommand,
         now: LogicalTime,
         finalize: Option<&str>,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         let command_id = command.command_id().clone();
@@ -316,12 +317,12 @@ impl Runtime {
                 RuntimeCommand::SetSystemPrompt(cmd) => {
                     self.handle_set_system_prompt(cmd, now, output).err()
                 }
-                RuntimeCommand::Abort(cmd) => self.handle_abort(cmd, now, output).err(),
+                RuntimeCommand::Abort(cmd) => self.handle_abort(cmd, now, proofs, output).err(),
                 RuntimeCommand::CloseThread(cmd) => {
-                    self.handle_close_thread(cmd, now, output).err()
+                    self.handle_close_thread(cmd, now, proofs, output).err()
                 }
                 RuntimeCommand::ResolveApproval(cmd) => {
-                    self.handle_resolve_approval(cmd, now, output).err()
+                    self.handle_resolve_approval(cmd, now, proofs, output).err()
                 }
                 RuntimeCommand::Wait(cmd) => self.handle_wait_command(cmd, now, output).err(),
                 // Finalization must not start new compaction work.

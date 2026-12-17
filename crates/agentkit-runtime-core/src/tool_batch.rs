@@ -25,6 +25,30 @@ use crate::types::{
     RunPhase, ToolAuthorizationMode, ToolCall, ToolSpec,
 };
 
+/// Exact, one-step never-started proofs supplied by the Host. Valid only for the current
+/// RuntimeIncarnation and only when the proof equals the registered execution `OpRef`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NeverStartedProofs<'a> {
+    runtime_incarnation: RuntimeIncarnation,
+    never_started: &'a [OpRef],
+}
+
+impl<'a> NeverStartedProofs<'a> {
+    pub(crate) fn new(runtime_incarnation: RuntimeIncarnation, never_started: &'a [OpRef]) -> Self {
+        Self {
+            runtime_incarnation,
+            never_started,
+        }
+    }
+
+    pub(crate) fn covers(&self, execution: &OpRef) -> bool {
+        self.never_started.iter().any(|proof| {
+            proof == execution
+                && proof.runtime_incarnation == self.runtime_incarnation.0.to_string()
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchExecutionMode {
     /// Strict assistant call order `0, 1, ..., N-1`: each call authorizes, optionally waits
@@ -1321,6 +1345,7 @@ impl ToolBatch {
         &mut self,
         operation_id: OperationId,
         tool_res: ToolOperationResult,
+        proofs: NeverStartedProofs<'_>,
     ) -> Option<ToolCallSettlement> {
         let item = self.items.iter_mut().find(|item| {
             matches!(
@@ -1333,6 +1358,17 @@ impl ToolBatch {
         })?;
 
         let ToolOperationResult { outcome, evidence } = tool_res;
+        let explicit_not_started = matches!(
+            &outcome,
+            Err(error) if error.is_tool_not_started()
+        );
+        let event_op_ref = item.op_ref(operation_id);
+        let execution = item.execution.clone().or_else(|| event_op_ref.clone());
+        item.execution = execution.clone();
+        let proven_not_started = explicit_not_started
+            && execution
+                .as_ref()
+                .is_some_and(|execution| proofs.covers(execution));
         let outcome = match outcome {
             Ok(content) => ResolvedToolOutcome {
                 content,
@@ -1349,19 +1385,22 @@ impl ToolBatch {
             }
         };
 
-        let disposition = if outcome.is_error {
+        let disposition = if proven_not_started {
+            CallDisposition::NotStarted
+        } else if outcome.is_error {
             CallDisposition::ReturnedError
         } else {
             CallDisposition::ReturnedOk
         };
-        let event_op_ref = item.op_ref(operation_id);
-        let execution = item.execution.clone().or_else(|| event_op_ref.clone());
-        item.execution = execution.clone();
         let settlement = item.settlement(
             &outcome,
             disposition,
             execution,
-            evidence.as_ref(),
+            if proven_not_started {
+                None
+            } else {
+                evidence.as_ref()
+            },
             None,
             event_op_ref,
         );
@@ -1483,7 +1522,12 @@ impl ToolBatch {
     /// Cancels all unresolved items in the batch for `Abort`, `Steer`, `CloseThread`, a
     /// run timeout, or `ApprovalRejectionAction::AbortRun`, preserving any
     /// already-completed `ToolResult`s untouched.
-    pub(crate) fn settle_for_cancel(&mut self, code: &str, reason: &str) -> BatchCancelResult {
+    pub(crate) fn settle_for_cancel(
+        &mut self,
+        code: &str,
+        reason: &str,
+        proofs: NeverStartedProofs<'_>,
+    ) -> BatchCancelResult {
         let mut ops_to_cancel = Vec::new();
         let mut cancelled_approval_op_ids = Vec::new();
         let mut events = Vec::new();
@@ -1500,21 +1544,39 @@ impl ToolBatch {
                 ToolCallItemState::Running { operation_id, .. } => {
                     let operation_id = *operation_id;
                     ops_to_cancel.push((operation_id, OperationKind::RunTool));
-                    let outcome =
-                        ResolvedToolOutcome::error(code, reason, SideEffectStatus::Unknown);
                     let event_op_ref = item.op_ref(operation_id);
                     let execution = item.execution.clone().or_else(|| event_op_ref.clone());
                     item.execution = execution.clone();
-                    item.complete_with_fact(
-                        outcome,
-                        CallDisposition::Interrupted,
-                        execution,
-                        None,
-                        Some(reason.to_string()),
-                        event_op_ref,
-                        &mut events,
-                        &mut call_facts,
-                    );
+                    let proven_not_started = execution
+                        .as_ref()
+                        .is_some_and(|execution| proofs.covers(execution));
+                    if proven_not_started {
+                        let outcome =
+                            ResolvedToolOutcome::error(code, reason, SideEffectStatus::None);
+                        item.complete_with_fact(
+                            outcome,
+                            CallDisposition::NotStarted,
+                            execution,
+                            None,
+                            None,
+                            event_op_ref,
+                            &mut events,
+                            &mut call_facts,
+                        );
+                    } else {
+                        let outcome =
+                            ResolvedToolOutcome::error(code, reason, SideEffectStatus::Unknown);
+                        item.complete_with_fact(
+                            outcome,
+                            CallDisposition::Interrupted,
+                            execution,
+                            None,
+                            Some(reason.to_string()),
+                            event_op_ref,
+                            &mut events,
+                            &mut call_facts,
+                        );
+                    }
                 }
                 ToolCallItemState::Authorizing { operation_id } => {
                     ops_to_cancel.push((*operation_id, OperationKind::AuthorizeTool));

@@ -11,6 +11,7 @@ impl Runtime {
         result: OperationResult,
         now: LogicalTime,
         finalize: Option<&str>,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         // Stale incarnation: idempotently ignore + emit diagnostic event.
@@ -63,6 +64,7 @@ impl Runtime {
                     result.operation_id,
                     tool_res,
                     now,
+                    proofs,
                     output,
                 );
             }
@@ -119,12 +121,14 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_tool_result(
         &mut self,
         thread_id: ThreadId,
         operation_id: OperationId,
         tool_res: ToolOperationResult,
         now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
         output: &mut StepOutput,
     ) {
         let Some(thread) = self.threads.get_mut(&thread_id) else {
@@ -140,7 +144,7 @@ impl Runtime {
         let step_id = run.step_id;
         let trigger_command_id = run.trigger_command_id.clone();
 
-        if let Some(settlement) = batch.apply_tool_result(operation_id, tool_res) {
+        if let Some(settlement) = batch.apply_tool_result(operation_id, tool_res, proofs) {
             output.call_facts.push(settlement.fact);
             output.events.push(self.durable_event(
                 thread_id,

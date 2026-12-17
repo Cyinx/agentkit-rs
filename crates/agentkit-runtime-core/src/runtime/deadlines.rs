@@ -5,7 +5,12 @@ use super::*;
 impl Runtime {
     /// Expires every deadline that is due at `now` (`now >= deadline`), in deterministic
     /// shallowest-thread-first order so a parent never observes a stale child status.
-    pub(super) fn phase_expire_deadlines(&mut self, now: LogicalTime, output: &mut StepOutput) {
+    pub(super) fn phase_expire_deadlines(
+        &mut self,
+        now: LogicalTime,
+        proofs: NeverStartedProofs<'_>,
+        output: &mut StepOutput,
+    ) {
         let mut thread_ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
         thread_ids.sort_by(|a, b| {
             self.thread_depth(a)
@@ -76,6 +81,7 @@ impl Runtime {
                         IssuedOpStatus::TimedOut,
                         Some(reason.clone()),
                         now,
+                        proofs,
                         output,
                     );
                     self.settle_run_draining_queue(
@@ -203,6 +209,7 @@ impl Runtime {
                         "approval_expired",
                         abort_reason,
                         now,
+                        proofs,
                         output,
                     );
                 } else if wake_for_slot {
