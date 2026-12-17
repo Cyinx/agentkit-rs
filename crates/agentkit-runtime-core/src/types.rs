@@ -12,7 +12,7 @@ use crate::ids::{
     EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId, ThreadId,
     ToolCallId,
 };
-use crate::protocol::RunOutcome;
+use crate::protocol::{RunFacts, RunOutcome};
 
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 
@@ -905,6 +905,15 @@ pub struct ThreadView {
     pub pending_child_notices: Vec<ChildNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_outcome: Option<RunOutcome>,
+    /// Bounded facts of the most recent settled Run, when a summary is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_facts: Option<RunFacts>,
+    /// Bounded facts of the currently active Run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_facts: Option<RunFacts>,
+    /// Bounded facts of a Run suspended by compaction, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_run_facts: Option<RunFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -924,6 +933,15 @@ pub struct ThreadSummary {
     pub leaf_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_version: Option<u64>,
+    /// Bounded facts of the most recent settled Run, when a summary is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_facts: Option<RunFacts>,
+    /// Bounded facts of the currently active Run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_facts: Option<RunFacts>,
+    /// Bounded facts of a Run suspended by compaction, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_run_facts: Option<RunFacts>,
 }
 
 /// Immutable read-only projection of the entire `Runtime` thread graph.

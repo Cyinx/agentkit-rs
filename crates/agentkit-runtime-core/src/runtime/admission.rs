@@ -296,10 +296,9 @@ impl Runtime {
                     // compaction completion made the thread idle again during finalization.
                     if let Some(reason) = finalize
                         && compaction_queued_prompt
-                        && self
+                        && !self
                             .compaction_terminal_this_tick
-                            .get(&cmd.thread_id)
-                            .is_none()
+                            .contains_key(&cmd.thread_id)
                         && self
                             .threads
                             .get(&cmd.thread_id)

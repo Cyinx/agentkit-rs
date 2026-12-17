@@ -275,7 +275,8 @@ fn recover_increments_incarnation_preserves_all_monotonic_counters_and_forbids_e
             && matches!(
                 &ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Interrupted { .. }
+                    outcome: RunOutcome::Interrupted { .. },
+                    ..
                 }
             )
     }));
@@ -1306,7 +1307,8 @@ fn multi_agent_and_interrupted_compaction_recovery_invariants() {
                     && matches!(
                         &ev.payload,
                         RuntimeEventPayload::RunSettled {
-                            outcome: RunOutcome::Failed { error }
+                            outcome: RunOutcome::Failed { error },
+                            ..
                         } if error.code == "compaction_failed"
                     )
             }),
@@ -2157,7 +2159,8 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
                                 && matches!(
                                     &ev.payload,
                                     RuntimeEventPayload::RunSettled {
-                                        outcome: RunOutcome::Failed { error }
+                                        outcome: RunOutcome::Failed { error },
+                                        ..
                                     } if error.code == "compaction_failed"
                                 )
                         }),
@@ -2179,6 +2182,7 @@ fn table_driven_crash_recovery_matrix_and_stale_incarnation_fencing() {
                                         reason,
                                         side_effect_status: SideEffectStatus::None,
                                     },
+                                    ..
                                 } if reason == "thread closed during runtime recovery"
                             )
                     }),

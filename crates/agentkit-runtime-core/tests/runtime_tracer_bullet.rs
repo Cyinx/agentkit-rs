@@ -127,7 +127,8 @@ fn prompt_to_run_model_to_settled_with_deterministic_ids_and_durable_events() {
                 RuntimeEventPayload::RunSettled {
                     outcome: RunOutcome::Settled {
                         final_entry_id: Some(EntryId(2))
-                    }
+                    },
+                    ..
                 }
             )
     }));
@@ -380,7 +381,8 @@ fn deadline_boundary_before_equal_after_on_model_timeout_and_retry_backoff() {
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
+                    outcome: RunOutcome::Failed { .. },
+                    ..
                 }
             )
     }));
@@ -805,7 +807,8 @@ fn model_failure_retry_backoff_exhaustion_and_partial_output_forbids_retry_for_a
         matches!(
             ev.payload,
             RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Settled { .. }
+                outcome: RunOutcome::Settled { .. },
+                ..
             }
         )
     }));
@@ -854,7 +857,8 @@ fn model_failure_retry_backoff_exhaustion_and_partial_output_forbids_retry_for_a
             matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
+                    outcome: RunOutcome::Failed { .. },
+                    ..
                 }
             )
         }));
@@ -921,7 +925,8 @@ fn model_failure_retry_backoff_exhaustion_and_partial_output_forbids_retry_for_a
             matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
+                    outcome: RunOutcome::Failed { .. },
+                    ..
                 }
             )
         }));
@@ -1071,7 +1076,8 @@ fn retry_exhaustion_settles_as_failed_with_exponential_backoff_and_allows_fresh_
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
+                    outcome: RunOutcome::Failed { .. },
+                    ..
                 }
             )
     }));

@@ -463,7 +463,8 @@ fn v2_sample_recovers_without_replaying_or_dropping_approval() {
             && matches!(
                 ev.payload,
                 agentkit_runtime_core::RuntimeEventPayload::RunSettled {
-                    outcome: agentkit_runtime_core::RunOutcome::Failed { .. }
+                    outcome: agentkit_runtime_core::RunOutcome::Failed { .. },
+                    ..
                 }
             )
     }));

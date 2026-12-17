@@ -807,7 +807,8 @@ fn close_thread_closes_parent_and_children_immediately_without_closing_state() {
             matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Aborted { .. }
+                    outcome: RunOutcome::Aborted { .. },
+                    ..
                 }
             )
         })

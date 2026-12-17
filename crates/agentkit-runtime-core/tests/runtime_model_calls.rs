@@ -136,6 +136,7 @@ fn failures(out: &StepOutput) -> Vec<&OperationError> {
         .filter_map(|ev| match &ev.payload {
             RuntimeEventPayload::RunSettled {
                 outcome: RunOutcome::Failed { error },
+                ..
             } => Some(error),
             _ => None,
         })
@@ -150,7 +151,8 @@ fn settled(out: &StepOutput) {
             matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
         })

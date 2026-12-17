@@ -764,7 +764,8 @@ fn steer_in_await_model_does_not_cancel_run_model_skips_all_returned_tool_calls_
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -2184,7 +2185,8 @@ fn follow_up_in_running_and_waiting_approval_never_interrupts_and_drains_fifo_on
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -2429,7 +2431,8 @@ fn steer_takes_priority_over_queued_follow_ups_without_losing_follow_up_fifo_ord
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -2478,7 +2481,8 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
             matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Aborted { .. }
+                    outcome: RunOutcome::Aborted { .. },
+                    ..
                 }
             )
         }));

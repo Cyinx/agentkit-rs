@@ -114,7 +114,8 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
         matches!(
             &ev.payload,
             RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Aborted { .. }
+                outcome: RunOutcome::Aborted { .. },
+                ..
             } if ev.command_id.as_ref() == Some(&CommandId::new("p1"))
         )
     }));

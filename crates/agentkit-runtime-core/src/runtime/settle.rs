@@ -192,6 +192,7 @@ impl Runtime {
             now,
             RuntimeEventPayload::RunSettled {
                 outcome: outcome.clone(),
+                run_facts: None,
             },
         ));
     }
@@ -272,6 +273,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
         }

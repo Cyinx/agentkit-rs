@@ -27,9 +27,9 @@ use crate::protocol::{
     CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand, CompactContextOperation,
     CompactionOperationResult, FollowUpCommand, IgnoredResultReason, ModelOperationResult,
     Operation, OperationKind, OperationResult, OperationResultPayload, PromptCommand,
-    ResolveApprovalCommand, RunModelOperation, RunOutcome, RuntimeCommand, RuntimeEvent,
-    RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta,
-    ThreadHeader, ToolOperationResult, WaitCommand,
+    ResolveApprovalCommand, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RuntimeCommand,
+    RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput,
+    ThreadEntryDelta, ThreadHeader, ToolOperationResult, WaitCommand,
 };
 use crate::tool_batch::{FrozenApprovalSpec, PendingCollabAction, ToolBatch};
 use crate::types::{
@@ -51,6 +51,7 @@ mod deadlines;
 mod finalize;
 mod recover;
 mod results;
+mod run_facts;
 mod settle;
 mod slots;
 mod state;
@@ -65,7 +66,6 @@ pub enum StepMode {
     Normal,
     Finalize { reason: String },
 }
-pub use self::recover::RecoverCheckpoint;
 
 use self::state::{
     ActiveCompaction, ActiveRun, CollabActionProgress, QueuedUserInput, RunStepContext,
@@ -166,6 +166,12 @@ pub struct Runtime {
     compaction_accepted_prompts: BTreeSet<CommandId>,
     pending_results: VecDeque<OperationResult>,
     compaction_terminal_this_tick: BTreeMap<ThreadId, RunOutcome>,
+    /// Bounded facts for active, compaction-suspended, and last-settled Runs, pruned at the
+    /// end of every step so checkpoint size never grows with finished call history.
+    run_facts: BTreeMap<(ThreadId, RunId), RunFacts>,
+    /// Set once recovery starts from legacy/incomplete execution coverage so later v3 writes
+    /// never upgrade that coverage to `complete`.
+    coverage_legacy: bool,
     /// Set when durable state moved without leaving a trace in the step output (for example a
     /// concurrency slot grant), so `state_changed` never under-reports.
     unobserved_mutation: bool,
@@ -188,6 +194,8 @@ impl Runtime {
             compaction_accepted_prompts: BTreeSet::new(),
             pending_results: VecDeque::new(),
             compaction_terminal_this_tick: BTreeMap::new(),
+            run_facts: BTreeMap::new(),
+            coverage_legacy: false,
             unobserved_mutation: false,
         })
     }
@@ -503,6 +511,7 @@ impl Runtime {
             None => self.phase_advance_threads(logical_time, &mut output),
         }
         self.phase_compute_wakeup(&mut output);
+        self.finalize_run_facts(&mut output);
 
         output.state_changed = self.step_changed_durable_state(&output);
         #[cfg(debug_assertions)]
@@ -512,9 +521,15 @@ impl Runtime {
     }
 
     pub fn inspect_thread(&self, thread_id: &ThreadId) -> Option<ThreadView> {
-        self.threads
-            .get(thread_id)
-            .map(|t| t.to_view(self.runtime_incarnation))
+        let mut view = self
+            .threads
+            .get(thread_id)?
+            .to_view(self.runtime_incarnation);
+        let (last, active, suspended) = self.thread_run_facts(thread_id);
+        view.last_run_facts = last;
+        view.active_run_facts = active;
+        view.suspended_run_facts = suspended;
+        Some(view)
     }
 
     /// Read-only projection of all currently pending human approvals across all threads,
@@ -552,6 +567,8 @@ impl Runtime {
                     active_sub_runs += 1;
                 }
             }
+            let (last_run_facts, active_run_facts, suspended_run_facts) =
+                self.thread_run_facts(&thread.thread_id);
             summaries.push(ThreadSummary {
                 thread_id: thread.thread_id.clone(),
                 parent_thread_id: thread.parent_thread_id.clone(),
@@ -562,6 +579,9 @@ impl Runtime {
                 active_run_id: thread.active_run.as_ref().map(|r| r.run_id),
                 leaf_id: thread.leaf_id,
                 system_prompt_version: thread.system_prompt.as_ref().map(|s| s.version),
+                last_run_facts,
+                active_run_facts,
+                suspended_run_facts,
             });
         }
 
@@ -595,7 +615,8 @@ impl Runtime {
                 .collect(),
         }
     }
-    /// Writes the current checkpoint with complete execution coverage and retained execution
+
+    /// Writes the current checkpoint with its execution coverage and retained execution
     /// operation identities for completed items of active/suspended batches. v2 checkpoints
     /// remain readable through [`crate::checkpoint::decode_checkpoint_value`] and
     /// [`Runtime::recover`].
@@ -630,10 +651,21 @@ impl Runtime {
                 }
             }
         }
+        let run_facts = self.collect_checkpoint_run_facts();
+        let coverage = if self.coverage_legacy
+            || run_facts
+                .iter()
+                .any(|entry| entry.facts.coverage == CheckpointCoverage::LegacyPartial)
+        {
+            CheckpointCoverage::LegacyPartial
+        } else {
+            CheckpointCoverage::Complete
+        };
         CoreCheckpointV3 {
             body,
-            coverage: CheckpointCoverage::Complete,
+            coverage,
             execution_facts,
+            run_facts,
         }
     }
 
@@ -651,6 +683,7 @@ impl Runtime {
             || !output.new_entries.is_empty()
             || !output.operations.is_empty()
             || !output.call_facts.is_empty()
+            || !output.run_fact_updates.is_empty()
             || output
                 .events
                 .iter()
@@ -851,6 +884,7 @@ impl Runtime {
                         reason: Some(format!("prompt could not start: {error}")),
                         side_effect_status: SideEffectStatus::None,
                     },
+                    run_facts: None,
                 },
             ));
         }

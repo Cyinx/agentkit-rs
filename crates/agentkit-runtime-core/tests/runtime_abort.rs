@@ -79,7 +79,8 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
                     outcome: RunOutcome::Aborted {
                         reason,
                         side_effect_status: SideEffectStatus::None,
-                    }
+                    },
+                    ..
                 } if reason.as_deref() == Some("user pressed stop")
             )
     }));
@@ -211,7 +212,8 @@ fn cancelled_model_operation_result_settles_as_aborted_without_retry() {
                     outcome: RunOutcome::Aborted {
                         reason,
                         side_effect_status: SideEffectStatus::None,
-                    }
+                    },
+                    ..
                 } if reason.as_deref() == Some("cancelled during host shutdown")
             )
     }));

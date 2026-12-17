@@ -18,7 +18,7 @@ use crate::ids::{
     CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId,
     StepId, ThreadId, ToolCallId,
 };
-use crate::protocol::{ApprovalRejectionAction, PromptCommand, RunOutcome};
+use crate::protocol::{ApprovalRejectionAction, PromptCommand, RunFacts, RunOutcome};
 use crate::types::{ContentBlock, RunPhase, SystemPrompt, ThreadStatus, validate_thread_id};
 
 /// Explicit v2 checkpoint schema version; the production write path stays on v2 for
@@ -705,6 +705,25 @@ pub struct CheckpointExecutionFact {
     pub execution_id: OperationId,
 }
 
+/// Which live Run a bounded checkpoint summary belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunFactScope {
+    Active,
+    CompactionSuspended,
+    LastTerminal,
+}
+
+/// Bounded per-Run summary persisted in a v3 checkpoint. Never copies per-call history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CheckpointRunFacts {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub scope: RunFactScope,
+    pub facts: RunFacts,
+}
+
 /// v3 checkpoint: reuses the exact v2 checkpoint body ([`CoreCheckpoint`] fields flattened at
 /// the top level) and adds a coverage marker plus bounded optional execution facts. Existing
 /// hosts keep writing v2 through `Runtime::checkpoint`; this form is decoded/read explicitly.
@@ -716,6 +735,8 @@ pub struct CoreCheckpointV3 {
     pub coverage: CheckpointCoverage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_facts: Vec<CheckpointExecutionFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_facts: Vec<CheckpointRunFacts>,
 }
 
 impl CoreCheckpointV3 {
@@ -729,6 +750,7 @@ impl CoreCheckpointV3 {
             body: checkpoint,
             coverage: CheckpointCoverage::LegacyPartial,
             execution_facts: Vec::new(),
+            run_facts: Vec::new(),
         })
     }
 
@@ -809,6 +831,61 @@ impl CoreCheckpointV3 {
                 });
             }
         }
+        let mut seen_scopes: BTreeSet<(ThreadId, RunFactScope)> = BTreeSet::new();
+        let mut seen_runs: BTreeSet<(ThreadId, RunId)> = BTreeSet::new();
+        for entry in &self.run_facts {
+            validate_thread_id(&entry.thread_id)?;
+            let thread = self
+                .body
+                .threads
+                .iter()
+                .find(|t| t.thread_id == entry.thread_id)
+                .ok_or_else(|| CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "run facts reference unknown thread `{}`",
+                        entry.thread_id
+                    ),
+                })?;
+            let found = match entry.scope {
+                RunFactScope::Active => thread
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.run_id == entry.run_id),
+                RunFactScope::CompactionSuspended => thread
+                    .active_compaction
+                    .as_ref()
+                    .and_then(|compaction| compaction.suspended_run.as_ref())
+                    .is_some_and(|run| run.run_id == entry.run_id),
+                RunFactScope::LastTerminal => {
+                    thread.last_run_id == Some(entry.run_id)
+                        && thread.last_run_outcome.is_some()
+                }
+            };
+            if !found {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "run facts for thread `{}` run {} scope {:?} do not match a live or last-terminal run",
+                        entry.thread_id, entry.run_id, entry.scope
+                    ),
+                });
+            }
+            if !seen_scopes.insert((entry.thread_id.clone(), entry.scope)) {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "duplicate run facts scope {:?} for thread `{}`",
+                        entry.scope, entry.thread_id
+                    ),
+                });
+            }
+            if !seen_runs.insert((entry.thread_id.clone(), entry.run_id)) {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "duplicate run facts for thread `{}` run {}",
+                        entry.thread_id, entry.run_id
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -818,6 +895,7 @@ impl CoreCheckpointV3 {
             &self.body,
             self.coverage,
             &self.execution_facts,
+            &self.run_facts,
             SCHEMA_VERSION_V3,
         )
     }
@@ -838,6 +916,7 @@ impl CoreCheckpoint {
         build_readout(
             self,
             CheckpointCoverage::LegacyPartial,
+            &[],
             &[],
             self.schema_version,
         )
@@ -899,6 +978,7 @@ pub fn decode_checkpoint_value(value: Value) -> Result<DecodedCheckpoint, CoreEr
                 &converted.body,
                 converted.coverage,
                 &converted.execution_facts,
+                &converted.run_facts,
                 SCHEMA_VERSION_V2,
             );
             Ok(DecodedCheckpoint {
@@ -916,6 +996,7 @@ pub fn decode_checkpoint_value(value: Value) -> Result<DecodedCheckpoint, CoreEr
                 &checkpoint.body,
                 checkpoint.coverage,
                 &checkpoint.execution_facts,
+                &checkpoint.run_facts,
                 SCHEMA_VERSION_V3,
             );
             Ok(DecodedCheckpoint {
@@ -1059,12 +1140,15 @@ pub struct CheckpointReadout {
     pub missing_fields: Vec<CheckpointMissingField>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_items: Vec<CheckpointToolItemReadout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_facts: Vec<CheckpointRunFacts>,
 }
 
 fn build_readout(
     checkpoint: &CoreCheckpoint,
     coverage: CheckpointCoverage,
     execution_facts: &[CheckpointExecutionFact],
+    run_facts: &[CheckpointRunFacts],
     source_schema_version: u32,
 ) -> CheckpointReadout {
     let mut missing_fields = Vec::new();
@@ -1101,6 +1185,7 @@ fn build_readout(
         coverage,
         missing_fields,
         tool_items,
+        run_facts: run_facts.to_vec(),
     }
 }
 

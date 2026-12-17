@@ -624,7 +624,8 @@ fn recover_reports_every_synthesized_tool_result_in_new_entries() {
                     outcome: RunOutcome::Interrupted {
                         side_effect_status: SideEffectStatus::Unknown,
                         ..
-                    }
+                    },
+                    ..
                 }
             )
     }));
@@ -698,7 +699,8 @@ fn recover_clears_slot_queues_and_frees_the_pool() {
                 && matches!(
                     ev.payload,
                     RuntimeEventPayload::RunSettled {
-                        outcome: RunOutcome::Interrupted { .. }
+                        outcome: RunOutcome::Interrupted { .. },
+                        ..
                     }
                 )
         }));
@@ -823,7 +825,7 @@ fn recover_settles_the_run_suspended_by_an_interrupted_overflow_compaction() {
         .events
         .iter()
         .filter_map(|ev| match &ev.payload {
-            RuntimeEventPayload::RunSettled { outcome } => {
+            RuntimeEventPayload::RunSettled { outcome, .. } => {
                 Some((ev.command_id.clone(), ev.run_id, outcome.clone()))
             }
             _ => None,

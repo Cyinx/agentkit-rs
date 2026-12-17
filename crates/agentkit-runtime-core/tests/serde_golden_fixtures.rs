@@ -599,6 +599,9 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         active_wait: None,
         pending_child_notices: Vec::new(),
         last_run_outcome: None,
+        last_run_facts: None,
+        active_run_facts: None,
+        suspended_run_facts: None,
     };
     let graph = GraphView {
         session_id: SessionId::new("sess-1"),
@@ -614,6 +617,9 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             active_run_id: None,
             leaf_id: Some(EntryId(1)),
             system_prompt_version: Some(1),
+            last_run_facts: None,
+            active_run_facts: None,
+            suspended_run_facts: None,
         }],
         active_main_runs: 0,
         active_sub_runs: 0,
@@ -647,6 +653,7 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
         operations: Vec::new(),
         events: Vec::new(),
         call_facts: Vec::new(),
+        run_fact_updates: Vec::new(),
         next_wakeup: Some(LogicalTime::from_millis(500)),
     };
     let op_err = OperationError::timeout("timed out", SideEffectStatus::None);
@@ -1946,6 +1953,7 @@ fn golden_step_output_roundtrip_in_snake_case() {
             },
         ],
         call_facts: Vec::new(),
+        run_fact_updates: Vec::new(),
         next_wakeup: Some(LogicalTime::from_millis(60_000)),
     };
 
@@ -2029,6 +2037,9 @@ fn golden_read_views_roundtrip_in_snake_case() {
         active_wait: None,
         pending_child_notices: Vec::new(),
         last_run_outcome: None,
+        last_run_facts: None,
+        active_run_facts: None,
+        suspended_run_facts: None,
     };
     let compacted_parent = ThreadView {
         thread_id: root.clone(),
@@ -2069,6 +2080,9 @@ fn golden_read_views_roundtrip_in_snake_case() {
         last_run_outcome: Some(RunOutcome::Settled {
             final_entry_id: Some(EntryId(4)),
         }),
+        last_run_facts: None,
+        active_run_facts: None,
+        suspended_run_facts: None,
     };
     let graph = GraphView {
         session_id: SessionId::new("sess-rich-recover"),
@@ -2085,6 +2099,9 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 active_run_id: Some(RunId(5)),
                 leaf_id: Some(EntryId(7)),
                 system_prompt_version: Some(2),
+                last_run_facts: None,
+                active_run_facts: None,
+                suspended_run_facts: None,
             },
             ThreadSummary {
                 thread_id: child.clone(),
@@ -2096,6 +2113,9 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 active_run_id: Some(RunId(6)),
                 leaf_id: Some(EntryId(7)),
                 system_prompt_version: None,
+                last_run_facts: None,
+                active_run_facts: None,
+                suspended_run_facts: None,
             },
         ],
         active_main_runs: 0,

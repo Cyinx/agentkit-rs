@@ -171,7 +171,8 @@ fn thinking_reaches_the_transcript_verbatim_and_is_offered_to_the_next_model_cal
         RuntimeEventPayload::RunSettled {
             outcome: RunOutcome::Settled {
                 final_entry_id: Some(EntryId(2))
-            }
+            },
+            ..
         }
     )));
 

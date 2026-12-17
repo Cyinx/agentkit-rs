@@ -279,10 +279,10 @@ fn finalize_keeps_natural_completion_and_does_not_start_authorization_or_tools()
     );
 }
 
-fn find_op<'a>(
-    output: &'a agentkit_runtime_core::StepOutput,
+fn find_op(
+    output: &agentkit_runtime_core::StepOutput,
     pred: impl Fn(&Operation) -> bool,
-) -> &'a Operation {
+) -> &Operation {
     output
         .operations
         .iter()

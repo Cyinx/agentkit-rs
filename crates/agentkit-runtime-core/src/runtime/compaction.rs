@@ -370,6 +370,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
             Some((run.run_id, outcome.clone()))
@@ -392,6 +393,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
         }
@@ -456,6 +458,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
             Some((run.run_id, outcome.clone()))
@@ -476,6 +479,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
         }
@@ -531,6 +535,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
         }
@@ -543,6 +548,7 @@ impl Runtime {
                 now,
                 RuntimeEventPayload::RunSettled {
                     outcome: outcome.clone(),
+                    run_facts: None,
                 },
             ));
         }

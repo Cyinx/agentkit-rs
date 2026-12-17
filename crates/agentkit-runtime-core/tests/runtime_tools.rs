@@ -247,7 +247,8 @@ fn authorize_tool_allow_with_rewrite_passes_canonical_args_to_run_tool_and_settl
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -1311,7 +1312,8 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
                 RuntimeEventPayload::RunSettled {
                     outcome: RunOutcome::InputRequired {
                         final_entry_id: Some(_)
-                    }
+                    },
+                    ..
                 }
             )
     }));
@@ -1389,7 +1391,8 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -1672,7 +1675,8 @@ fn same_tick_tool_result_and_abort_preserves_known_result_and_honestly_classifie
                     outcome: RunOutcome::Aborted {
                         reason,
                         side_effect_status: SideEffectStatus::Unknown,
-                    }
+                    },
+                    ..
                 } if reason.as_deref() == Some("user cancelled mid-batch")
             )
     }));
@@ -1837,7 +1841,8 @@ fn same_tick_tool_result_and_abort_preserves_known_result_and_honestly_classifie
                     outcome: RunOutcome::Aborted {
                         side_effect_status: SideEffectStatus::None,
                         ..
-                    }
+                    },
+                    ..
                 }
             )
     }));
@@ -1939,7 +1944,8 @@ fn run_timeout_mid_tool_batch_cancels_active_ops_and_commits_honest_paired_resul
         matches!(
             &ev.payload,
             RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Failed { error }
+                outcome: RunOutcome::Failed { error },
+                ..
             } if error.code == "timeout" && error.side_effect_status == SideEffectStatus::Unknown
         )
     }));

@@ -40,8 +40,8 @@ pub mod types;
 
 pub use checkpoint::{
     ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CheckpointCoverage,
-    CoreCheckpoint, CoreCheckpointV3, RecoveryPolicy, RunTimeoutCheckpoint, SCHEMA_VERSION,
-    ThreadCheckpoint,
+    CheckpointRunFacts, CoreCheckpoint, CoreCheckpointV3, RecoveryPolicy, RunFactScope,
+    RunTimeoutCheckpoint, SCHEMA_VERSION, ThreadCheckpoint,
 };
 pub use collab::{
     ChildNotice, CloseAgentArgs, DEFAULT_MAX_CHILDREN_PER_PARENT, DEFAULT_MAX_DEPTH,
@@ -73,12 +73,12 @@ pub use protocol::{
     CompactContextOperation, CompactionOperationResult, FollowUpCommand, IgnoredResultReason,
     ModelOperationResult, Operation, OperationKind, OperationResult, OperationResultPayload,
     PromptCommand, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand,
-    RunModelOperation, RunOutcome, RunToolOperation, RuntimeCommand, RuntimeEvent,
-    RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta,
-    ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolEvidence,
-    ToolOperationResult, WaitCommand,
+    RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RunToolOperation, RuntimeCommand,
+    RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput,
+    ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome,
+    ToolEvidence, ToolOperationResult, WaitCommand,
 };
-pub use runtime::{RecoverCheckpoint, Runtime, StepMode};
+pub use runtime::{Runtime, StepMode};
 pub use types::{
     AttachThreadSpec, BlobRef, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS,
     DurabilityClass, GraphView, MessageRole, ModelResponse, ModelRetryPolicy, PendingApprovalView,

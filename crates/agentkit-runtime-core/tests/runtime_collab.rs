@@ -2387,7 +2387,8 @@ fn abort_during_waiting_agents_releases_waiter_without_dangling_ref_or_aborting_
                 outcome: RunOutcome::Aborted {
                     side_effect_status: SideEffectStatus::None,
                     ..
-                }
+                },
+                ..
             }
         )));
 

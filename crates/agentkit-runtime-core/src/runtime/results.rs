@@ -324,29 +324,24 @@ impl Runtime {
                 if finalize.is_some() && can_plan_overflow {
                     return;
                 }
-                let can_overflow_compact = finalize.is_none() && can_plan_overflow;
-
-                if can_overflow_compact {
-                    if let Some(mut suspended_run) = thread.active_run.take() {
-                        suspended_run.holds_slot = false;
-                        suspended_run.run_timeout.pause(now);
-                        suspended_run.needs_model_dispatch = false;
-                        let mut suspended = Some(suspended_run);
-                        if self.start_compaction(
-                            thread_id.clone(),
-                            CompactionReason::Overflow,
-                            None,
-                            &mut suspended,
-                            now,
-                            output,
-                        ) {
-                            return;
-                        }
-                        // Nothing was emitted; put the run back and fall through to the
-                        // normal failure handling below.
-                        if let Some(thread) = self.threads.get_mut(&thread_id) {
-                            thread.active_run = suspended;
-                        }
+                if can_plan_overflow && let Some(mut suspended_run) = thread.active_run.take() {
+                    suspended_run.holds_slot = false;
+                    suspended_run.run_timeout.pause(now);
+                    suspended_run.needs_model_dispatch = false;
+                    let mut suspended = Some(suspended_run);
+                    if self.start_compaction(
+                        thread_id.clone(),
+                        CompactionReason::Overflow,
+                        None,
+                        &mut suspended,
+                        now,
+                        output,
+                    ) {
+                        return;
+                    }
+                    // Nothing was emitted; put the run back for normal failure handling.
+                    if let Some(thread) = self.threads.get_mut(&thread_id) {
+                        thread.active_run = suspended;
                     }
                 }
 

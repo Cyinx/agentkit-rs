@@ -1188,7 +1188,7 @@ fn old_and_new_protocol_shapes_decode_with_optional_evidence_and_call_facts() {
     .unwrap();
     assert!(old_step.call_facts.is_empty());
     assert_eq!(
-        serde_json::to_value(&StepOutput::default()).unwrap(),
+        serde_json::to_value(StepOutput::default()).unwrap(),
         json!({
             "state_changed": false,
             "command_outcomes": [],

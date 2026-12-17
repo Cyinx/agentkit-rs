@@ -285,6 +285,9 @@ impl ThreadState {
             active_wait: self.active_wait.as_ref().map(ActiveWait::to_view),
             pending_child_notices: self.pending_child_notices.iter().cloned().collect(),
             last_run_outcome: self.last_run_outcome.clone(),
+            last_run_facts: None,
+            active_run_facts: None,
+            suspended_run_facts: None,
         }
     }
 

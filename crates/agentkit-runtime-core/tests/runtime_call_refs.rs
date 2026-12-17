@@ -592,13 +592,6 @@ fn recovery_keeps_call_ref_and_switches_op_ref_to_the_new_generation() {
     );
 
     // Approve and execute under the recovered generation.
-    let decision_meta = match &new_approval {
-        agentkit_runtime_core::RequestApprovalOperation {
-            args_hash,
-            policy_version,
-            ..
-        } => (args_hash.clone(), policy_version.clone()),
-    };
     recovered
         .ingest_command(RuntimeCommand::ResolveApproval(ResolveApprovalCommand {
             command_id: CommandId::new("resolve-2"),
@@ -606,8 +599,8 @@ fn recovery_keeps_call_ref_and_switches_op_ref_to_the_new_generation() {
             runtime_incarnation: new_approval.runtime_incarnation,
             operation_id: new_approval.operation_id,
             call_id: new_approval.call_id.clone(),
-            args_hash: decision_meta.0,
-            policy_version: decision_meta.1,
+            args_hash: new_approval.args_hash.clone(),
+            policy_version: new_approval.policy_version.clone(),
             decision: agentkit_runtime_core::ApprovalDecision::Approve,
             reason: None,
         }))

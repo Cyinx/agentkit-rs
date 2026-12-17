@@ -272,6 +272,7 @@ impl Runtime {
                     reason: Some(reason.to_string()),
                     side_effect_status: SideEffectStatus::None,
                 },
+                run_facts: None,
             },
         ));
     }
@@ -317,6 +318,7 @@ impl Runtime {
                         now,
                         RuntimeEventPayload::RunSettled {
                             outcome: terminal_outcome,
+                            run_facts: None,
                         },
                     ));
                     return Ok(());

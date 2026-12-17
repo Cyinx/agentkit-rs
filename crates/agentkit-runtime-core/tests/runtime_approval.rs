@@ -319,7 +319,8 @@ fn require_approval_freezes_binding_fields_enters_waiting_approval_and_resolves_
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Settled { .. }
+                    outcome: RunOutcome::Settled { .. },
+                    ..
                 }
             )
     }));
@@ -976,7 +977,8 @@ fn waiting_approval_pauses_run_timeout_releases_main_slot_and_queues_fifo_in_awa
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Failed { .. }
+                    outcome: RunOutcome::Failed { .. },
+                    ..
                 }
             )
     }));
@@ -1966,7 +1968,8 @@ fn explicit_abort_run_policy_aborts_run_on_denial_or_expiration_with_paired_resu
                     outcome: RunOutcome::Aborted {
                         side_effect_status: SideEffectStatus::None,
                         ..
-                    }
+                    },
+                    ..
                 }
             )
         }));
@@ -2065,7 +2068,8 @@ fn abort_during_waiting_approval_and_awaiting_slot_exits_immediately_and_rejects
                 outcome: RunOutcome::Aborted {
                     reason: Some(r),
                     side_effect_status: SideEffectStatus::None,
-                }
+                },
+                ..
             } if r == "user cancelled approval"
         )
     }));
@@ -2260,7 +2264,8 @@ fn same_tick_abort_beats_resolve_approval_and_aborting_awaiting_slot_unblocks_ne
                     outcome: RunOutcome::Aborted {
                         side_effect_status: SideEffectStatus::None,
                         ..
-                    }
+                    },
+                    ..
                 }
             )
     }));

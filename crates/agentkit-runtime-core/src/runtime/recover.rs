@@ -4,48 +4,15 @@
 
 use super::*;
 use crate::checkpoint::{
-    ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CheckpointExecutionFact,
-    CoreCheckpoint, CoreCheckpointV3, RecoveryPolicy, SCHEMA_VERSION, WaitSourceCheckpoint,
+    ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint, CheckpointCoverage,
+    CheckpointExecutionFact, CoreCheckpoint, CoreCheckpointV3, RecoveryPolicy,
+    WaitSourceCheckpoint,
 };
 use crate::identity::CallScope;
 use crate::tool_batch::{BatchExecContext, QuiescentApprovalRecovery};
 
 /// Why unfinished work is settled the way it is during recovery.
 const RECOVER_INTERRUPTED: &str = "interrupted during runtime recovery";
-
-/// Checkpoint forms accepted by [`Runtime::recover`]: the existing v2 `CoreCheckpoint` and
-/// the explicit v3 form decoded by [`crate::checkpoint::decode_checkpoint_str`].
-pub trait RecoverCheckpoint {
-    /// Validates the checkpoint and returns its shared body plus retained execution
-    /// facts (empty for legacy v2 form).
-    fn into_recovery_parts(
-        self,
-    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError>;
-}
-
-impl RecoverCheckpoint for CoreCheckpoint {
-    fn into_recovery_parts(
-        self,
-    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError> {
-        self.validate()?;
-        Ok((self, Vec::new()))
-    }
-}
-
-impl RecoverCheckpoint for CoreCheckpointV3 {
-    fn into_recovery_parts(
-        self,
-    ) -> Result<(CoreCheckpoint, Vec<CheckpointExecutionFact>), CoreError> {
-        self.validate()?;
-        let CoreCheckpointV3 {
-            mut body,
-            execution_facts,
-            ..
-        } = self;
-        body.schema_version = SCHEMA_VERSION;
-        Ok((body, execution_facts))
-    }
-}
 
 /// One `Thread`'s checkpoint slice, held back until the recovery pass reaches that thread.
 struct RecoverPayload {
@@ -75,22 +42,15 @@ impl Runtime {
     ///
     /// The returned `state_changed` is always `true`: the incarnation bump alone is a durable
     /// change the caller has to commit.
-    pub fn recover<C: RecoverCheckpoint>(
+    pub fn recover(
         config: RuntimeConfig,
-        checkpoint: C,
+        checkpoint: CoreCheckpoint,
         active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
         logical_time: LogicalTime,
         policy: RecoveryPolicy,
     ) -> Result<(Self, StepOutput), CoreError> {
-        let (checkpoint, execution_facts) = checkpoint.into_recovery_parts()?;
-        Self::recover_internal(
-            config,
-            checkpoint,
-            &execution_facts,
-            active_entries,
-            logical_time,
-            policy,
-        )
+        let checkpoint = CoreCheckpointV3::from_v2(checkpoint)?;
+        Self::recover_validated(config, checkpoint, active_entries, logical_time, policy)
     }
 
     /// Recovers from an explicitly decoded v3 checkpoint, restoring retained execution
@@ -103,19 +63,24 @@ impl Runtime {
         logical_time: LogicalTime,
         policy: RecoveryPolicy,
     ) -> Result<(Self, StepOutput), CoreError> {
-        Self::recover(config, checkpoint, active_entries, logical_time, policy)
+        checkpoint.validate()?;
+        Self::recover_validated(config, checkpoint, active_entries, logical_time, policy)
     }
 
-    fn recover_internal(
+    fn recover_validated(
         config: RuntimeConfig,
-        checkpoint: CoreCheckpoint,
-        execution_facts: &[CheckpointExecutionFact],
+        checkpoint: CoreCheckpointV3,
         active_entries: BTreeMap<ThreadId, Vec<TranscriptEntry>>,
         logical_time: LogicalTime,
         policy: RecoveryPolicy,
     ) -> Result<(Self, StepOutput), CoreError> {
         validate_config(&config)?;
-        checkpoint.validate()?;
+        let CoreCheckpointV3 {
+            body: checkpoint,
+            execution_facts,
+            run_facts,
+            coverage: source_coverage,
+        } = checkpoint;
         if checkpoint.session_id != config.session_id {
             return Err(CoreError::CorruptedCheckpoint {
                 message: format!(
@@ -147,6 +112,11 @@ impl Runtime {
         let mut active_entries = active_entries;
         let mut threads = BTreeMap::new();
         let mut payloads = BTreeMap::new();
+        let seeded_run_facts = Self::seed_recovered_run_facts(&thread_checkpoints, &run_facts);
+        let coverage_legacy = source_coverage == CheckpointCoverage::LegacyPartial
+            || seeded_run_facts
+                .values()
+                .any(|facts| facts.coverage == CheckpointCoverage::LegacyPartial);
         for t in thread_checkpoints {
             let entries = active_entries.remove(&t.thread_id).unwrap_or_default();
             let mut state = ThreadState::new(
@@ -193,6 +163,8 @@ impl Runtime {
             compaction_accepted_prompts: BTreeSet::new(),
             pending_results: VecDeque::new(),
             compaction_terminal_this_tick: BTreeMap::new(),
+            run_facts: seeded_run_facts,
+            coverage_legacy,
             unobserved_mutation: false,
         };
 
@@ -222,17 +194,18 @@ impl Runtime {
                 payload,
                 logical_time,
                 policy,
-                execution_facts,
+                &execution_facts,
                 &mut output,
             );
         }
 
         // Pass B: waiters, now that every descendant status is final.
         for (tid, payload) in deferred_waiters {
-            runtime.recover_thread_wait(&tid, payload, logical_time, execution_facts, &mut output);
+            runtime.recover_thread_wait(&tid, payload, logical_time, &execution_facts, &mut output);
         }
 
         runtime.phase_compute_wakeup(&mut output);
+        runtime.finalize_run_facts(&mut output);
         output.state_changed = true;
         Ok((runtime, output))
     }
@@ -665,7 +638,10 @@ impl Runtime {
             run_id,
             step_id,
             now,
-            RuntimeEventPayload::RunSettled { outcome },
+            RuntimeEventPayload::RunSettled {
+                outcome,
+                run_facts: None,
+            },
         ));
     }
 }

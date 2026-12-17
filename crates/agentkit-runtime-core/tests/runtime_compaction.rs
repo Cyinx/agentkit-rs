@@ -874,7 +874,8 @@ fn live_branch_drift_during_compacting_and_empty_summary_fail_closed_without_pol
     assert!(s_done.events.iter().any(|e| matches!(
         &e.payload,
         RuntimeEventPayload::RunSettled {
-            outcome: RunOutcome::Failed { error }
+            outcome: RunOutcome::Failed { error },
+            ..
         } if e.command_id.as_ref() == Some(&CommandId::new("p-during-drift"))
             && error.kind == OperationErrorKind::CompactionFailed
     )));
@@ -1357,7 +1358,8 @@ fn threshold_and_overflow_auto_compaction_release_slot_recover_once_and_prevent_
         assert!(s_fail2.events.iter().any(|e| matches!(
             &e.payload,
             RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Failed { error }
+                outcome: RunOutcome::Failed { error },
+                ..
             } if error.kind == OperationErrorKind::Model {
                 failure_kind: ModelFailureKind::ContextOverflow
             }
@@ -1607,7 +1609,7 @@ fn compaction_failure_timeout_and_abort_closure_retains_child_notices_and_settle
             // explicit terminal outcome (`Failed(CompactionFailed)` or `Aborted`).
             let settled_for_cmd = |cmd: &CommandId| -> Option<RunOutcome> {
                 s_term.events.iter().find_map(|e| match &e.payload {
-                    RuntimeEventPayload::RunSettled { outcome }
+                    RuntimeEventPayload::RunSettled { outcome, .. }
                         if e.command_id.as_ref() == Some(cmd) =>
                     {
                         Some(outcome.clone())
@@ -1790,7 +1792,8 @@ fn same_tick_prompt_collision_with_compaction_termination_and_close_thread_durin
         assert!(s_col.events.iter().any(|e| matches!(
             &e.payload,
             RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Failed { error }
+                outcome: RunOutcome::Failed { error },
+                ..
             } if e.command_id.as_ref() == Some(&CommandId::new("same-tick-prompt"))
                 && error.kind == OperationErrorKind::CompactionFailed
         )));
@@ -1853,7 +1856,8 @@ fn same_tick_prompt_collision_with_compaction_termination_and_close_thread_durin
                 outcome: RunOutcome::Aborted {
                     side_effect_status: SideEffectStatus::None,
                     ..
-                }
+                },
+                ..
             } if e.command_id.as_ref() == Some(&CommandId::new("queued-before-close"))
         )));
     }

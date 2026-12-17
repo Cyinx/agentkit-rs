@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::checkpoint::CheckpointCoverage;
 use crate::collab::{SpawnMode, WaitMode, WaitResult};
 use crate::compaction::{CompactionReason, CompactionSummary};
 use crate::error::{CoreError, ModelFailureKind, OperationError, SideEffectStatus};
@@ -758,6 +759,120 @@ pub struct CallFact {
     pub uncertainty_reason: Option<String>,
 }
 
+/// Bounded, fixed-width per-Run summary of first-settled tool-call facts.
+///
+/// `terminated` counts every finalized tool call; `verified` counts calls with at least one
+/// trusted verified object reference; `unknown` counts calls whose remaining effect is
+/// unknown; `not_executed` counts calls proven not to have started. Verified and unknown may
+/// overlap for one call. Counters saturate at `u32::MAX` and set `overflowed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RunFacts {
+    #[serde(default)]
+    pub terminated: u32,
+    #[serde(default)]
+    pub verified: u32,
+    #[serde(default)]
+    pub unknown: u32,
+    #[serde(default)]
+    pub not_executed: u32,
+    #[serde(default)]
+    pub overflowed: bool,
+    #[serde(default = "default_run_facts_coverage")]
+    pub coverage: CheckpointCoverage,
+}
+
+fn default_run_facts_coverage() -> CheckpointCoverage {
+    CheckpointCoverage::Complete
+}
+
+impl Default for RunFacts {
+    fn default() -> Self {
+        Self::complete()
+    }
+}
+
+fn saturating_add_counter(counter: &mut u32, overflowed: &mut bool, amount: u32) {
+    if amount == 0 {
+        return;
+    }
+    match counter.checked_add(amount) {
+        Some(next) => *counter = next,
+        None => {
+            *counter = u32::MAX;
+            *overflowed = true;
+        }
+    }
+}
+
+impl RunFacts {
+    /// Empty facts with complete coverage for a newly started Run.
+    pub const fn complete() -> Self {
+        Self {
+            terminated: 0,
+            verified: 0,
+            unknown: 0,
+            not_executed: 0,
+            overflowed: false,
+            coverage: CheckpointCoverage::Complete,
+        }
+    }
+
+    /// Empty facts that explicitly state no complete history summary exists (v2 legacy data).
+    pub const fn legacy_partial() -> Self {
+        Self {
+            terminated: 0,
+            verified: 0,
+            unknown: 0,
+            not_executed: 0,
+            overflowed: false,
+            coverage: CheckpointCoverage::LegacyPartial,
+        }
+    }
+
+    /// Counts one first-settlement call fact. Calling it for the same call more than once would
+    /// double count, so callers must rely on the batch's first-settlement guarantee.
+    pub fn record_call_fact(&mut self, fact: &CallFact) {
+        saturating_add_counter(&mut self.terminated, &mut self.overflowed, 1);
+        if !fact.verified_refs.is_empty() {
+            saturating_add_counter(&mut self.verified, &mut self.overflowed, 1);
+        }
+        if fact.remaining_effect == RemainingEffect::Unknown {
+            saturating_add_counter(&mut self.unknown, &mut self.overflowed, 1);
+        }
+        if fact.disposition == CallDisposition::NotStarted {
+            saturating_add_counter(&mut self.not_executed, &mut self.overflowed, 1);
+        }
+    }
+
+    /// Merges another bounded summary using saturating counters and legacy-preserving coverage.
+    pub fn merge(&mut self, other: &RunFacts) {
+        saturating_add_counter(&mut self.terminated, &mut self.overflowed, other.terminated);
+        saturating_add_counter(&mut self.verified, &mut self.overflowed, other.verified);
+        saturating_add_counter(&mut self.unknown, &mut self.overflowed, other.unknown);
+        saturating_add_counter(
+            &mut self.not_executed,
+            &mut self.overflowed,
+            other.not_executed,
+        );
+        self.overflowed |= other.overflowed;
+        if other.coverage == CheckpointCoverage::LegacyPartial {
+            self.coverage = CheckpointCoverage::LegacyPartial;
+        }
+    }
+}
+
+/// Cumulative RunFacts snapshot for one Run touched during a step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RunFactUpdate {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    /// `true` when this step emitted the Run's terminal `RunSettled`.
+    pub terminal: bool,
+    pub facts: RunFacts,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolOperationResult {
@@ -1242,6 +1357,8 @@ pub enum RuntimeEventPayload {
     },
     RunSettled {
         outcome: RunOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_facts: Option<RunFacts>,
     },
     ThreadClosed,
     ThreadSpawned {
@@ -1418,6 +1535,9 @@ pub struct StepOutput {
     /// their `ToolCallCompleted` events. Empty for legacy outputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_facts: Vec<CallFact>,
+    /// Cumulative bounded Run summaries for every Run touched during this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_fact_updates: Vec<RunFactUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_wakeup: Option<LogicalTime>,
 }
