@@ -2,26 +2,27 @@ use std::collections::BTreeMap;
 
 use agentkit_runtime_core::checkpoint::{
     ActiveCompactionCheckpoint, ActiveRunCheckpoint, ActiveWaitCheckpoint,
-    BatchExecutionModeCheckpoint, FrozenApprovalCheckpoint, QueuedUserInputCheckpoint,
-    ToolBatchCheckpoint, ToolCallItemCheckpoint, ToolCallItemStateCheckpoint, WaitSourceCheckpoint,
+    BatchExecutionModeCheckpoint, CheckpointCoverage, FrozenApprovalCheckpoint,
+    QueuedUserInputCheckpoint, ToolBatchCheckpoint, ToolCallItemCheckpoint,
+    ToolCallItemStateCheckpoint, WaitSourceCheckpoint,
 };
 use agentkit_runtime_core::{
     AbortCommand, ApprovalRejectionAction, ApprovalResolutionOutcome, AttachThreadSpec,
-    AuthorizeToolOperationResult, BlobRef, CancelOperation, CanonicalMessage, ChildNotice,
-    CloseAgentArgs, CommandAck, CommandId, CommandOutcome, CompactionOperationResult,
+    AuthorizeToolOperationResult, BlobRef, CallDisposition, CancelOperation, CanonicalMessage,
+    ChildNotice, CloseAgentArgs, CommandAck, CommandId, CommandOutcome, CompactionOperationResult,
     CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreCheckpoint, CoreError,
     DurabilityClass, EntryId, GraphView, IdCounters, IgnoredResultReason, LogicalTime, MessageRole,
     ModelFailureKind, ModelOperationResult, ModelResponse, ModelRetryPolicy, Operation,
     OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
-    PendingApprovalView, PromptCommand, RecoveryPolicy, RequestApprovalOperation,
-    ResolveApprovalCommand, RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand,
-    RuntimeConfig, RuntimeEvent, RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION,
-    SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt,
-    ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary,
-    ThreadView, TokenUsage, ToolAuthorizationDecision, ToolAuthorizationMode,
-    ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry,
-    TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult,
-    WaitTargetSnapshot, WaitView, jcs_canonicalize,
+    OperationResultPayload, PendingApprovalView, PromptCommand, RecoveryPolicy, RemainingEffect,
+    RequestApprovalOperation, ResolveApprovalCommand, RunFacts, RunId, RunOutcome, RunPhase,
+    RunTimeoutCheckpoint, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeEventPayload,
+    RuntimeIncarnation, SCHEMA_VERSION, SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode,
+    StepId, StepOutput, SystemPrompt, ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId,
+    ThreadStatus, ThreadSummary, ThreadView, TokenUsage, ToolAuthorizationDecision,
+    ToolAuthorizationMode, ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind,
+    ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus,
+    WaitResult, WaitTargetSnapshot, WaitView, jcs_canonicalize,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ const OPERATIONS_GOLDEN: &str = include_str!("fixtures/operations.json");
 const OPERATION_RESULTS_GOLDEN: &str = include_str!("fixtures/operation_results.json");
 const MESSAGES_AND_TOOLS_GOLDEN: &str = include_str!("fixtures/messages_and_tools.json");
 const EVENTS_AND_ERRORS_GOLDEN: &str = include_str!("fixtures/events_and_errors.json");
+const EXECUTION_WIRE_GOLDEN: &str = include_str!("fixtures/execution_wire.json");
 
 fn is_snake_case_identifier(s: &str) -> bool {
     !s.is_empty()
@@ -2144,4 +2146,215 @@ fn golden_read_views_roundtrip_in_snake_case() {
         reparsed["graph"]["threads"][1]["forked_from"],
         json!(["root", 5])
     );
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ExecutionWireFixture {
+    step_output: StepOutput,
+    operation_results: Vec<OperationResult>,
+}
+
+#[test]
+fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts() {
+    let expected_json: Value =
+        serde_json::from_str(EXECUTION_WIRE_GOLDEN).expect("valid execution wire fixture");
+    let fixture: ExecutionWireFixture =
+        serde_json::from_str(EXECUTION_WIRE_GOLDEN).expect("deserialize execution wire fixture");
+
+    let step = &fixture.step_output;
+    assert!(step.state_changed);
+    assert_eq!(step.call_facts.len(), 2);
+    let fact0 = step
+        .call_facts
+        .iter()
+        .find(|fact| fact.call.call_index == "0")
+        .expect("fact 0");
+    assert_eq!(fact0.call.session_id, "sess-exec-golden");
+    assert_eq!(fact0.call.run_id, "7");
+    assert_eq!(
+        fact0.execution.as_ref().map(|op| op.operation_id.as_str()),
+        Some("42")
+    );
+    assert_eq!(fact0.disposition, CallDisposition::ReturnedError);
+    assert_eq!(fact0.source.as_deref(), Some("agentkit-tools"));
+    assert_eq!(fact0.verified_refs.len(), 1);
+    assert!(fact0.verified_refs[0].starts_with("workspace:/workspace/report.txt@sha256:"));
+    assert_eq!(fact0.remaining_effect, RemainingEffect::Unknown);
+    assert_eq!(
+        fact0.unknown_scope.as_deref(),
+        Some("filesystem writes from bash in /workspace")
+    );
+    assert_eq!(
+        fact0.uncertainty_reason.as_deref(),
+        Some("the bash command timed out before its effects were confirmed")
+    );
+    let fact1 = step
+        .call_facts
+        .iter()
+        .find(|fact| fact.call.call_index == "1")
+        .expect("fact 1");
+    assert_eq!(fact1.disposition, CallDisposition::ReturnedOk);
+    assert_eq!(
+        fact1.execution.as_ref().map(|op| op.operation_id.as_str()),
+        Some("43")
+    );
+    assert_eq!(fact1.verified_refs.len(), 1);
+    assert_eq!(fact1.remaining_effect, RemainingEffect::None);
+    assert_eq!(fact1.unknown_scope, None);
+    assert_eq!(fact1.uncertainty_reason, None);
+
+    assert_eq!(step.run_fact_updates.len(), 1);
+    let update = &step.run_fact_updates[0];
+    assert_eq!(update.thread_id, ThreadId::new("root"));
+    assert_eq!(update.run_id, RunId(7));
+    assert!(update.terminal);
+    let expected_facts = RunFacts {
+        terminated: 2,
+        verified: 2,
+        unknown: 1,
+        not_executed: 0,
+        overflowed: false,
+        coverage: CheckpointCoverage::Complete,
+    };
+    assert_eq!(update.facts, expected_facts);
+
+    // Tool events carry both CallRef and OpRef, and RunSettled carries the bounded RunFacts.
+    let mut refs = Vec::new();
+    let mut settled_facts = None;
+    for event in &step.events {
+        match &event.payload {
+            RuntimeEventPayload::ToolAuthorizationResolved {
+                call_ref, op_ref, ..
+            } => {
+                assert!(call_ref.is_some());
+                assert!(op_ref.is_some());
+            }
+            RuntimeEventPayload::ToolCallCompleted {
+                call_ref, op_ref, ..
+            } => refs.push((call_ref.clone(), op_ref.clone())),
+            RuntimeEventPayload::RunSettled {
+                run_facts,
+                outcome: RunOutcome::Failed { error },
+            } => {
+                assert_eq!(error.code, "tool_timeout");
+                assert_eq!(error.side_effect_status, SideEffectStatus::Unknown);
+                settled_facts = *run_facts;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(refs.len(), 2);
+    assert_eq!(
+        refs[0]
+            .0
+            .as_ref()
+            .map(|call_ref| call_ref.call_index.as_str()),
+        Some("0")
+    );
+    assert_eq!(
+        refs[0]
+            .1
+            .as_ref()
+            .map(|op_ref| op_ref.operation_id.as_str()),
+        Some("42")
+    );
+    assert_eq!(
+        refs[1]
+            .0
+            .as_ref()
+            .map(|call_ref| call_ref.call_index.as_str()),
+        Some("1")
+    );
+    assert_eq!(
+        refs[1]
+            .1
+            .as_ref()
+            .map(|op_ref| op_ref.operation_id.as_str()),
+        Some("43")
+    );
+    assert_eq!(settled_facts, Some(expected_facts));
+
+    // Tool receipts carry pure-data evidence on both error and success outcomes.
+    assert_eq!(fixture.operation_results.len(), 2);
+    let evidence = |index: usize| {
+        let OperationResultPayload::RunTool(result) = &fixture.operation_results[index].payload
+        else {
+            panic!("expected RunTool payload at index {index}");
+        };
+        result.evidence.as_ref().expect("evidence present")
+    };
+    let evidence0 = evidence(0);
+    assert_eq!(evidence0.source.as_deref(), Some("agentkit-tools"));
+    assert_eq!(evidence0.verified_refs.len(), 1);
+    assert_eq!(evidence0.remaining_effect, RemainingEffect::Unknown);
+    assert_eq!(
+        evidence0.unknown_scope.as_deref(),
+        Some("filesystem writes from bash in /workspace")
+    );
+    assert_eq!(
+        evidence0.uncertainty_reason.as_deref(),
+        Some("the bash command timed out before its effects were confirmed")
+    );
+    let evidence1 = evidence(1);
+    assert_eq!(evidence1.source.as_deref(), Some("agentkit-tools"));
+    assert_eq!(evidence1.verified_refs.len(), 1);
+    assert_eq!(evidence1.remaining_effect, RemainingEffect::None);
+    assert_eq!(evidence1.unknown_scope, None);
+    assert_eq!(evidence1.uncertainty_reason, None);
+
+    let reserialized = serde_json::to_value(&fixture).expect("reserialize execution wire");
+    assert_eq!(reserialized, expected_json);
+    assert_schema_keys_snake_case(&reserialized, "execution_wire");
+    let raw_results = serde_json::to_string(&fixture.operation_results).unwrap();
+    assert!(
+        !raw_results.contains("\"Ok\"") && !raw_results.contains("\"Err\""),
+        "OperationResult must serialize Result in snake_case, got: {raw_results}"
+    );
+
+    // Old shape samples stay readable: omitted evidence, refs, and run_facts are all optional.
+    let legacy_result: OperationResult = serde_json::from_value(json!({
+        "runtime_incarnation": 1,
+        "operation_id": 1,
+        "operation_kind": "run_tool",
+        "thread_id": "root",
+        "run_id": 1,
+        "step_id": 1,
+        "call_id": "legacy-call",
+        "payload": {
+            "result_kind": "run_tool",
+            "outcome": {"ok": {"stdout": "legacy"}}
+        }
+    }))
+    .expect("legacy tool result without evidence decodes");
+    let OperationResultPayload::RunTool(legacy_tool) = &legacy_result.payload else {
+        panic!("expected legacy RunTool payload");
+    };
+    assert_eq!(legacy_tool.evidence, None);
+
+    let legacy_completed: RuntimeEventPayload = serde_json::from_value(json!({
+        "event_type": "tool_call_completed",
+        "call_index": 0,
+        "call_id": "legacy-call",
+        "tool_name": "read_file",
+        "is_error": false,
+        "side_effect_status": "none"
+    }))
+    .expect("legacy completion without refs decodes");
+    let RuntimeEventPayload::ToolCallCompleted {
+        call_ref, op_ref, ..
+    } = legacy_completed
+    else {
+        panic!("expected legacy ToolCallCompleted");
+    };
+    assert_eq!((call_ref, op_ref), (None, None));
+
+    let legacy_settled: RuntimeEventPayload = serde_json::from_value(json!({
+        "event_type": "run_settled",
+        "outcome": {"status": "input_required", "final_entry_id": 3}
+    }))
+    .expect("legacy RunSettled without run_facts decodes");
+    let RuntimeEventPayload::RunSettled { run_facts, .. } = legacy_settled else {
+        panic!("expected legacy RunSettled");
+    };
+    assert_eq!(run_facts, None);
 }

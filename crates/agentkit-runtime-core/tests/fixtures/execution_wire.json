@@ -1,0 +1,249 @@
+{
+  "step_output": {
+    "state_changed": true,
+    "command_outcomes": [],
+    "new_threads": [],
+    "new_entries": [],
+    "operations": [],
+    "events": [
+      {
+        "runtime_incarnation": 3,
+        "logical_time": 1100,
+        "durability": "durable",
+        "thread_id": "root",
+        "command_id": "cmd-tool",
+        "run_id": 7,
+        "step_id": 11,
+        "payload": {
+          "event_type": "tool_authorization_resolved",
+          "call_index": 0,
+          "call_id": "call-1",
+          "tool_name": "bash",
+          "decision": "allowed",
+          "args_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "call_ref": {
+            "session_id": "sess-exec-golden",
+            "thread_id": "root",
+            "run_id": "7",
+            "step_id": "11",
+            "call_index": "0"
+          },
+          "op_ref": {
+            "session_id": "sess-exec-golden",
+            "runtime_incarnation": "3",
+            "operation_id": "40"
+          }
+        }
+      },
+      {
+        "runtime_incarnation": 3,
+        "logical_time": 1200,
+        "durability": "durable",
+        "thread_id": "root",
+        "command_id": "cmd-tool",
+        "run_id": 7,
+        "step_id": 11,
+        "payload": {
+          "event_type": "tool_call_completed",
+          "call_index": 0,
+          "call_id": "call-1",
+          "tool_name": "bash",
+          "is_error": true,
+          "side_effect_status": "unknown",
+          "error_code": "tool_timeout",
+          "call_ref": {
+            "session_id": "sess-exec-golden",
+            "thread_id": "root",
+            "run_id": "7",
+            "step_id": "11",
+            "call_index": "0"
+          },
+          "op_ref": {
+            "session_id": "sess-exec-golden",
+            "runtime_incarnation": "3",
+            "operation_id": "42"
+          }
+        }
+      },
+      {
+        "runtime_incarnation": 3,
+        "logical_time": 1210,
+        "durability": "durable",
+        "thread_id": "root",
+        "command_id": "cmd-tool",
+        "run_id": 7,
+        "step_id": 11,
+        "payload": {
+          "event_type": "tool_call_completed",
+          "call_index": 1,
+          "call_id": "call-2",
+          "tool_name": "write_file",
+          "is_error": false,
+          "side_effect_status": "committed",
+          "call_ref": {
+            "session_id": "sess-exec-golden",
+            "thread_id": "root",
+            "run_id": "7",
+            "step_id": "11",
+            "call_index": "1"
+          },
+          "op_ref": {
+            "session_id": "sess-exec-golden",
+            "runtime_incarnation": "3",
+            "operation_id": "43"
+          }
+        }
+      },
+      {
+        "runtime_incarnation": 3,
+        "logical_time": 1220,
+        "durability": "durable",
+        "thread_id": "root",
+        "command_id": "cmd-tool",
+        "run_id": 7,
+        "step_id": 11,
+        "payload": {
+          "event_type": "run_settled",
+          "outcome": {
+            "status": "failed",
+            "error": {
+              "code": "tool_timeout",
+              "message": "bash timed out",
+              "kind": {
+                "category": "tool",
+                "failure_kind": "timeout"
+              },
+              "side_effect_status": "unknown"
+            }
+          },
+          "run_facts": {
+            "terminated": 2,
+            "verified": 2,
+            "unknown": 1,
+            "not_executed": 0,
+            "overflowed": false,
+            "coverage": "complete"
+          }
+        }
+      }
+    ],
+    "call_facts": [
+      {
+        "call": {
+          "session_id": "sess-exec-golden",
+          "thread_id": "root",
+          "run_id": "7",
+          "step_id": "11",
+          "call_index": "0"
+        },
+        "execution": {
+          "session_id": "sess-exec-golden",
+          "runtime_incarnation": "3",
+          "operation_id": "42"
+        },
+        "disposition": "returned_error",
+        "source": "agentkit-tools",
+        "verified_refs": [
+          "workspace:/workspace/report.txt@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ],
+        "remaining_effect": "unknown",
+        "unknown_scope": "filesystem writes from bash in /workspace",
+        "uncertainty_reason": "the bash command timed out before its effects were confirmed"
+      },
+      {
+        "call": {
+          "session_id": "sess-exec-golden",
+          "thread_id": "root",
+          "run_id": "7",
+          "step_id": "11",
+          "call_index": "1"
+        },
+        "execution": {
+          "session_id": "sess-exec-golden",
+          "runtime_incarnation": "3",
+          "operation_id": "43"
+        },
+        "disposition": "returned_ok",
+        "source": "agentkit-tools",
+        "verified_refs": [
+          "workspace:/workspace/new.txt@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        ],
+        "remaining_effect": "none"
+      }
+    ],
+    "run_fact_updates": [
+      {
+        "thread_id": "root",
+        "run_id": 7,
+        "terminal": true,
+        "facts": {
+          "terminated": 2,
+          "verified": 2,
+          "unknown": 1,
+          "not_executed": 0,
+          "overflowed": false,
+          "coverage": "complete"
+        }
+      }
+    ]
+  },
+  "operation_results": [
+    {
+      "runtime_incarnation": 3,
+      "operation_id": 42,
+      "operation_kind": "run_tool",
+      "thread_id": "root",
+      "run_id": 7,
+      "step_id": 11,
+      "call_id": "call-1",
+      "payload": {
+        "result_kind": "run_tool",
+        "outcome": {
+          "err": {
+            "code": "tool_timeout",
+            "message": "bash timed out",
+            "kind": {
+              "category": "tool",
+              "failure_kind": "timeout"
+            },
+            "side_effect_status": "unknown"
+          }
+        },
+        "evidence": {
+          "source": "agentkit-tools",
+          "verified_refs": [
+            "workspace:/workspace/report.txt@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          "remaining_effect": "unknown",
+          "unknown_scope": "filesystem writes from bash in /workspace",
+          "uncertainty_reason": "the bash command timed out before its effects were confirmed"
+        }
+      }
+    },
+    {
+      "runtime_incarnation": 3,
+      "operation_id": 43,
+      "operation_kind": "run_tool",
+      "thread_id": "root",
+      "run_id": 7,
+      "step_id": 11,
+      "call_id": "call-2",
+      "payload": {
+        "result_kind": "run_tool",
+        "outcome": {
+          "ok": {
+            "path": "/workspace/new.txt",
+            "bytes": 12
+          }
+        },
+        "evidence": {
+          "source": "agentkit-tools",
+          "verified_refs": [
+            "workspace:/workspace/new.txt@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+          ],
+          "remaining_effect": "none"
+        }
+      }
+    }
+  ]
+}
