@@ -170,8 +170,20 @@ impl Runtime {
         run.active_model_op_id = None;
         run.model_deadline = None;
 
-        match model_res.outcome {
-            Ok(mut response) => {
+        // Only the live operation reaches this point. Consume a contradictory
+        // response as a non-retryable failure before appending any history.
+        let outcome = model_res.outcome.and_then(|response| {
+            if !response.tool_calls_match_message() {
+                return Err(OperationError::model(
+                    ModelFailureKind::InvalidRequest,
+                    "model response tool_calls disagree with the ordered ToolUse blocks",
+                ));
+            }
+            Ok(response)
+        });
+        match outcome {
+            Ok(response) => {
+                let tool_calls = response.tool_calls;
                 let role = response.message.role;
                 let assistant_entry_id = self.append_entry(
                     &thread_id,
@@ -194,7 +206,7 @@ impl Runtime {
                     ));
                 }
 
-                if response.tool_calls.is_empty() {
+                if tool_calls.is_empty() {
                     if let Some(entry_id) = assistant_entry_id {
                         self.settle_model_run(
                             thread_id.clone(),
@@ -216,13 +228,13 @@ impl Runtime {
                     };
                     let batch = if !run.pending_steers.is_empty() {
                         ToolBatch::new_skipped_by_steer(
-                            std::mem::take(&mut response.tool_calls),
+                            tool_calls,
                             &self.config.tools,
                             assistant_entry_id,
                         )
                     } else {
                         ToolBatch::new(
-                            std::mem::take(&mut response.tool_calls),
+                            tool_calls,
                             &self.config.tools,
                             self.config.tool_authorization_mode,
                             self.config.enable_collab_tools,

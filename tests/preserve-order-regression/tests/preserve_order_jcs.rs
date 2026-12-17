@@ -299,6 +299,12 @@ fn preserve_order_authorize_tool_verifies_jcs_args_hash_regardless_of_key_order(
         serde_json::from_str(r#"{"z":true,"b":[{"y":2,"x":1}],"a":-0.0}"#).unwrap();
     let known_jcs_sha256 = "e262fafe72126167816c77f69193c8ff334d4fd2504855680617c91ac5b05148";
 
+    let call = ToolCall {
+        call_id: ToolCallId::new("call_jcs"),
+        name: "shell".to_string(),
+        arguments: raw_unsorted.clone(),
+        extra: BTreeMap::new(),
+    };
     rt.ingest_result(OperationResult::model_ok(
         m1.runtime_incarnation,
         m1.operation_id,
@@ -308,13 +314,21 @@ fn preserve_order_authorize_tool_verifies_jcs_args_hash_regardless_of_key_order(
         m1.attempt,
         false,
         ModelResponse {
-            message: CanonicalMessage::text(MessageRole::Assistant, "calling shell"),
-            tool_calls: vec![ToolCall {
-                call_id: ToolCallId::new("call_jcs"),
-                name: "shell".to_string(),
-                arguments: raw_unsorted.clone(),
+            message: CanonicalMessage {
+                role: MessageRole::Assistant,
+                content: vec![
+                    ContentBlock::text("calling shell"),
+                    ContentBlock::ToolUse {
+                        call_id: call.call_id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        extra: BTreeMap::new(),
+                    },
+                ],
+                provider_metadata: BTreeMap::new(),
                 extra: BTreeMap::new(),
-            }],
+            },
+            tool_calls: vec![call],
             stop_reason: Some("tool_use".to_string()),
             usage: None,
             provider_metadata: BTreeMap::new(),

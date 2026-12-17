@@ -493,15 +493,87 @@ pub struct ModelResponse {
 }
 
 impl ModelResponse {
+    /// Builds a response from its canonical assistant message, projecting the message's ordered
+    /// [`ContentBlock::ToolUse`] blocks into the compatibility `tool_calls` array.
     pub fn from_message(message: CanonicalMessage) -> Self {
+        let tool_calls = Self::tool_calls_from_message(&message);
         Self {
             message,
-            tool_calls: Vec::new(),
+            tool_calls,
             stop_reason: None,
             usage: None,
             provider_metadata: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
+    }
+
+    /// Extracts the ordered `ToolUse` blocks of `message` as the compatibility [`ToolCall`]
+    /// projection. Non-call blocks keep their place in `message`; they are simply skipped here.
+    pub fn tool_calls_from_message(message: &CanonicalMessage) -> Vec<ToolCall> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse {
+                    call_id,
+                    name,
+                    arguments,
+                    extra,
+                } => Some(ToolCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    extra: extra.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Explicit legacy entry for older adapters that populated only the `tool_calls` array:
+    /// appends one `ToolUse` block per call, in array order, after the message's existing
+    /// content, so the canonical message and its compatibility projection agree.
+    pub fn from_legacy_tool_calls(
+        mut message: CanonicalMessage,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        message
+            .content
+            .extend(tool_calls.iter().map(|call| ContentBlock::ToolUse {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                extra: call.extra.clone(),
+            }));
+        Self {
+            message,
+            tool_calls,
+            stop_reason: None,
+            usage: None,
+            provider_metadata: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    // Compare borrowed fields in order. A provider's extension metadata need not
+    // be present in both representations, but the raw request must match exactly.
+    pub(crate) fn tool_calls_match_message(&self) -> bool {
+        self.message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => Some((call_id, name, arguments)),
+                _ => None,
+            })
+            .eq(self
+                .tool_calls
+                .iter()
+                .map(|call| (&call.call_id, &call.name, &call.arguments)))
     }
 }
 
