@@ -25,5 +25,15 @@ Bundling async persistence operations (`PersistCommitBatch`, `LoadThread`, `Crea
 - `Runtime` holds no storage state and emits no storage operations; `step()` is a pure function of `(state, buffered inputs, logical_time)`.
 - Durability becomes the `Host`'s responsibility: it commits the `StepOutput` of every step with `state_changed == true` before dispatching `Operation`s or releasing events. The write-ahead guarantee of ADR-0001 now follows from that commit order instead of from a core phase.
 - A crash is recovered from the last committed `CoreCheckpoint` plus the active transcript windows that the `Host` hands back to `Runtime::recover`; the core never replays external work.
-- `Runtime::snapshot` becomes `Runtime::checkpoint` and `Runtime::restore` becomes `Runtime::recover`. `SCHEMA_VERSION` is `2`; a checkpoint with any other schema version (including one written by `0.1`) is rejected as `UnsupportedSchemaVersion`.
+- `Runtime::snapshot` becomes `Runtime::checkpoint` and `Runtime::restore` becomes `Runtime::recover`. `SCHEMA_VERSION` remains `2` for the host write path; unknown versions are rejected as `UnsupportedSchemaVersion`, and the explicit v3 compatibility reader below accepts v2 and v3.
 - Vocabulary follows the daemon glossary: `CommitBatch` is replaced by the daemon-owned `CommitFrame`, and `DirtyCut` and `OrphanCleanupPending` are retired.
+
+## Amendment: explicit v2 compatibility and v3 read path
+
+`Runtime::checkpoint` continues to write schema version 2 so existing hosts keep their ordinary write path. The kernel also owns an explicit compatibility reader (`checkpoint::decode_checkpoint_*` and `CoreCheckpointV3`):
+
+- It checks `schema_version` before decoding, rejects unsupported versions as `UnsupportedSchemaVersion`, and for stored envelopes requires the outer envelope version and inner payload version to agree before conversion.
+- It validates a v2 checkpoint structurally and converts it explicitly to v3 marked `legacy_partial`; no execution ids or run summaries are fabricated, and public readouts expose missing information and pre-history completed tool items (including explicit unknown write effects).
+- v3 checkpoints reuse the v2 checkpoint body and add only a `coverage` marker plus bounded optional execution facts for active/suspended tool batches (never copied into history); they share the structural validation and are accepted through the same reader without fabricating or discarding facts.
+- Active-window recovery validates Session ownership, Thread references, counters, window endpoints, adjacent `parent_entry_id` predecessor links and tool-result pairing. Entry ids may skip numbers belonging to other threads; only a retained first entry at a known compaction/Fork boundary may point outside its window. Missing internal entries, the latest compaction barrier, or required first/last entries fail as `CorruptedCheckpoint` instead of falling back to older semantics.
+- v3 writes remain disabled in this change; a host that supports the new execution records enables them together with tickets 12, 13 and 22. Reading never performs external actions or requires rewriting stored transcript bodies.

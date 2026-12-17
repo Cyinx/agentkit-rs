@@ -1,0 +1,175 @@
+{
+  "schema_version": 2,
+  "session_id": "checkpoint-v2-0.3.0-sample",
+  "runtime_incarnation": 1,
+  "last_logical_time": 13,
+  "counters": {
+    "next_operation_id": 12,
+    "next_run_id": 5,
+    "next_step_id": 5,
+    "next_entry_id": 8,
+    "next_thread_seq": 1
+  },
+  "known_thread_ids": [
+    "active",
+    "approval",
+    "compacting"
+  ],
+  "threads": [
+    {
+      "thread_id": "active",
+      "depth": 0,
+      "created_at": 0,
+      "leaf_id": 2,
+      "status": "running",
+      "last_run_id": 1,
+      "active_run": {
+        "run_id": 1,
+        "step_id": 1,
+        "trigger_command_id": "cmd-active-prompt",
+        "phase": "await_tools",
+        "attempt": 1,
+        "overflow_compactions": 0,
+        "run_timeout": {
+          "state": "none"
+        },
+        "tool_batch": {
+          "mode": "shared",
+          "items": [
+            {
+              "call_index": 0,
+              "call_id": "call-active",
+              "tool_name": "write_file",
+              "raw_arguments": {
+                "path": "active.txt"
+              },
+              "read_only": false,
+              "interrupts_run": false,
+              "schema_version": "1.0",
+              "state": {
+                "state": "running",
+                "operation_id": 3,
+                "canonical_arguments": {
+                  "path": "active.txt"
+                },
+                "args_hash": "aa5c742fe1f1f8d7ea58a7a378269f0f0db30db18cde4508ddf8dfcf7b44ce93"
+              }
+            }
+          ],
+          "assistant_entry_id": 2
+        }
+      }
+    },
+    {
+      "thread_id": "approval",
+      "depth": 0,
+      "created_at": 0,
+      "leaf_id": 4,
+      "status": "waiting_approval",
+      "last_run_id": 2,
+      "active_run": {
+        "run_id": 2,
+        "step_id": 2,
+        "trigger_command_id": "cmd-approval-prompt",
+        "phase": "await_tools",
+        "attempt": 1,
+        "overflow_compactions": 0,
+        "run_timeout": {
+          "state": "none"
+        },
+        "tool_batch": {
+          "mode": "shared",
+          "items": [
+            {
+              "call_index": 0,
+              "call_id": "call-approved",
+              "tool_name": "write_file",
+              "raw_arguments": {
+                "path": "approved.txt"
+              },
+              "read_only": false,
+              "interrupts_run": false,
+              "schema_version": "1.0",
+              "state": {
+                "state": "completed",
+                "content": {
+                  "code": "timeout",
+                  "message": "write result unknown after crash",
+                  "side_effect_status": "unknown"
+                },
+                "is_error": true,
+                "side_effect_status": "unknown",
+                "error_code": "timeout",
+                "event_emitted": true
+              }
+            },
+            {
+              "call_index": 1,
+              "call_id": "call-waiting",
+              "tool_name": "write_file",
+              "raw_arguments": {
+                "path": "waiting.txt"
+              },
+              "read_only": false,
+              "interrupts_run": false,
+              "schema_version": "1.0",
+              "state": {
+                "state": "awaiting_approval",
+                "operation_id": 8,
+                "spec": {
+                  "canonical_arguments": {
+                    "path": "waiting.txt"
+                  },
+                  "args_hash": "a95b8420543dc08b34b661d2aca7fe47f5ca728d9e4023c8cea504dc8679b9b6",
+                  "target_scope": "workspace:approval",
+                  "policy_version": "pol-2026",
+                  "approval_deadline": 100006,
+                  "on_reject": "return_to_model"
+                }
+              }
+            }
+          ],
+          "assistant_entry_id": 4
+        }
+      }
+    },
+    {
+      "thread_id": "compacting",
+      "depth": 0,
+      "created_at": 0,
+      "leaf_id": 7,
+      "status": "compacting",
+      "last_run_id": 4,
+      "active_compaction": {
+        "operation_id": 11,
+        "source_leaf_id": 7,
+        "context_hash": "9a4a0eae4d6dec992bd72f0053563f99fd33fbcc39029a527d00ff8d444aa0f0",
+        "reason": "overflow",
+        "suspended_run": {
+          "run_id": 4,
+          "step_id": 4,
+          "trigger_command_id": "cmd-compact-overflow",
+          "phase": "await_model",
+          "attempt": 1,
+          "overflow_compactions": 0,
+          "run_timeout": {
+            "state": "none"
+          }
+        },
+        "queued_prompts": [
+          {
+            "command_id": "cmd-queued-compacting",
+            "thread_id": "compacting",
+            "content": [
+              {
+                "type": "text",
+                "text": "queued behind compaction"
+              }
+            ]
+          }
+        ],
+        "return_status_on_idle": "idle"
+      }
+    }
+  ]
+}

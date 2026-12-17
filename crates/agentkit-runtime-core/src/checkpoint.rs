@@ -21,7 +21,17 @@ use crate::ids::{
 use crate::protocol::{ApprovalRejectionAction, PromptCommand, RunOutcome};
 use crate::types::{ContentBlock, RunPhase, SystemPrompt, ThreadStatus, validate_thread_id};
 
+/// Schema version written by `Runtime::checkpoint` for existing hosts in this ticket.
+///
+/// The v3 schema is readable through [`decode_checkpoint_value`] and [`CoreCheckpointV3`],
+/// while the production write path stays on v2 until a compatible host enables v3 writes.
 pub const SCHEMA_VERSION: u32 = 2;
+
+/// Explicit v2 checkpoint schema version accepted by the compatibility reader.
+pub const SCHEMA_VERSION_V2: u32 = 2;
+
+/// Explicit v3 checkpoint schema version readable through the compatibility reader.
+pub const SCHEMA_VERSION_V3: u32 = 3;
 
 /// Policy deciding what happens to still-valid pending approvals during
 /// [`crate::Runtime::recover`].
@@ -370,6 +380,11 @@ impl CoreCheckpoint {
                 actual: self.schema_version,
             });
         }
+        self.validate_structure()
+    }
+
+    /// Validates the schema-independent checkpoint body. Shared with [`CoreCheckpointV3`].
+    fn validate_structure(&self) -> Result<(), CoreError> {
         if self.session_id.as_str().trim().is_empty() {
             return Err(CoreError::CorruptedCheckpoint {
                 message: "checkpoint session_id must not be empty".to_string(),
@@ -655,4 +670,542 @@ fn validate_active_run_checkpoint(
         }
     }
     Ok(())
+}
+
+/// Completeness marker for execution facts carried by a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CheckpointCoverage {
+    /// The checkpoint carries complete execution facts for the state it describes.
+    Complete,
+    /// The checkpoint predates complete execution facts and summaries (v2). Missing details
+    /// stay marked instead of being guessed.
+    LegacyPartial,
+}
+
+/// Information a legacy checkpoint cannot supply and must not fabricate during reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CheckpointMissingField {
+    /// A completed tool item's execution operation id was not retained.
+    ExecutionId,
+    /// The source checkpoint predates complete per-run summary statistics.
+    RunSummary,
+}
+
+/// Bounded execution annotation for a completed item of an active or compaction-suspended
+/// tool batch. Kept only for active state so checkpoint size never grows with history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CheckpointExecutionFact {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub step_id: StepId,
+    pub call_index: usize,
+    pub execution_id: OperationId,
+}
+
+/// v3 checkpoint: reuses the exact v2 checkpoint body ([`CoreCheckpoint`] fields flattened at
+/// the top level) and adds a coverage marker plus bounded optional execution facts. Existing
+/// hosts keep writing v2 through `Runtime::checkpoint`; this form is decoded/read explicitly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CoreCheckpointV3 {
+    #[serde(flatten)]
+    pub body: CoreCheckpoint,
+    pub coverage: CheckpointCoverage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_facts: Vec<CheckpointExecutionFact>,
+}
+
+impl CoreCheckpointV3 {
+    /// Explicitly validates a v2 checkpoint and converts it to v3 by moving its body. No
+    /// execution ids or run summaries are invented: the result is marked `legacy_partial` and
+    /// its fact list is empty.
+    pub fn from_v2(mut checkpoint: CoreCheckpoint) -> Result<Self, CoreError> {
+        checkpoint.validate()?;
+        checkpoint.schema_version = SCHEMA_VERSION_V3;
+        Ok(Self {
+            body: checkpoint,
+            coverage: CheckpointCoverage::LegacyPartial,
+            execution_facts: Vec::new(),
+        })
+    }
+
+    /// Validates the v3 body with the same structural invariants as v2, plus the bounded
+    /// execution-fact references and their monotonic operation ids.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.body.schema_version != SCHEMA_VERSION_V3 {
+            return Err(CoreError::UnsupportedSchemaVersion {
+                expected: SCHEMA_VERSION_V3,
+                actual: self.body.schema_version,
+            });
+        }
+        self.body.validate_structure()?;
+        let counters = &self.body.counters;
+        let mut seen: BTreeSet<(ThreadId, RunId, StepId, usize)> = BTreeSet::new();
+        for fact in &self.execution_facts {
+            validate_thread_id(&fact.thread_id)?;
+            if fact.execution_id.0 >= counters.next_operation_id {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "thread `{}` execution fact for call_index {} has execution_id ({}) >= counters.next_operation_id ({})",
+                        fact.thread_id,
+                        fact.call_index,
+                        fact.execution_id,
+                        counters.next_operation_id
+                    ),
+                });
+            }
+            let matches_run = |run: &ActiveRunCheckpoint| {
+                run.run_id == fact.run_id
+                    && run.step_id == fact.step_id
+                    && run.tool_batch.as_ref().is_some_and(|batch| {
+                        batch.items.iter().any(|item| {
+                            item.call_index == fact.call_index
+                                && matches!(
+                                    item.state,
+                                    ToolCallItemStateCheckpoint::Completed { .. }
+                                )
+                        })
+                    })
+            };
+            let thread = self
+                .body
+                .threads
+                .iter()
+                .find(|t| t.thread_id == fact.thread_id)
+                .ok_or_else(|| CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "execution fact references unknown thread `{}`",
+                        fact.thread_id
+                    ),
+                })?;
+            let found = thread.active_run.as_ref().is_some_and(&matches_run)
+                || thread
+                    .active_compaction
+                    .as_ref()
+                    .and_then(|c| c.suspended_run.as_ref())
+                    .is_some_and(&matches_run);
+            if !found {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "execution fact for thread `{}` run {} step {} call_index {} does not match an active/suspended completed tool item",
+                        fact.thread_id, fact.run_id, fact.step_id, fact.call_index
+                    ),
+                });
+            }
+            if !seen.insert((
+                fact.thread_id.clone(),
+                fact.run_id,
+                fact.step_id,
+                fact.call_index,
+            )) {
+                return Err(CoreError::CorruptedCheckpoint {
+                    message: format!(
+                        "duplicate execution fact for thread `{}` run {} step {} call_index {}",
+                        fact.thread_id, fact.run_id, fact.step_id, fact.call_index
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Public non-mutating readout of this checkpoint's coverage and unclosed batch items.
+    pub fn readout(&self) -> CheckpointReadout {
+        build_readout(
+            &self.body,
+            self.coverage,
+            &self.execution_facts,
+            SCHEMA_VERSION_V3,
+        )
+    }
+}
+
+impl TryFrom<CoreCheckpoint> for CoreCheckpointV3 {
+    type Error = CoreError;
+
+    fn try_from(checkpoint: CoreCheckpoint) -> Result<Self, Self::Error> {
+        Self::from_v2(checkpoint)
+    }
+}
+
+impl CoreCheckpoint {
+    /// Public non-mutating readout of pre-history batch items on a v2 checkpoint. Every v2
+    /// checkpoint is marked `legacy_partial` because it predates complete summaries.
+    pub fn readout(&self) -> CheckpointReadout {
+        build_readout(
+            self,
+            CheckpointCoverage::LegacyPartial,
+            &[],
+            self.schema_version,
+        )
+    }
+}
+
+fn read_checkpoint_schema_version(value: &Value) -> Result<u32, CoreError> {
+    let Some(obj) = value.as_object() else {
+        return Err(CoreError::CorruptedCheckpoint {
+            message: "checkpoint JSON must be an object".to_string(),
+        });
+    };
+    let Some(version_val) = obj.get("schema_version") else {
+        return Err(CoreError::CorruptedCheckpoint {
+            message: "checkpoint missing required `schema_version` field".to_string(),
+        });
+    };
+    let Some(version_u64) = version_val.as_u64() else {
+        return Err(CoreError::CorruptedCheckpoint {
+            message: format!(
+                "checkpoint `schema_version` must be an unsigned integer, got `{version_val}`"
+            ),
+        });
+    };
+    u32::try_from(version_u64).map_err(|_| CoreError::CorruptedCheckpoint {
+        message: format!("checkpoint `schema_version` out of u32 range: {version_u64}"),
+    })
+}
+
+/// Parses a JSON string into a validated, converted checkpoint plus its compatibility readout.
+/// Explicitly converts v2 and decodes native v3; all other versions are rejected.
+pub fn decode_checkpoint_str(raw: &str) -> Result<DecodedCheckpoint, CoreError> {
+    let value: Value = serde_json::from_str(raw).map_err(|err| CoreError::CorruptedCheckpoint {
+        message: format!("invalid checkpoint JSON: {err}"),
+    })?;
+    decode_checkpoint_value(value)
+}
+
+/// Parses raw checkpoint bytes into a validated, converted checkpoint plus its readout.
+pub fn decode_checkpoint_bytes(raw: &[u8]) -> Result<DecodedCheckpoint, CoreError> {
+    let value: Value =
+        serde_json::from_slice(raw).map_err(|err| CoreError::CorruptedCheckpoint {
+            message: format!("invalid checkpoint JSON: {err}"),
+        })?;
+    decode_checkpoint_value(value)
+}
+
+/// Parses a `serde_json::Value` into a validated, converted checkpoint plus its readout.
+pub fn decode_checkpoint_value(value: Value) -> Result<DecodedCheckpoint, CoreError> {
+    let actual = read_checkpoint_schema_version(&value)?;
+    match actual {
+        SCHEMA_VERSION_V2 => {
+            let checkpoint: CoreCheckpoint =
+                serde_json::from_value(value).map_err(|err| CoreError::CorruptedCheckpoint {
+                    message: format!("malformed v{SCHEMA_VERSION_V2} checkpoint payload: {err}"),
+                })?;
+            let converted = CoreCheckpointV3::from_v2(checkpoint)?;
+            let readout = build_readout(
+                &converted.body,
+                converted.coverage,
+                &converted.execution_facts,
+                SCHEMA_VERSION_V2,
+            );
+            Ok(DecodedCheckpoint {
+                checkpoint: converted,
+                readout,
+            })
+        }
+        SCHEMA_VERSION_V3 => {
+            let checkpoint: CoreCheckpointV3 =
+                serde_json::from_value(value).map_err(|err| CoreError::CorruptedCheckpoint {
+                    message: format!("malformed v{SCHEMA_VERSION_V3} checkpoint payload: {err}"),
+                })?;
+            checkpoint.validate()?;
+            let readout = build_readout(
+                &checkpoint.body,
+                checkpoint.coverage,
+                &checkpoint.execution_facts,
+                SCHEMA_VERSION_V3,
+            );
+            Ok(DecodedCheckpoint {
+                checkpoint,
+                readout,
+            })
+        }
+        other => Err(CoreError::UnsupportedSchemaVersion {
+            expected: SCHEMA_VERSION_V3,
+            actual: other,
+        }),
+    }
+}
+
+/// Decodes a host-stored `(envelope schema_version, payload bytes)` pair. The envelope and
+/// payload versions must agree before any v2 -> v3 conversion happens.
+pub fn decode_checkpoint_envelope(
+    envelope_schema_version: u32,
+    payload: &[u8],
+) -> Result<DecodedCheckpoint, CoreError> {
+    if !matches!(
+        envelope_schema_version,
+        SCHEMA_VERSION_V2 | SCHEMA_VERSION_V3
+    ) {
+        return Err(CoreError::UnsupportedSchemaVersion {
+            expected: SCHEMA_VERSION_V3,
+            actual: envelope_schema_version,
+        });
+    }
+    let value: Value =
+        serde_json::from_slice(payload).map_err(|err| CoreError::CorruptedCheckpoint {
+            message: format!("invalid checkpoint JSON: {err}"),
+        })?;
+    let payload_version = read_checkpoint_schema_version(&value)?;
+    if payload_version != envelope_schema_version {
+        return Err(CoreError::CorruptedCheckpoint {
+            message: format!(
+                "checkpoint schema_version mismatch: envelope has {envelope_schema_version}, payload has {payload_version}"
+            ),
+        });
+    }
+    decode_checkpoint_value(value)
+}
+
+/// Convenience form of [`decode_checkpoint_envelope`] for string payloads.
+pub fn decode_checkpoint_envelope_str(
+    envelope_schema_version: u32,
+    payload: &str,
+) -> Result<DecodedCheckpoint, CoreError> {
+    decode_checkpoint_envelope(envelope_schema_version, payload.as_bytes())
+}
+
+/// Result of reading a v2 or v3 checkpoint without mutating runtime state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DecodedCheckpoint {
+    pub checkpoint: CoreCheckpointV3,
+    pub readout: CheckpointReadout,
+}
+
+impl DecodedCheckpoint {
+    /// Checks that the checkpoint belongs to `session_id` in addition to its own validation.
+    pub fn validate_for_session(&self, session_id: &SessionId) -> Result<(), CoreError> {
+        self.checkpoint.validate()?;
+        if &self.checkpoint.body.session_id != session_id {
+            return Err(CoreError::CorruptedCheckpoint {
+                message: format!(
+                    "checkpoint session_id `{}` does not match expected session_id `{session_id}`",
+                    self.checkpoint.body.session_id
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Coarse tool item state exposed by the compatibility readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolItemReadState {
+    Pending,
+    Authorizing,
+    PendingApprovalRequest,
+    AwaitingApproval,
+    ReadyToRun,
+    Running,
+    PendingCollab,
+    ApprovedCollab,
+    WaitingAgents,
+    Completed,
+}
+
+/// Non-mutating description of one tool batch item stored in a checkpoint. Includes completed
+/// items of an unclosed legacy batch whose effects have not been written to history yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CheckpointToolItemReadout {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub step_id: StepId,
+    pub suspended_by_compaction: bool,
+    pub call_index: usize,
+    pub call_id: ToolCallId,
+    pub tool_name: String,
+    pub read_only: bool,
+    pub state: ToolItemReadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effect_status: Option<SideEffectStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Execution operation id when retained; never borrowed from authorization/approval ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<OperationId>,
+    pub coverage: CheckpointCoverage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<CheckpointMissingField>,
+}
+
+impl CheckpointToolItemReadout {
+    pub fn is_completed(&self) -> bool {
+        self.state == ToolItemReadState::Completed
+    }
+
+    /// True only when the record explicitly classified a writable completed item as Unknown.
+    /// Missing fields never become an unknown or no-effect conclusion by themselves.
+    pub fn is_unknown_write(&self) -> bool {
+        !self.read_only && self.side_effect_status == Some(SideEffectStatus::Unknown)
+    }
+}
+
+/// Public readout of a checkpoint's execution coverage and unclosed tool batch items.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CheckpointReadout {
+    pub source_schema_version: u32,
+    pub coverage: CheckpointCoverage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<CheckpointMissingField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_items: Vec<CheckpointToolItemReadout>,
+}
+
+fn build_readout(
+    checkpoint: &CoreCheckpoint,
+    coverage: CheckpointCoverage,
+    execution_facts: &[CheckpointExecutionFact],
+    source_schema_version: u32,
+) -> CheckpointReadout {
+    let mut missing_fields = Vec::new();
+    if coverage == CheckpointCoverage::LegacyPartial {
+        missing_fields.push(CheckpointMissingField::RunSummary);
+    }
+    let mut tool_items = Vec::new();
+    for thread in &checkpoint.threads {
+        if let Some(run) = &thread.active_run {
+            collect_run_readout(
+                thread,
+                run,
+                false,
+                coverage,
+                execution_facts,
+                &mut tool_items,
+            );
+        }
+        if let Some(comp) = &thread.active_compaction
+            && let Some(run) = &comp.suspended_run
+        {
+            collect_run_readout(
+                thread,
+                run,
+                true,
+                coverage,
+                execution_facts,
+                &mut tool_items,
+            );
+        }
+    }
+    CheckpointReadout {
+        source_schema_version,
+        coverage,
+        missing_fields,
+        tool_items,
+    }
+}
+
+fn collect_run_readout(
+    thread: &ThreadCheckpoint,
+    run: &ActiveRunCheckpoint,
+    suspended_by_compaction: bool,
+    coverage: CheckpointCoverage,
+    execution_facts: &[CheckpointExecutionFact],
+    out: &mut Vec<CheckpointToolItemReadout>,
+) {
+    let Some(batch) = &run.tool_batch else {
+        return;
+    };
+    for item in &batch.items {
+        let (state, side_effect_status, is_error, error_code, state_execution_id) =
+            match &item.state {
+                ToolCallItemStateCheckpoint::Pending => {
+                    (ToolItemReadState::Pending, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::Authorizing { .. } => {
+                    (ToolItemReadState::Authorizing, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::PendingApprovalRequest { .. } => (
+                    ToolItemReadState::PendingApprovalRequest,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                ToolCallItemStateCheckpoint::AwaitingApproval { .. } => {
+                    (ToolItemReadState::AwaitingApproval, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::ReadyToRun { .. } => {
+                    (ToolItemReadState::ReadyToRun, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::Running { operation_id, .. } => (
+                    ToolItemReadState::Running,
+                    None,
+                    None,
+                    None,
+                    Some(*operation_id),
+                ),
+                ToolCallItemStateCheckpoint::PendingCollab { .. } => {
+                    (ToolItemReadState::PendingCollab, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::ApprovedCollab { .. } => {
+                    (ToolItemReadState::ApprovedCollab, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::WaitingAgents => {
+                    (ToolItemReadState::WaitingAgents, None, None, None, None)
+                }
+                ToolCallItemStateCheckpoint::Completed {
+                    is_error,
+                    side_effect_status,
+                    error_code,
+                    ..
+                } => (
+                    ToolItemReadState::Completed,
+                    Some(*side_effect_status),
+                    Some(*is_error),
+                    error_code.clone(),
+                    None,
+                ),
+            };
+        let execution_id = if state_execution_id.is_some() {
+            state_execution_id
+        } else if state == ToolItemReadState::Completed {
+            execution_facts
+                .iter()
+                .find(|fact| {
+                    fact.thread_id == thread.thread_id
+                        && fact.run_id == run.run_id
+                        && fact.step_id == run.step_id
+                        && fact.call_index == item.call_index
+                })
+                .map(|fact| fact.execution_id)
+        } else {
+            None
+        };
+        let mut missing_fields = Vec::new();
+        if coverage == CheckpointCoverage::LegacyPartial
+            && state == ToolItemReadState::Completed
+            && execution_id.is_none()
+        {
+            missing_fields.push(CheckpointMissingField::ExecutionId);
+        }
+        out.push(CheckpointToolItemReadout {
+            thread_id: thread.thread_id.clone(),
+            run_id: run.run_id,
+            step_id: run.step_id,
+            suspended_by_compaction,
+            call_index: item.call_index,
+            call_id: item.call_id.clone(),
+            tool_name: item.tool_name.clone(),
+            read_only: item.read_only,
+            state,
+            side_effect_status,
+            is_error,
+            error_code,
+            execution_id,
+            coverage,
+            missing_fields,
+        });
+    }
 }

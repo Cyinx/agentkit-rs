@@ -558,8 +558,11 @@ impl Runtime {
 }
 
 /// Checks that `active_entries` supplies exactly the active window `checkpoint` describes:
-/// strictly increasing ids below `counters.next_entry_id`, ending at `leaf_id`, and starting
-/// at `active_from_entry_id` whenever the thread has been compacted.
+/// strictly increasing ids below `counters.next_entry_id`, linked by adjacent
+/// `parent_entry_id` predecessors, ending at `leaf_id`, and starting at
+/// `active_from_entry_id` whenever the thread has been compacted. Entry ids may skip numbers
+/// belonging to other threads; a retained first entry may point at a trimmed predecessor only
+/// at a known window boundary (compaction or Fork).
 fn validate_active_entries(
     checkpoint: &CoreCheckpoint,
     active_entries: &BTreeMap<ThreadId, Vec<TranscriptEntry>>,
@@ -582,18 +585,30 @@ fn validate_active_entries(
                 entries.len()
             )));
         };
-        let Some(last) = entries.last() else {
+        let Some(first) = entries.first() else {
             return Err(corrupted(format!(
                 "thread `{tid}` has leaf_id {leaf_id} but active_entries is empty"
             )));
         };
-        let mut prev_id: Option<EntryId> = None;
+        let Some(last) = entries.last() else {
+            unreachable!("checked nonempty above");
+        };
+        let mut prev: Option<&TranscriptEntry> = None;
         for entry in entries {
-            if prev_id.is_some_and(|prev| entry.entry_id <= prev) {
-                return Err(corrupted(format!(
-                    "active entries for thread `{tid}` have non-increasing entry_id ({} after {prev_id:?})",
-                    entry.entry_id
-                )));
+            if let Some(prev) = prev {
+                if entry.entry_id <= prev.entry_id {
+                    return Err(corrupted(format!(
+                        "active entries for thread `{tid}` have non-increasing entry_id ({} after {})",
+                        entry.entry_id, prev.entry_id
+                    )));
+                }
+                let expected_parent = Some(prev.entry_id);
+                if entry.parent_entry_id != expected_parent {
+                    return Err(corrupted(format!(
+                        "active entries for thread `{tid}` break the predecessor chain at entry {}: parent_entry_id is {:?}, expected {:?}",
+                        entry.entry_id, entry.parent_entry_id, expected_parent
+                    )));
+                }
             }
             if entry.entry_id.0 >= checkpoint.counters.next_entry_id {
                 return Err(corrupted(format!(
@@ -601,7 +616,32 @@ fn validate_active_entries(
                     entry.entry_id, checkpoint.counters.next_entry_id
                 )));
             }
-            prev_id = Some(entry.entry_id);
+            if let Some(parent) = entry.parent_entry_id
+                && parent.0 >= entry.entry_id.0
+            {
+                return Err(corrupted(format!(
+                    "active entry {} on thread `{tid}` has parent_entry_id {parent} which is not older than the entry",
+                    entry.entry_id
+                )));
+            }
+            if let Some(run_id) = entry.run_id
+                && run_id.0 >= checkpoint.counters.next_run_id
+            {
+                return Err(corrupted(format!(
+                    "active entry {} on thread `{tid}` has run_id ({run_id}) >= counters.next_run_id ({})",
+                    entry.entry_id, checkpoint.counters.next_run_id
+                )));
+            }
+            if let Some(step_id) = entry.step_id
+                && step_id.0 >= checkpoint.counters.next_step_id
+            {
+                return Err(corrupted(format!(
+                    "active entry {} on thread `{tid}` has step_id ({step_id}) >= counters.next_step_id ({})",
+                    entry.entry_id, checkpoint.counters.next_step_id
+                )));
+            }
+            validate_window_entry_kind(tid, entry)?;
+            prev = Some(entry);
         }
         if last.entry_id != leaf_id {
             return Err(corrupted(format!(
@@ -609,14 +649,44 @@ fn validate_active_entries(
                 last.entry_id
             )));
         }
-        if let Some(from) = thread.active_from_entry_id
-            && entries[0].entry_id != from
-        {
-            return Err(corrupted(format!(
-                "active entries for thread `{tid}` start at {} but active_from_entry_id is {from}",
-                entries[0].entry_id
-            )));
+        match thread.active_from_entry_id {
+            Some(from) => {
+                if first.entry_id != from {
+                    return Err(corrupted(format!(
+                        "active entries for thread `{tid}` start at {} but active_from_entry_id is {from}",
+                        first.entry_id
+                    )));
+                }
+                if let Some(parent) = first.parent_entry_id
+                    && parent.0 >= from.0
+                {
+                    return Err(corrupted(format!(
+                        "active entries for thread `{tid}` start at {from} but first parent_entry_id is {parent}"
+                    )));
+                }
+            }
+            None => {
+                if let Some(parent) = first.parent_entry_id {
+                    // Only a Fork copies a seed whose first entry points at a predecessor
+                    // outside the retained window. Without a compaction boundary, any other
+                    // thread must start at its true first entry (parent None), otherwise the
+                    // caller dropped the required first entry.
+                    let Some((_, fork_leaf)) = &thread.forked_from else {
+                        return Err(corrupted(format!(
+                            "active entries for thread `{tid}` start at {} with outside parent {parent}, but the thread is neither compacted nor forked",
+                            first.entry_id
+                        )));
+                    };
+                    if first.entry_id.0 > fork_leaf.0 {
+                        return Err(corrupted(format!(
+                            "active entries for thread `{tid}` start at {} beyond forked_from leaf {fork_leaf} while referencing outside parent {parent}",
+                            first.entry_id
+                        )));
+                    }
+                }
+            }
         }
+        validate_window_tool_pairing(tid, entries)?;
     }
 
     for thread in &checkpoint.threads {
@@ -627,6 +697,77 @@ fn validate_active_entries(
                 "thread `{}` has leaf_id {leaf_id} but active_entries has no window for it",
                 thread.thread_id
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates entry-kind-specific boundaries that can be checked from the entry itself:
+/// a compaction barrier must link back to its `source_leaf_id` and keep a strictly older
+/// `first_kept_entry_id` when present.
+fn validate_window_entry_kind(
+    thread_id: &ThreadId,
+    entry: &TranscriptEntry,
+) -> Result<(), CoreError> {
+    if let TranscriptEntryKind::Compaction {
+        source_leaf_id,
+        first_kept_entry_id,
+        ..
+    } = &entry.kind
+    {
+        if entry.parent_entry_id != Some(*source_leaf_id) {
+            return Err(CoreError::CorruptedCheckpoint {
+                message: format!(
+                    "compaction barrier entry {} on thread `{thread_id}` has parent_entry_id {:?}, expected source_leaf_id {source_leaf_id}",
+                    entry.entry_id, entry.parent_entry_id
+                ),
+            });
+        }
+        if let Some(kept) = first_kept_entry_id
+            && kept.0 >= entry.entry_id.0
+        {
+            return Err(CoreError::CorruptedCheckpoint {
+                message: format!(
+                    "compaction barrier entry {} on thread `{thread_id}` has first_kept_entry_id {kept} not older than the barrier",
+                    entry.entry_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A ToolResult block in the window must pair with a preceding ToolUse block in the same
+/// window. Compaction never splits an atomic tool group and Fork only copies complete groups,
+/// so an orphan ToolResult means a required earlier entry was dropped.
+fn validate_window_tool_pairing(
+    thread_id: &ThreadId,
+    entries: &[TranscriptEntry],
+) -> Result<(), CoreError> {
+    let mut open_tool_uses: Vec<ToolCallId> = Vec::new();
+    for entry in entries {
+        let TranscriptEntryKind::Message { message } = &entry.kind else {
+            continue;
+        };
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { call_id, .. } => {
+                    open_tool_uses.push(call_id.clone());
+                }
+                ContentBlock::ToolResult { call_id, .. } => {
+                    if let Some(pos) = open_tool_uses.iter().position(|id| id == call_id) {
+                        open_tool_uses.remove(pos);
+                    } else {
+                        return Err(CoreError::CorruptedCheckpoint {
+                            message: format!(
+                                "active entries for thread `{thread_id}` contain tool result for `{call_id}` at entry {} without a preceding ToolUse in the window",
+                                entry.entry_id
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
