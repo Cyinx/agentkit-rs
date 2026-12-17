@@ -246,6 +246,30 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Settles a Prompt that was accepted while `Compacting` and never started because a
+    /// same-step compaction completion met finalization. It keeps its command id and gets no
+    /// invented `RunId`, matching other unstarted queued prompts.
+    pub(super) fn settle_compaction_queued_prompt(
+        &self,
+        cmd: PromptCommand,
+        reason: &str,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) {
+        output.events.push(self.durable_event(
+            cmd.thread_id,
+            Some(cmd.command_id),
+            None,
+            None,
+            now,
+            RuntimeEventPayload::RunSettled {
+                outcome: RunOutcome::Aborted {
+                    reason: Some(reason.to_string()),
+                    side_effect_status: SideEffectStatus::None,
+                },
+            },
+        ));
+    }
 
     pub(super) fn handle_prompt(
         &mut self,

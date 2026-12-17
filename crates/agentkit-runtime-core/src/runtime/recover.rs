@@ -124,6 +124,7 @@ impl Runtime {
             main_slot_queue: VecDeque::new(),
             sub_slot_queue: VecDeque::new(),
             pending_commands: VecDeque::new(),
+            compaction_accepted_prompts: BTreeSet::new(),
             pending_results: VecDeque::new(),
             compaction_terminal_this_tick: BTreeMap::new(),
             unobserved_mutation: false,

@@ -303,14 +303,12 @@ impl Runtime {
                 // Automatic overflow compaction: ONLY when auto_compact_on_overflow == true,
                 // zero partial output was emitted downstream, and this run has not already
                 // attempted overflow compaction (prevents ContextOverflow infinite loops).
-                let can_overflow_compact = finalize.is_none()
-                    && failure_kind == ModelFailureKind::ContextOverflow
+                let overflow_trigger = failure_kind == ModelFailureKind::ContextOverflow
                     && !model_res.emitted_partial_output
                     && self.config.compaction_policy.auto_compact_on_overflow
                     && run.overflow_compactions == 0;
-
-                if can_overflow_compact {
-                    let can_plan = plan_compaction(
+                let can_plan_overflow = overflow_trigger
+                    && plan_compaction(
                         &thread.transcript,
                         thread.leaf_id,
                         thread.system_prompt.as_ref(),
@@ -319,7 +317,15 @@ impl Runtime {
                     .ok()
                     .flatten()
                     .is_some();
-                    if can_plan && let Some(mut suspended_run) = thread.active_run.take() {
+                // Finalization cannot start compaction: leave the run active so finalize
+                // settles it by shutdown instead of reporting a fabricated failure.
+                if finalize.is_some() && can_plan_overflow {
+                    return;
+                }
+                let can_overflow_compact = finalize.is_none() && can_plan_overflow;
+
+                if can_overflow_compact {
+                    if let Some(mut suspended_run) = thread.active_run.take() {
                         suspended_run.holds_slot = false;
                         suspended_run.run_timeout.pause(now);
                         suspended_run.needs_model_dispatch = false;
@@ -351,10 +357,14 @@ impl Runtime {
 
                 let retries_remaining =
                     run.attempt.saturating_sub(1) < self.config.model_retry_policy.max_retries;
-                let can_retry = finalize.is_none()
-                    && !model_res.emitted_partial_output
+                let would_retry = !model_res.emitted_partial_output
                     && failure_kind.is_retryable()
                     && retries_remaining;
+                // Finalization forbids retries; leave the run active to settle by shutdown.
+                if finalize.is_some() && would_retry {
+                    return;
+                }
+                let can_retry = finalize.is_none() && would_retry;
 
                 if can_retry {
                     let failed_attempt = run.attempt;

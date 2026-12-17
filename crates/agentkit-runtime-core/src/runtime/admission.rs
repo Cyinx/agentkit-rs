@@ -260,11 +260,16 @@ impl Runtime {
         &mut self,
         command: RuntimeCommand,
         now: LogicalTime,
-        finalizing: bool,
+        finalize: Option<&str>,
         output: &mut StepOutput,
     ) {
         let command_id = command.command_id().clone();
         let thread_id = command.thread_id().clone();
+        let compaction_queued_prompt = if let RuntimeCommand::Prompt(prompt) = &command {
+            self.compaction_accepted_prompts.remove(&prompt.command_id)
+        } else {
+            false
+        };
 
         // Re-validate against the post-preemption state of this step. Two commands decide for
         // themselves inside their handler instead: a Prompt accepted while the thread was
@@ -286,7 +291,27 @@ impl Runtime {
         let error = match rejection {
             Some(error) => Some(error),
             None => match command {
-                RuntimeCommand::Prompt(cmd) => self.handle_prompt(cmd, now, output).err(),
+                RuntimeCommand::Prompt(cmd) => {
+                    // A Prompt accepted while Compacting stays a queued input if a same-step
+                    // compaction completion made the thread idle again during finalization.
+                    if let Some(reason) = finalize
+                        && compaction_queued_prompt
+                        && self
+                            .compaction_terminal_this_tick
+                            .get(&cmd.thread_id)
+                            .is_none()
+                        && self
+                            .threads
+                            .get(&cmd.thread_id)
+                            .is_some_and(|thread| thread.status != ThreadStatus::Compacting)
+                    {
+                        self.settle_compaction_queued_prompt(cmd, reason, now, output);
+                        Ok(())
+                    } else {
+                        self.handle_prompt(cmd, now, output)
+                    }
+                    .err()
+                }
                 RuntimeCommand::Steer(cmd) => self.handle_steer(cmd, now, output).err(),
                 RuntimeCommand::FollowUp(cmd) => self.handle_follow_up(cmd, now, output).err(),
                 RuntimeCommand::SetSystemPrompt(cmd) => {
@@ -301,7 +326,7 @@ impl Runtime {
                 }
                 RuntimeCommand::Wait(cmd) => self.handle_wait_command(cmd, now, output).err(),
                 // Finalization must not start new compaction work.
-                RuntimeCommand::Compact(_) if finalizing => Some(CoreError::Finalizing {
+                RuntimeCommand::Compact(_) if finalize.is_some() => Some(CoreError::Finalizing {
                     command: "compact".to_string(),
                 }),
                 RuntimeCommand::Compact(cmd) => self.handle_compact(cmd, now, output).err(),

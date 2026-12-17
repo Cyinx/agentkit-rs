@@ -156,6 +156,10 @@ pub struct Runtime {
     main_slot_queue: VecDeque<ThreadId>,
     sub_slot_queue: VecDeque<ThreadId>,
     pending_commands: VecDeque<RuntimeCommand>,
+    /// Prompts accepted while their thread was `Compacting` and not yet applied. Finalization
+    /// settles these by command id if a same-step compaction completion makes the thread idle
+    /// again, instead of inventing a new Run.
+    compaction_accepted_prompts: BTreeSet<CommandId>,
     pending_results: VecDeque<OperationResult>,
     compaction_terminal_this_tick: BTreeMap<ThreadId, RunOutcome>,
     /// Set when durable state moved without leaving a trace in the step output (for example a
@@ -177,6 +181,7 @@ impl Runtime {
             main_slot_queue: VecDeque::new(),
             sub_slot_queue: VecDeque::new(),
             pending_commands: VecDeque::new(),
+            compaction_accepted_prompts: BTreeSet::new(),
             pending_results: VecDeque::new(),
             compaction_terminal_this_tick: BTreeMap::new(),
             unobserved_mutation: false,
@@ -254,6 +259,12 @@ impl Runtime {
             command_id: command.command_id().clone(),
             thread_id,
         };
+        if matches!(&command, RuntimeCommand::Prompt(_))
+            && self.threads[&ack.thread_id].status == ThreadStatus::Compacting
+        {
+            self.compaction_accepted_prompts
+                .insert(ack.command_id.clone());
+        }
         self.pending_commands.push_back(command);
         Ok(ack)
     }
@@ -461,24 +472,23 @@ impl Runtime {
             }
         }
 
-        let finalizing = finalize_reason.is_some();
         for cmd in abort_close_commands {
-            self.apply_command(cmd, logical_time, finalizing, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
         }
         for cmd in resolve_approval_commands {
-            self.apply_command(cmd, logical_time, finalizing, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
         }
         for res in non_model_results {
             self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
         }
         for cmd in mid_run_commands {
-            self.apply_command(cmd, logical_time, finalizing, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
         }
         for res in model_results {
             self.apply_operation_result(res, logical_time, finalize_reason, &mut output);
         }
         for cmd in normal_commands {
-            self.apply_command(cmd, logical_time, finalizing, &mut output);
+            self.apply_command(cmd, logical_time, finalize_reason, &mut output);
         }
 
         // Phase 5: Grant available concurrency slots (FIFO) and advance threads

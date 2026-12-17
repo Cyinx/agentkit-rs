@@ -60,36 +60,49 @@ impl Runtime {
             }
 
             if let Some(run) = active_run {
-                self.remove_slot_waiter(&tid);
-                if let Some(thread) = self.threads.get_mut(&tid)
-                    && thread.status != ThreadStatus::Closed
+                // A completed run-interrupting tool has already delivered its natural terminal
+                // result; finalization must pair the batch and keep `InputRequired` rather than
+                // turning it into a shutdown abort.
+                if run
+                    .tool_batch
+                    .as_ref()
+                    .is_some_and(|batch| batch.interrupted_by_tool.is_some())
+                    && run.pending_steers.is_empty()
                 {
-                    thread.status = ThreadStatus::Idle;
+                    self.remove_slot_waiter(&tid);
+                    self.finalize_interrupted_run(&tid, run, now, output);
+                } else {
+                    self.remove_slot_waiter(&tid);
+                    if let Some(thread) = self.threads.get_mut(&tid)
+                        && thread.status != ThreadStatus::Closed
+                    {
+                        thread.status = ThreadStatus::Idle;
+                    }
+                    let (run_id, step_id, trigger_command_id) =
+                        (run.run_id, run.step_id, run.trigger_command_id.clone());
+                    let side_effect_status = self.cancel_active_run(
+                        &tid,
+                        run,
+                        "aborted",
+                        reason,
+                        IssuedOpStatus::Cancelled,
+                        Some(reason.to_string()),
+                        now,
+                        output,
+                    );
+                    self.settle_run_draining_queue(
+                        &tid,
+                        run_id,
+                        step_id,
+                        &trigger_command_id,
+                        RunOutcome::Aborted {
+                            reason: Some(reason.to_string()),
+                            side_effect_status,
+                        },
+                        now,
+                        output,
+                    );
                 }
-                let (run_id, step_id, trigger_command_id) =
-                    (run.run_id, run.step_id, run.trigger_command_id.clone());
-                let side_effect_status = self.cancel_active_run(
-                    &tid,
-                    run,
-                    "aborted",
-                    reason,
-                    IssuedOpStatus::Cancelled,
-                    Some(reason.to_string()),
-                    now,
-                    output,
-                );
-                self.settle_run_draining_queue(
-                    &tid,
-                    run_id,
-                    step_id,
-                    &trigger_command_id,
-                    RunOutcome::Aborted {
-                        reason: Some(reason.to_string()),
-                        side_effect_status,
-                    },
-                    now,
-                    output,
-                );
             } else if status == ThreadStatus::WaitingAgents
                 && let Some(thread) = self.threads.get_mut(&tid)
             {
@@ -112,6 +125,72 @@ impl Runtime {
             self.sub_slot_queue.clear();
             self.unobserved_mutation = true;
         }
+    }
+
+    /// Completes a batch whose run-interrupting tool already succeeded: no new operation is
+    /// needed, trailing calls are settled as skipped, and the run keeps its natural
+    /// `InputRequired` terminal state.
+    fn finalize_interrupted_run(
+        &mut self,
+        tid: &ThreadId,
+        mut run: ActiveRun,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) {
+        let Some(mut batch) = run.tool_batch.take() else {
+            return;
+        };
+        let adv = batch.advance(
+            crate::tool_batch::BatchExecContext {
+                runtime_incarnation: self.runtime_incarnation,
+                thread_id: tid,
+                run_id: run.run_id,
+                step_id: run.step_id,
+            },
+            &mut self.counters,
+        );
+        debug_assert!(
+            adv.dispatches.is_empty() && adv.interrupted_run && adv.ready_to_commit,
+            "run-interrupting tool finalization must not emit new operations"
+        );
+        let (run_id, step_id, trigger_command_id) =
+            (run.run_id, run.step_id, run.trigger_command_id.clone());
+        for payload in adv.events {
+            output.events.push(self.durable_event(
+                tid.clone(),
+                Some(trigger_command_id.clone()),
+                Some(run_id),
+                Some(step_id),
+                now,
+                payload,
+            ));
+        }
+        let last_entry_id = self.commit_tool_batch_to_transcript(
+            RunStepContext {
+                thread_id: tid,
+                run_id,
+                step_id,
+                trigger_cmd: &trigger_command_id,
+                now,
+            },
+            batch,
+            output,
+        );
+        if let Some(thread) = self.threads.get_mut(tid) {
+            thread.status = ThreadStatus::WaitingInput;
+            thread.active_run = None;
+        }
+        self.settle_run_keeping_queue(
+            tid,
+            run_id,
+            step_id,
+            &trigger_command_id,
+            RunOutcome::InputRequired {
+                final_entry_id: last_entry_id,
+            },
+            now,
+            output,
+        );
     }
 
     /// The only unfinished work finalization may keep is a purely quiescent, still-valid
