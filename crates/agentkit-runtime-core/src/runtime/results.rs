@@ -8,9 +8,9 @@ impl Runtime {
         &mut self,
         result: OperationResult,
         now: LogicalTime,
+        finalize: Option<&str>,
         output: &mut StepOutput,
     ) {
-        finalize: Option<&str>,
         // Stale incarnation: idempotently ignore + emit diagnostic event.
         if result.runtime_incarnation < self.runtime_incarnation {
             self.emit_ignored_result(&result, IgnoredResultReason::StaleIncarnation, now, output);
@@ -42,9 +42,9 @@ impl Runtime {
                     result.operation_id,
                     model_res,
                     now,
+                    finalize,
                     output,
                 );
-                    finalize,
             }
             OperationResultPayload::AuthorizeTool(auth_res) => {
                 self.handle_authorize_tool_result(
@@ -70,9 +70,9 @@ impl Runtime {
                     result.operation_id,
                     comp_res,
                     now,
+                    finalize,
                     output,
                 );
-                    finalize,
             }
         }
     }
@@ -155,9 +155,9 @@ impl Runtime {
         operation_id: OperationId,
         model_res: ModelOperationResult,
         now: LogicalTime,
+        finalize: Option<&str>,
         output: &mut StepOutput,
     ) {
-        finalize: Option<&str>,
         let Some(thread) = self.threads.get_mut(&thread_id) else {
             return;
         };
@@ -220,6 +220,7 @@ impl Runtime {
                             entry_id,
                             response.usage,
                             now,
+                            finalize,
                             output,
                         );
                     }
@@ -240,7 +241,6 @@ impl Runtime {
                         ToolBatch::new(
                             tool_calls,
                             &self.config.tools,
-                            finalize,
                             self.config.tool_authorization_mode,
                             self.config.enable_collab_tools,
                             assistant_entry_id,
@@ -395,6 +395,7 @@ impl Runtime {
         assistant_entry_id: EntryId,
         response_usage: Option<TokenUsage>,
         now: LogicalTime,
+        finalize: Option<&str>,
         output: &mut StepOutput,
     ) {
         if let Some(run) = self
@@ -424,7 +425,6 @@ impl Runtime {
                     run.phase = RunPhase::AwaitModel;
                     run.needs_model_dispatch = true;
 
-        finalize: Option<&str>,
                     let user_message = CanonicalMessage {
                         role: MessageRole::User,
                         content: follow_up.content,
