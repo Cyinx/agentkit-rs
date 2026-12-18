@@ -4,6 +4,24 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Breaking changes
+
+- Public event, view, receipt, and step-output types have new fields and enum variants. Update struct literals and exhaustive matches. Prefer the `OperationResult` constructors for tool receipts.
+- Model responses must agree with the assistant message's ordered tool calls. Use `ModelResponse::from_message` for canonical messages or `ModelResponse::from_legacy_tool_calls` for providers that supply a separate list. Conflicts fail the model operation before tool authorization.
+- Recovery rejects missing entries, broken tool groups, and inconsistent checkpoint windows. Hosts must supply the complete active windows.
+
+### Added
+
+- `CallRef` identifies a call across recovery and forks. `OpRef` identifies an operation in one runtime incarnation. `StepOutput` reports each call's first terminal outcome and bounded run summaries, including verified evidence and remaining uncertainty.
+- `Runtime::checkpoint_v3` and `Runtime::recover_v3` preserve execution identities, summaries, and coverage. Existing v2 APIs remain available. `checkpoint::decode_checkpoint_envelope` reads either version and marks incomplete legacy coverage.
+- `Runtime::step_with_mode` supports finalization without starting new work. `Runtime::step_with_proofs` accepts host evidence for operations that never started. A write-blocked batch drains in-flight work before settling.
+
+### Fixed
+
+- Work that becomes runnable after a concurrency slot is freed can advance in the same step. Shutdown settles buffered inputs and preserves completed tool outcomes.
+
 ## [0.3.0] - 2026-12-15
 
 **No API is removed relative to `0.2.0`.** One block reads differently: a `thinking` block is `ContentBlock::Thinking`, no longer `Unknown`.

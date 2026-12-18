@@ -17,9 +17,9 @@ The `Store` trait, the SQLite adapter, and the Tokio `Host` that shipped in `0.1
 ## Why a Pure Loop
 
 - **Zero hidden dependencies (`#![forbid(unsafe_code)]`)**: no Tokio, SQLite, filesystem, network, randomness, system clocks, locks, or user callbacks. Feed commands, receipts, and a monotonic `LogicalTime` to replay any scenario byte-for-byte; the `tests/workspace-audit` crate enforces this on every `cargo test --workspace`.
-- **One step, one delta**: `Runtime::step` returns a `StepOutput` with everything that changed — `command_outcomes`, `new_threads`, `new_entries`, `operations`, `events`, `next_wakeup`, and `state_changed`. The caller decides how to make that delta durable.
+- **One step, one delta**: `Runtime::step` returns a `StepOutput` with `command_outcomes`, `new_threads`, `new_entries`, `operations`, `events`, `call_facts`, `run_fact_updates`, `next_wakeup`, and `state_changed`. Persist execution facts alongside each step before dispatching work.
 - **Exactly one outcome per command**: a command accepted by `ingest_command` always produces `CommandOutcome::Admitted` or `CommandOutcome::Rejected`, even when a same-step `Abort` or `CloseThread` preempts it.
-- **O(1) checkpoints**: `Runtime::checkpoint` never copies transcript bodies, and after a `Compaction` the superseded prefix is trimmed from memory. `Runtime::recover` rebuilds from a checkpoint plus the surviving windows without ever replaying a model call or a tool.
+- **Bounded execution summaries**: `Runtime::checkpoint_v3` preserves run summaries and active execution identities without copying transcript bodies. Restore with `Runtime::recover_v3` and the surviving transcript windows. The runtime never replays a model call or tool on recovery.
 - **Single-entry human approvals**: `Operation::AuthorizeTool` handles policy and argument rewriting before freezing the RFC 8785 (JCS) `args_hash`; human decisions return only through `RuntimeCommand::ResolveApproval`.
 - **Mid-run steering & collaboration**: the `Prompt` / `Steer` / `FollowUp` matrix, run-interrupting tools, and built-in sequential `spawn_agent` / `wait_agents` / `close_agent` on a pure in-memory thread graph.
 
@@ -44,7 +44,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), an
 
 ```toml
 [dependencies]
-agentkit-runtime-core = "0.2"
+agentkit-runtime-core = "0.4"
 ```
 
 ## Quickstart
@@ -135,10 +135,11 @@ cargo run -p agentkit-runtime-core --example readme_quickstart
 | `attach_thread(spec)` | Registers a root (or explicitly parented) `Thread` with optional pinned history and returns its `ThreadView`. It mutates durable state (the thread registry and possibly `next_entry_id`); the caller persists the checkpoint and `spec.initial_entries`. |
 | `ingest_command(cmd)` | Validates eagerly, then buffers. An `Err` means the command was never buffered. |
 | `ingest_result(result)` | Checks protocol integrity, then buffers. A receipt that merely lost an async race (stale, late, duplicate) is accepted and reported as a `Diagnostic` event in the next step. |
-| `step(logical_time)` | The only per-tick state-advancing call. Returns that tick's complete `StepOutput`. |
+| `step(logical_time)` | Advance the state machine and return that tick's complete `StepOutput`. |
+| `step_with_mode` / `step_with_proofs` | Finalize without dispatching more work, or supply host proofs that specific tool operations have never started. |
 | `inspect_thread` / `inspect_graph` / `pending_approvals` | Read-only views. |
-| `checkpoint()` | O(1) `CoreCheckpoint` without transcript bodies. |
-| `recover(config, checkpoint, active_entries, time, policy)` | Rebuilds a `Runtime` after a crash without replaying external work. |
+| `checkpoint_v3()` / `recover_v3(...)` | Preserve execution identities and bounded run summaries. Use `checkpoint::decode_checkpoint_envelope` to read v2 or v3. |
+| `checkpoint()` / `recover(...)` | Legacy v2 checkpoint path. Its coverage of past execution effects is incomplete. |
 
 A durable `Host` commits the `StepOutput` of every step that reports `state_changed == true` before it dispatches `operations` or releases `events`.
 
