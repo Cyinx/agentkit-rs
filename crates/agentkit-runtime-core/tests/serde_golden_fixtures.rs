@@ -10,19 +10,19 @@ use agentkit_runtime_core::{
     AbortCommand, ApprovalRejectionAction, ApprovalResolutionOutcome, AttachThreadSpec,
     AuthorizeToolOperationResult, BlobRef, CallDisposition, CancelOperation, CanonicalMessage,
     ChildNotice, CloseAgentArgs, CommandAck, CommandId, CommandOutcome, CompactionOperationResult,
-    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, CoreCheckpoint, CoreError,
-    DurabilityClass, EntryId, GraphView, IdCounters, IgnoredResultReason, LogicalTime, MessageRole,
-    ModelFailureKind, ModelOperationResult, ModelResponse, ModelRetryPolicy, Operation,
-    OperationError, OperationErrorKind, OperationId, OperationKind, OperationResult,
-    OperationResultPayload, PendingApprovalView, PromptCommand, RecoveryPolicy, RemainingEffect,
-    RequestApprovalOperation, ResolveApprovalCommand, RunFacts, RunId, RunOutcome, RunPhase,
-    RunTimeoutCheckpoint, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeEventPayload,
-    RuntimeIncarnation, SCHEMA_VERSION, SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode,
-    StepId, StepOutput, SystemPrompt, ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId,
-    ThreadStatus, ThreadSummary, ThreadView, TokenUsage, ToolAuthorizationDecision,
-    ToolAuthorizationMode, ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind,
-    ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus,
-    WaitResult, WaitTargetSnapshot, WaitView, jcs_canonicalize,
+    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, ControlTarget,
+    CoreCheckpoint, CoreError, DurabilityClass, EntryId, GraphView, IdCounters,
+    IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind, ModelOperationResult,
+    ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationErrorKind, OperationId,
+    OperationKind, OperationResult, OperationResultPayload, PendingApprovalView, PromptCommand,
+    RecoveryPolicy, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand, RunFacts,
+    RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand, RuntimeConfig, RuntimeEvent,
+    RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION, SessionId, SideEffectStatus,
+    SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt, ThreadCheckpoint,
+    ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary, ThreadView, TokenUsage,
+    ToolAuthorizationDecision, ToolAuthorizationMode, ToolAuthorizationOutcome, ToolCall,
+    ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitAgentsArgs,
+    WaitMode, WaitOutcomeStatus, WaitResult, WaitTargetSnapshot, WaitView, jcs_canonicalize,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,11 +83,62 @@ fn assert_schema_keys_snake_case(value: &Value, path: &str) {
 }
 
 #[test]
+fn golden_control_targets_roundtrip_flat_and_canonical() {
+    let targets = vec![
+        ControlTarget::run(
+            SessionId::new("sess-golden"),
+            ThreadId::new("root"),
+            RuntimeIncarnation(0),
+            RunId(0),
+        ),
+        ControlTarget::run(
+            SessionId::new("sess-golden"),
+            ThreadId::new("root"),
+            RuntimeIncarnation(u64::MAX),
+            RunId(u64::MAX),
+        ),
+        serde_json::from_value(json!({
+            "kind": "compaction",
+            "session_id": "sess-golden",
+            "thread_id": "root",
+            "runtime_incarnation": "3",
+            "operation_id": "9007199254740993"
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "kind": "wait",
+            "session_id": "sess-golden",
+            "thread_id": "root",
+            "runtime_incarnation": "4",
+            "command_id": "wait-original"
+        }))
+        .unwrap(),
+    ];
+    let rendered = pretty(&targets);
+    check_golden("control_targets.json", &rendered);
+    let reparsed: Vec<ControlTarget> = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(reparsed, targets);
+    assert!(reparsed[0].is_run());
+    assert!(!reparsed[2].is_run());
+    assert!(!reparsed[3].is_run());
+    assert_schema_keys_snake_case(&serde_json::to_value(&targets).unwrap(), "control_targets");
+}
+
+#[test]
 fn golden_commands_roundtrip_and_uniform_snake_case() {
     let expected_json: Value = serde_json::from_str(COMMANDS_GOLDEN).expect("valid fixture");
     let commands: Vec<RuntimeCommand> =
         serde_json::from_str(COMMANDS_GOLDEN).expect("deserialize RuntimeCommand golden");
     assert_eq!(commands.len(), 9);
+    for (command, wire) in commands.iter().zip(expected_json.as_array().unwrap()) {
+        assert_eq!(
+            command
+                .control_target()
+                .map(|target| serde_json::to_value(target).unwrap()),
+            wire.get("target").cloned(),
+            "only Abort, Steer and FollowUp carry control targets"
+        );
+    }
 
     let reserialized = serde_json::to_value(&commands).expect("reserialize commands");
     assert_eq!(reserialized, expected_json);
@@ -258,7 +309,7 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
 
     assert_eq!(parsed.events.len(), 9);
     assert_eq!(parsed.run_outcomes.len(), 5);
-    assert_eq!(parsed.core_errors.len(), 29);
+    assert_eq!(parsed.core_errors.len(), 30);
 
     // Every CoreError variant's serialized JSON `"code"` MUST match `CoreError::code()` 1-to-1.
     for err in &parsed.core_errors {
@@ -332,20 +383,30 @@ fn missing_null_and_default_semantics_are_distinguished_across_core_types() {
     );
 
     // Explicit "" for Option<String> MUST remain Some(""), distinct from missing/null!
+    let abort_target = json!({
+        "kind": "run",
+        "session_id": "sess-1",
+        "thread_id": "root",
+        "runtime_incarnation": "1",
+        "run_id": "1"
+    });
     let abort_missing: AbortCommand = serde_json::from_value(json!({
         "command_id": "c1",
-        "thread_id": "root"
+        "thread_id": "root",
+        "target": abort_target
     }))
     .unwrap();
     let abort_null: AbortCommand = serde_json::from_value(json!({
         "command_id": "c1",
         "thread_id": "root",
+        "target": abort_target,
         "reason": null
     }))
     .unwrap();
     let abort_empty: AbortCommand = serde_json::from_value(json!({
         "command_id": "c1",
         "thread_id": "root",
+        "target": abort_target,
         "reason": ""
     }))
     .unwrap();
@@ -617,6 +678,7 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             child_thread_ids: Vec::new(),
             status: ThreadStatus::Idle,
             active_run_id: None,
+            control_target: None,
             leaf_id: Some(EntryId(1)),
             system_prompt_version: Some(1),
             last_run_facts: None,
@@ -2099,6 +2161,12 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 child_thread_ids: vec![child.clone()],
                 status: ThreadStatus::WaitingAgents,
                 active_run_id: Some(RunId(5)),
+                control_target: Some(ControlTarget::run(
+                    SessionId::new("sess-rich-recover"),
+                    root.clone(),
+                    RuntimeIncarnation(3),
+                    RunId(5),
+                )),
                 leaf_id: Some(EntryId(7)),
                 system_prompt_version: Some(2),
                 last_run_facts: None,
@@ -2113,6 +2181,12 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 child_thread_ids: Vec::new(),
                 status: ThreadStatus::WaitingApproval,
                 active_run_id: Some(RunId(6)),
+                control_target: Some(ControlTarget::run(
+                    SessionId::new("sess-rich-recover"),
+                    child.clone(),
+                    RuntimeIncarnation(3),
+                    RunId(6),
+                )),
                 leaf_id: Some(EntryId(7)),
                 system_prompt_version: None,
                 last_run_facts: None,

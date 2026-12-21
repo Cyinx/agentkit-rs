@@ -416,6 +416,10 @@ fn abort_with_proof_settles_run_tool_not_started_and_later_intercept_receipt_is_
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-1"),
             thread_id: call.root.clone(),
+            target: call
+                .runtime
+                .control_target(&call.root)
+                .expect("active run target"),
             reason: Some("stop now".to_string()),
         }))
         .expect("abort command");
@@ -576,6 +580,10 @@ fn proof_only_changes_exact_matching_running_call_in_a_batch() {
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-batch"),
             thread_id: batch.root.clone(),
+            target: batch
+                .runtime
+                .control_target(&batch.root)
+                .expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .expect("abort");
@@ -683,6 +691,10 @@ fn proofs_do_not_leak_across_steps_and_stale_or_foreign_proofs_are_ignored() {
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-plain"),
             thread_id: plain.root.clone(),
+            target: plain
+                .runtime
+                .control_target(&plain.root)
+                .expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .expect("abort");
@@ -706,6 +718,10 @@ fn proofs_do_not_leak_across_steps_and_stale_or_foreign_proofs_are_ignored() {
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-stale"),
             thread_id: stale.root.clone(),
+            target: stale
+                .runtime
+                .control_target(&stale.root)
+                .expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .expect("abort");
@@ -819,6 +835,10 @@ fn explicit_not_started_error_uses_proof_and_never_rewrites_normal_receipts() {
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-after-result"),
             thread_id: normal_ok.root.clone(),
+            target: normal_ok
+                .runtime
+                .control_target(&normal_ok.root)
+                .expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .expect("abort");
@@ -972,6 +992,7 @@ fn proof_does_not_attach_execution_to_unissued_approval_identity() {
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-approval"),
             thread_id: root.clone(),
+            target: runtime.control_target(&root).expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .expect("abort");
@@ -997,16 +1018,19 @@ fn proof_does_not_attach_execution_to_unissued_approval_identity() {
 #[test]
 fn forged_rpc_command_fields_cannot_supply_a_never_started_proof() {
     let mut call = start_running_write("ns-forged-rpc", None);
-    let forged = json!({
+    let command = json!({
         "kind": "abort",
         "command_id": "abort-forged",
         "thread_id": "root",
+        "target": call.runtime.control_target(&call.root).unwrap(),
         "reason": "forged stop",
-        "never_started": [call.op_ref.clone()],
-        "proofs": [call.op_ref.clone()],
     });
-    let command: RuntimeCommand =
-        serde_json::from_value(forged).expect("unknown fields do not create a proof channel");
+    for field in ["never_started", "proofs"] {
+        let mut forged = command.clone();
+        forged[field] = json!([call.op_ref]);
+        assert!(serde_json::from_value::<RuntimeCommand>(forged).is_err());
+    }
+    let command: RuntimeCommand = serde_json::from_value(command).unwrap();
     call.runtime
         .ingest_command(command)
         .expect("abort command admitted as ordinary abort");

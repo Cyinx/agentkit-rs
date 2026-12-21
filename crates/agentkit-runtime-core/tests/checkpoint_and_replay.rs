@@ -728,6 +728,7 @@ fn execute_deterministic_replay_trace() -> ReplayTranscript {
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("cmd-abort-child"),
         thread_id: child_id.clone(),
+        target: rt.control_target(&child_id).expect("active run target"),
         reason: Some("no_longer_needed".to_string()),
     }))
     .unwrap();

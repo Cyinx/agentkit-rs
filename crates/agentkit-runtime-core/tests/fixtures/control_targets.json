@@ -1,0 +1,30 @@
+[
+  {
+    "session_id": "sess-golden",
+    "thread_id": "root",
+    "runtime_incarnation": "0",
+    "kind": "run",
+    "run_id": "0"
+  },
+  {
+    "session_id": "sess-golden",
+    "thread_id": "root",
+    "runtime_incarnation": "18446744073709551615",
+    "kind": "run",
+    "run_id": "18446744073709551615"
+  },
+  {
+    "session_id": "sess-golden",
+    "thread_id": "root",
+    "runtime_incarnation": "3",
+    "kind": "compaction",
+    "operation_id": "9007199254740993"
+  },
+  {
+    "session_id": "sess-golden",
+    "thread_id": "root",
+    "runtime_incarnation": "4",
+    "kind": "wait",
+    "command_id": "wait-original"
+  }
+]

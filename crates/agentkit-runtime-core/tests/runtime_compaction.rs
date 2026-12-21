@@ -211,6 +211,7 @@ fn single_path_manual_compaction_preserves_pinned_system_prompt_and_complete_tra
     rt.ingest_command(RuntimeCommand::Abort(agentkit_runtime_core::AbortCommand {
         command_id: CommandId::new("abort-m3"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("stop after tool group".to_string()),
     }))
     .expect("abort m3");
@@ -722,6 +723,7 @@ fn stale_and_mismatched_compaction_results_are_rejected_or_ignored_without_branc
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-c2"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active compaction target"),
         reason: Some("cancel c2".to_string()),
     }))
     .expect("abort c2");
@@ -978,6 +980,8 @@ fn compacting_admission_queues_prompts_and_child_notices_rejects_steer_followup_
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("s-compact"),
             root.clone(),
+            rt.control_target(&root)
+                .expect("standalone compaction target"),
             "no steer"
         )))
         .unwrap_err(),
@@ -992,6 +996,8 @@ fn compacting_admission_queues_prompts_and_child_notices_rejects_steer_followup_
             agentkit_runtime_core::FollowUpCommand::text(
                 CommandId::new("f-compact"),
                 root.clone(),
+                rt.control_target(&root)
+                    .expect("standalone compaction target"),
                 "no followup"
             )
         ))
@@ -1576,6 +1582,7 @@ fn compaction_failure_timeout_and_abort_closure_retains_child_notices_and_settle
                     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
                         command_id: CommandId::new("abort-compaction"),
                         thread_id: root.clone(),
+                        target: rt.control_target(&root).expect("active compaction target"),
                         reason: Some("user aborted compaction".to_string()),
                     }))
                     .expect("ingest abort");

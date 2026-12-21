@@ -16,6 +16,17 @@ impl Runtime {
         command: &RuntimeCommand,
     ) -> Result<(), CoreError> {
         let tid = &thread.thread_id;
+        // Never reinterpret an expired control as a command for the next Run on this Thread.
+        if let Some(target) = command.control_target()
+            && thread
+                .control_target(&self.config.session_id, self.runtime_incarnation)
+                .as_ref()
+                != Some(target)
+        {
+            return Err(CoreError::ControlTargetChanged {
+                thread_id: tid.clone(),
+            });
+        }
         // Only one of Prompt / Wait / Compact may be buffered for a thread in the same step.
         let conflicts_with_buffered = |c: &RuntimeCommand| {
             matches!(c, RuntimeCommand::Prompt(p) if &p.thread_id == tid)
@@ -86,24 +97,16 @@ impl Runtime {
                 ThreadStatus::Closed => Err(closed()),
                 _ => Ok(()),
             },
-            RuntimeCommand::Abort(_) => match thread.status {
-                ThreadStatus::Running
-                | ThreadStatus::WaitingApproval
-                | ThreadStatus::WaitingAgents
-                | ThreadStatus::Compacting => Ok(()),
-                other => Err(invalid_state(other)),
-            },
-            RuntimeCommand::Steer(_) | RuntimeCommand::FollowUp(_) => match thread.status {
-                ThreadStatus::Running
-                | ThreadStatus::WaitingApproval
-                | ThreadStatus::WaitingAgents
-                    if thread.active_run.is_some() =>
-                {
+            // Abort can address any matching target, but a suspended Run or standalone
+            // operation cannot receive new user input.
+            RuntimeCommand::Abort(_) => Ok(()),
+            RuntimeCommand::Steer(_) | RuntimeCommand::FollowUp(_) => {
+                if thread.active_run.is_some() {
                     Ok(())
+                } else {
+                    Err(invalid_state(thread.status))
                 }
-                ThreadStatus::Closed => Err(closed()),
-                other => Err(invalid_state(other)),
-            },
+            }
             RuntimeCommand::ResolveApproval(cmd) => self.validate_resolve_approval(thread, cmd),
             RuntimeCommand::CloseThread(_) => match thread.status {
                 ThreadStatus::Closed => Err(closed()),

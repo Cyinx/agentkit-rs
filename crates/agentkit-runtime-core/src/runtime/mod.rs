@@ -18,10 +18,10 @@ use crate::compaction::{
 use crate::error::{
     CoreError, ModelFailureKind, OperationError, OperationErrorKind, SideEffectStatus,
 };
-use crate::identity::OpRef;
+use crate::identity::{ControlTarget, OpRef};
 use crate::ids::{
-    CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId,
-    ThreadId, ToolCallId,
+    CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId,
+    StepId, ThreadId, ToolCallId,
 };
 use crate::protocol::{
     AbortCommand, ApprovalRejectionAction, AuthorizeToolOperationResult, CancelOperation,
@@ -555,6 +555,13 @@ impl Runtime {
         Some(view)
     }
 
+    /// Returns the exact control target currently exposed for `thread_id` without cloning the
+    /// thread graph or transcript. Hosts must recheck this before installing cancellation guards.
+    pub fn control_target(&self, thread_id: &ThreadId) -> Option<ControlTarget> {
+        let thread = self.threads.get(thread_id)?;
+        thread.control_target(&self.config.session_id, self.runtime_incarnation)
+    }
+
     /// Read-only projection of all currently pending human approvals across all threads,
     /// in deterministic `(ThreadId, call_index)` order.
     pub fn pending_approvals(&self) -> Vec<PendingApprovalView> {
@@ -600,6 +607,8 @@ impl Runtime {
                 child_thread_ids: children_map.remove(&thread.thread_id).unwrap_or_default(),
                 status: thread.status,
                 active_run_id: thread.active_run.as_ref().map(|r| r.run_id),
+                control_target: thread
+                    .control_target(&self.config.session_id, self.runtime_incarnation),
                 leaf_id: thread.leaf_id,
                 system_prompt_version: thread.system_prompt.as_ref().map(|s| s.version),
                 last_run_facts,

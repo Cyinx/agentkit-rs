@@ -236,6 +236,48 @@ impl ThreadState {
         project_compacted_messages(&self.transcript, self.system_prompt.as_ref())
     }
 
+    pub(super) fn control_target(
+        &self,
+        session_id: &SessionId,
+        runtime_incarnation: RuntimeIncarnation,
+    ) -> Option<ControlTarget> {
+        use crate::identity::ControlledWork;
+        let work = match self.status {
+            ThreadStatus::Compacting => {
+                let compaction = self.active_compaction.as_ref()?;
+                match &compaction.suspended_run {
+                    Some(run) => ControlledWork::Run { run_id: run.run_id },
+                    None => ControlledWork::Compaction {
+                        operation_id: compaction.operation_id,
+                    },
+                }
+            }
+            ThreadStatus::WaitingAgents if self.active_run.is_none() => {
+                let WaitSource::Command { command_id } = &self.active_wait.as_ref()?.source else {
+                    return None;
+                };
+                ControlledWork::Wait {
+                    command_id: command_id.clone(),
+                }
+            }
+            ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::WaitingAgents => {
+                ControlledWork::Run {
+                    run_id: self.active_run.as_ref()?.run_id,
+                }
+            }
+            ThreadStatus::Closed
+            | ThreadStatus::Idle
+            | ThreadStatus::WaitingInput
+            | ThreadStatus::Errored => return None,
+        };
+        Some(ControlTarget {
+            session_id: session_id.clone(),
+            thread_id: self.thread_id.clone(),
+            runtime_incarnation,
+            work,
+        })
+    }
+
     pub(super) fn has_pending_approval(&self) -> bool {
         self.active_run
             .as_ref()

@@ -51,6 +51,7 @@ fn abort_immediately_unbinds_active_run_model_with_none_side_effects_and_admits_
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-1"),
             thread_id: root.clone(),
+            target: runtime.control_target(&root).expect("active run target"),
             reason: Some("user pressed stop".to_string()),
         }))
         .expect("ingest abort");

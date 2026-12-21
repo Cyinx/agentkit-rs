@@ -8,7 +8,7 @@ use crate::collab::{SpawnMode, WaitMode, WaitResult};
 use crate::compaction::{CompactionReason, CompactionSummary};
 use crate::error::{CoreError, ModelFailureKind, OperationError, SideEffectStatus};
 use crate::hash::{jcs_canonicalize_value, sha256_hex};
-use crate::identity::{CallRef, OpRef};
+use crate::identity::{CallRef, ControlTarget, OpRef};
 use crate::ids::{
     CommandId, EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, StepId, ThreadId,
     ToolCallId,
@@ -44,46 +44,75 @@ impl PromptCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SteerCommand {
     pub command_id: CommandId,
     pub thread_id: ThreadId,
+    #[serde(deserialize_with = "deserialize_run_target")]
+    pub target: ControlTarget,
     pub content: Vec<ContentBlock>,
 }
 
 impl SteerCommand {
-    pub fn text(command_id: CommandId, thread_id: ThreadId, text: impl Into<String>) -> Self {
+    pub fn text(
+        command_id: CommandId,
+        thread_id: ThreadId,
+        target: ControlTarget,
+        text: impl Into<String>,
+    ) -> Self {
         Self {
             command_id,
             thread_id,
+            target,
             content: vec![ContentBlock::text(text)],
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct FollowUpCommand {
     pub command_id: CommandId,
     pub thread_id: ThreadId,
+    #[serde(deserialize_with = "deserialize_run_target")]
+    pub target: ControlTarget,
     pub content: Vec<ContentBlock>,
 }
 
 impl FollowUpCommand {
-    pub fn text(command_id: CommandId, thread_id: ThreadId, text: impl Into<String>) -> Self {
+    pub fn text(
+        command_id: CommandId,
+        thread_id: ThreadId,
+        target: ControlTarget,
+        text: impl Into<String>,
+    ) -> Self {
         Self {
             command_id,
             thread_id,
+            target,
             content: vec![ContentBlock::text(text)],
         }
     }
 }
 
+fn deserialize_run_target<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ControlTarget, D::Error> {
+    let target = ControlTarget::deserialize(deserializer)?;
+    if !target.is_run() {
+        return Err(serde::de::Error::custom(
+            "mid-run input requires a Run target",
+        ));
+    }
+    Ok(target)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct AbortCommand {
     pub command_id: CommandId,
     pub thread_id: ThreadId,
+    pub target: ControlTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -185,6 +214,21 @@ pub enum RuntimeCommand {
 }
 
 impl RuntimeCommand {
+    /// The execution chosen by the caller, only for commands bound to existing work.
+    pub fn control_target(&self) -> Option<&ControlTarget> {
+        match self {
+            Self::Abort(cmd) => Some(&cmd.target),
+            Self::Steer(cmd) => Some(&cmd.target),
+            Self::FollowUp(cmd) => Some(&cmd.target),
+            Self::Prompt(_)
+            | Self::SetSystemPrompt(_)
+            | Self::ResolveApproval(_)
+            | Self::CloseThread(_)
+            | Self::Compact(_)
+            | Self::Wait(_) => None,
+        }
+    }
+
     pub fn command_id(&self) -> &CommandId {
         match self {
             Self::Prompt(c) => &c.command_id,

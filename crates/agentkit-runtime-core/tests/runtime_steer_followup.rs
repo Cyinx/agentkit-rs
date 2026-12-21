@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use agentkit_runtime_core::{
     AbortCommand, ApprovalDecision, ApprovalResolutionOutcome, AttachThreadSpec, CanonicalMessage,
-    CloseThreadCommand, CommandId, CompactCommand, ContentBlock, CoreError, DurabilityClass,
-    EntryId, FollowUpCommand, IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind,
-    ModelResponse, Operation, OperationError, OperationKind, OperationResult, PromptCommand,
-    ResolveApprovalCommand, RunId, RunOutcome, RunPhase, Runtime, RuntimeCommand, RuntimeConfig,
-    RuntimeEventPayload, SessionId, SideEffectStatus, SteerCommand, StepId, ThreadId, ThreadStatus,
-    ToolAuthorizationDecision, ToolCall, ToolCallId, ToolSpec, TranscriptEntry,
-    TranscriptEntryKind,
+    CloseThreadCommand, CommandId, CompactCommand, ContentBlock, ControlTarget, CoreError,
+    DurabilityClass, EntryId, FollowUpCommand, IgnoredResultReason, LogicalTime, MessageRole,
+    ModelFailureKind, ModelResponse, Operation, OperationError, OperationKind, OperationResult,
+    PromptCommand, ResolveApprovalCommand, RunId, RunOutcome, RunPhase, Runtime, RuntimeCommand,
+    RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId, SideEffectStatus,
+    SteerCommand, StepId, ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolCall, ToolCallId,
+    ToolSpec, TranscriptEntry, TranscriptEntryKind,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +101,15 @@ fn assistant_tool_calls(calls: Vec<ToolCall>) -> ModelResponse {
     }
 }
 
+fn dummy_target(thread: &ThreadId) -> ControlTarget {
+    ControlTarget::run(
+        SessionId::new("stale-session"),
+        thread.clone(),
+        RuntimeIncarnation(1),
+        RunId(1),
+    )
+}
+
 fn runtime_with_recovered_status(status: ThreadStatus) -> (Runtime, ThreadId) {
     let session_id = SessionId::new("sess-admission-matrix");
     let root = ThreadId::new("root");
@@ -181,7 +190,7 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
     );
 
     // 1. Non-running live states (Idle, WaitingInput, Errored):
-    //    - Reject Steer & FollowUp with InvalidStateForCommand
+    //    - Reject Steer & FollowUp with ControlTargetChanged
     //    - Admit Prompt
     {
         let mut config = RuntimeConfig::new(SessionId::new("sess-live-non-running"));
@@ -198,16 +207,15 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::SteerCommand::text(
                     CommandId::new("s-idle"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 ),
             ))
             .unwrap_err();
         assert_eq!(
             err_s,
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::Idle,
-                command: "steer".to_string(),
             }
         );
         let err_f = rt
@@ -215,16 +223,15 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::FollowUpCommand::text(
                     CommandId::new("f-idle"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 ),
             ))
             .unwrap_err();
         assert_eq!(
             err_f,
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::Idle,
-                command: "follow_up".to_string(),
             }
         );
 
@@ -317,14 +324,13 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::SteerCommand::text(
                     CommandId::new("s-wi"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 )
             ))
             .unwrap_err(),
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::WaitingInput,
-                command: "steer".to_string(),
             }
         );
         assert_eq!(
@@ -332,14 +338,13 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::FollowUpCommand::text(
                     CommandId::new("f-wi"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 ),
             ))
             .unwrap_err(),
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::WaitingInput,
-                command: "follow_up".to_string(),
             }
         );
 
@@ -378,14 +383,13 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::SteerCommand::text(
                     CommandId::new("s-err"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 )
             ))
             .unwrap_err(),
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::Errored,
-                command: "steer".to_string(),
             }
         );
         assert_eq!(
@@ -393,14 +397,13 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
                 agentkit_runtime_core::FollowUpCommand::text(
                     CommandId::new("f-err"),
                     root.clone(),
+                    dummy_target(&root),
                     "no",
                 ),
             ))
             .unwrap_err(),
-            CoreError::InvalidStateForCommand {
+            CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::Errored,
-                command: "follow_up".to_string(),
             }
         );
         rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
@@ -488,11 +491,15 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
     // 3. Compacting state -> reject Steer & FollowUp (InvalidStateForCommand)
     let status = ThreadStatus::Compacting;
     let (mut rt, root) = runtime_with_recovered_status(status);
+    let target = rt
+        .control_target(&root)
+        .expect("standalone compaction target");
     assert_eq!(
         rt.ingest_command(RuntimeCommand::Steer(
             agentkit_runtime_core::SteerCommand::text(
                 CommandId::new("s-nonrun"),
                 root.clone(),
+                target.clone(),
                 "no",
             )
         ))
@@ -508,6 +515,7 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
             agentkit_runtime_core::FollowUpCommand::text(
                 CommandId::new("f-nonrun"),
                 root.clone(),
+                target,
                 "no",
             ),
         ))
@@ -519,7 +527,7 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
         }
     );
 
-    // 4. Closed -> reject Prompt, Steer, FollowUp with ThreadClosed
+    // 4. Closed -> reject Prompt with ThreadClosed; no control target survives closure.
     let status = ThreadStatus::Closed;
     let (mut rt, root) = runtime_with_recovered_status(status);
     assert_eq!(
@@ -535,31 +543,27 @@ fn admission_matrix_enforces_prompt_steer_followup_across_all_states_and_forbids
         }
     );
     assert_eq!(
-        rt.ingest_command(RuntimeCommand::Steer(
-            agentkit_runtime_core::SteerCommand::text(
-                CommandId::new("s-closed"),
-                root.clone(),
-                "no",
-            )
-        ))
+        rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
+            CommandId::new("s-closed"),
+            root.clone(),
+            dummy_target(&root),
+            "no",
+        )))
         .unwrap_err(),
-        CoreError::ThreadClosed {
-            thread_id: root.clone(),
-            status,
+        CoreError::ControlTargetChanged {
+            thread_id: root.clone()
         }
     );
     assert_eq!(
-        rt.ingest_command(RuntimeCommand::FollowUp(
-            agentkit_runtime_core::FollowUpCommand::text(
-                CommandId::new("f-closed"),
-                root.clone(),
-                "no",
-            ),
-        ))
+        rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
+            CommandId::new("f-closed"),
+            root.clone(),
+            dummy_target(&root),
+            "no",
+        )))
         .unwrap_err(),
-        CoreError::ThreadClosed {
-            thread_id: root.clone(),
-            status,
+        CoreError::ControlTargetChanged {
+            thread_id: root.clone()
         }
     );
 
@@ -596,6 +600,7 @@ fn steer_in_await_model_does_not_cancel_run_model_skips_all_returned_tool_calls_
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         steer_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "Stop! Skip editing and only explain the layout.",
     )))
     .expect("admit steer in AwaitModel");
@@ -812,12 +817,14 @@ fn steer_same_tick_with_tool_free_model_result_and_multiple_steers_preserve_fifo
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-a"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "correction A",
     )))
     .expect("steer a");
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-b"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "correction B",
     )))
     .expect("steer b");
@@ -926,6 +933,7 @@ fn steer_in_await_authorize_cancels_in_flight_authorize_tool_skips_unstarted_bat
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         steer_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "cancel writes and just report status",
     )))
     .expect("steer in AwaitAuthorize");
@@ -1073,6 +1081,7 @@ fn steer_in_await_tools_waits_for_in_flight_run_tool_skips_remaining_sequential_
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         steer_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "skip b.rs and c.rs after a.rs finishes",
     )))
     .expect("steer in AwaitTools");
@@ -1257,6 +1266,7 @@ fn steer_in_mixed_shared_batch_and_same_tick_tool_result_preserves_completed_wai
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         steer_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "pivot after s2 finishes",
     )))
     .expect("steer mixed");
@@ -1472,6 +1482,7 @@ fn steer_in_waiting_approval_exits_approval_immediately_skips_unstarted_batch_re
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         steer_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "Nevermind the shell commands, just summarize README.md",
     )))
     .expect("admit steer in WaitingApproval");
@@ -1637,6 +1648,7 @@ fn steer_in_waiting_approval_when_slot_pool_is_full_exits_approval_immediately_a
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-a-full"),
         thread_a.clone(),
+        rt.control_target(&thread_a).expect("active run target"),
         "skip shell on A",
     )))
     .expect("steer a");
@@ -1807,6 +1819,7 @@ fn steer_in_awaiting_slot_after_approval_skips_approved_ready_to_run_tool_before
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-awaiting-slot"),
         thread_a.clone(),
+        rt.control_target(&thread_a).expect("active run target"),
         "actually abort both approved & pending tools",
     )))
     .expect("steer a in AwaitingSlot");
@@ -1909,6 +1922,7 @@ fn follow_up_in_running_and_waiting_approval_never_interrupts_and_drains_fifo_on
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         fu1_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "follow-up 1: check clippy",
     )))
     .expect("admit follow_up 1");
@@ -1981,6 +1995,7 @@ fn follow_up_in_running_and_waiting_approval_never_interrupts_and_drains_fifo_on
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         fu2_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "follow-up 2: summarize",
     )))
     .expect("admit follow_up 2 in WaitingApproval");
@@ -2230,6 +2245,7 @@ fn follow_up_same_tick_with_tool_free_model_result_is_not_dropped_and_continues_
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         fu_cmd.clone(),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "question 2",
     )))
     .expect("follow_up admitted before step");
@@ -2326,18 +2342,21 @@ fn steer_takes_priority_over_queued_follow_ups_without_losing_follow_up_fifo_ord
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         CommandId::new("fu-1"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "follow-up first",
     )))
     .expect("fu-1");
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         CommandId::new("fu-2"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "follow-up second",
     )))
     .expect("fu-2");
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-urgent"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "urgent steer now",
     )))
     .expect("steer");
@@ -2460,18 +2479,21 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("s1"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "steer",
         )))
         .expect("steer");
         rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
             CommandId::new("f1"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "followup",
         )))
         .expect("fu");
         rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("a1"),
             thread_id: root.clone(),
+            target: rt.control_target(&root).expect("active run target"),
             reason: Some("stop all".to_string()),
         }))
         .expect("abort");
@@ -2550,6 +2572,7 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("steer-now"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "cancel rm",
         )))
         .expect("steer");
@@ -2615,12 +2638,14 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("steer-rw"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "steered during backoff",
         )))
         .expect("steer in RetryWait");
         rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
             CommandId::new("fu-rw"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "followup during backoff",
         )))
         .expect("fu in RetryWait");
@@ -2740,6 +2765,7 @@ fn edge_cases_same_tick_abort_authorize_require_approval_retry_wait_and_interrup
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("steer-ask"),
             root.clone(),
+            rt.control_target(&root).expect("active run target"),
             "use staging env directly",
         )))
         .expect("steer while ask_user running");

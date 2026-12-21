@@ -4,6 +4,12 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking changes
+
+- `AbortCommand`, `SteerCommand` and `FollowUpCommand` require an explicit `ControlTarget`. Capture `ThreadSummary::control_target` when choosing the action; a later `ControlTargetChanged` rejection never redirects the command to a successor. Checkpoint schemas are unchanged.
+
 ## [0.4.0] - 2026-12-18
 
 ### Breaking changes

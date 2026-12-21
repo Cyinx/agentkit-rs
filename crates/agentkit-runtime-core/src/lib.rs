@@ -61,7 +61,7 @@ pub use hash::{
     jcs_canonicalize, jcs_canonicalize_value, jcs_sha256_bytes, jcs_sha256_hex,
     jcs_sha256_value_bytes, jcs_sha256_value_hex, sha256_bytes, sha256_hex,
 };
-pub use identity::{CallRef, OpRef};
+pub use identity::{CallRef, ControlTarget, OpRef};
 pub use ids::{
     CommandId, EntryId, IdCounters, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId,
     StepId, ThreadId, ToolCallId,

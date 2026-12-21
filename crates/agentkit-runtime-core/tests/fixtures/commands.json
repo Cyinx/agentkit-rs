@@ -18,6 +18,13 @@
     "kind": "steer",
     "command_id": "cmd-steer-1",
     "thread_id": "root",
+    "target": {
+      "kind": "run",
+      "session_id": "sess-golden",
+      "thread_id": "root",
+      "runtime_incarnation": "0",
+      "run_id": "0"
+    },
     "content": [
       {
         "type": "text",
@@ -29,6 +36,13 @@
     "kind": "follow_up",
     "command_id": "cmd-followup-1",
     "thread_id": "root",
+    "target": {
+      "kind": "run",
+      "session_id": "sess-golden",
+      "thread_id": "root",
+      "runtime_incarnation": "0",
+      "run_id": "0"
+    },
     "content": [
       {
         "type": "text",
@@ -40,6 +54,13 @@
     "kind": "abort",
     "command_id": "cmd-abort-1",
     "thread_id": "root",
+    "target": {
+      "kind": "run",
+      "session_id": "sess-golden",
+      "thread_id": "root",
+      "runtime_incarnation": "0",
+      "run_id": "0"
+    },
     "reason": "user_cancelled"
   },
   {

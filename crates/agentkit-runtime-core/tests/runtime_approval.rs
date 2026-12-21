@@ -2046,6 +2046,7 @@ fn abort_during_waiting_approval_and_awaiting_slot_exits_immediately_and_rejects
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-1"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("user cancelled approval".to_string()),
     }))
     .expect("abort");
@@ -2192,6 +2193,7 @@ fn same_tick_abort_beats_resolve_approval_and_aborting_awaiting_slot_unblocks_ne
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-same-tick"),
         thread_id: ta.clone(),
+        target: rt.control_target(&ta).expect("active run target"),
         reason: Some("abort beats same-tick approve".to_string()),
     }))
     .expect("abort");
@@ -2252,6 +2254,7 @@ fn same_tick_abort_beats_resolve_approval_and_aborting_awaiting_slot_unblocks_ne
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-awaiting-slot"),
         thread_id: ta.clone(),
+        target: rt.control_target(&ta).expect("active run target"),
         reason: Some("cancel queued run".to_string()),
     }))
     .expect("abort A in AwaitingSlot");

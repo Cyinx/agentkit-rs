@@ -221,6 +221,7 @@ fn two_compactions_then_fork() -> (RuntimeConfig, Runtime, ThreadId, ThreadId) {
     rt.ingest_command(RuntimeCommand::Abort(agentkit_runtime_core::AbortCommand {
         command_id: CommandId::new("abort"),
         thread_id: tid("r"),
+        target: rt.control_target(&tid("r")).expect("active run target"),
         reason: None,
     }))
     .unwrap();
@@ -679,6 +680,7 @@ fn compacted_parent_fork_keeps_seed_window_start_when_parent_compacts_again() {
         rt.ingest_command(RuntimeCommand::Abort(agentkit_runtime_core::AbortCommand {
             command_id: CommandId::new("abort-root"),
             thread_id: root.clone(),
+            target: rt.control_target(&root).expect("active run target"),
             reason: None,
         }))
         .unwrap();

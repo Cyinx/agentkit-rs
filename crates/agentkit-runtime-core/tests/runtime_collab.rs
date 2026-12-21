@@ -2218,6 +2218,7 @@ fn steer_during_waiting_agents_synthesizes_interrupted_by_steer_with_original_ca
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-takeover"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "stop waiting and answer now",
     )))
     .unwrap();
@@ -2369,6 +2370,7 @@ fn abort_during_waiting_agents_releases_waiter_without_dangling_ref_or_aborting_
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-tool-wait"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("cancel parent wait".to_string()),
     }))
     .unwrap();
@@ -2410,6 +2412,7 @@ fn abort_during_waiting_agents_releases_waiter_without_dangling_ref_or_aborting_
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-cmd-wait"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("standalone wait target"),
         reason: Some("cancel cmd wait".to_string()),
     }))
     .unwrap();
@@ -2721,6 +2724,7 @@ fn followup_during_waiting_agents_does_not_interrupt_wait_and_continues_same_run
     rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         CommandId::new("fu-1"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "and format as markdown",
     )))
     .unwrap();

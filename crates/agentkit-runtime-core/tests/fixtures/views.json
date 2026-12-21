@@ -11,6 +11,13 @@
         "child_thread_ids": [
           "root/child-1"
         ],
+        "control_target": {
+          "kind": "run",
+          "run_id": "5",
+          "runtime_incarnation": "3",
+          "session_id": "sess-rich-recover",
+          "thread_id": "root"
+        },
         "depth": 0,
         "leaf_id": 7,
         "status": "waiting_agents",
@@ -20,6 +27,13 @@
       {
         "active_run_id": 6,
         "child_thread_ids": [],
+        "control_target": {
+          "kind": "run",
+          "run_id": "6",
+          "runtime_incarnation": "3",
+          "session_id": "sess-rich-recover",
+          "thread_id": "root/child-1"
+        },
         "depth": 1,
         "forked_from": [
           "root",

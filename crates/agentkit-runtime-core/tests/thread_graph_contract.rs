@@ -649,11 +649,15 @@ fn commands_targeting_a_just_spawned_child_follow_the_running_and_idle_rules() {
     d.command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-child"),
         running_child.clone(),
+        d.rt.control_target(&running_child)
+            .expect("active run target"),
         "and be quick",
     )));
     d.command(RuntimeCommand::FollowUp(FollowUpCommand::text(
         CommandId::new("fu-child"),
         running_child.clone(),
+        d.rt.control_target(&running_child)
+            .expect("active run target"),
         "then report back",
     )));
     let out = d.step();

@@ -26,6 +26,10 @@ _Avoid_: Session, Agent, Sub-session
 One logical execution lifecycle on a Thread from an admitted prompt to a terminal outcome, potentially spanning multiple model calls, tool batches, waits, or approval pauses.
 _Avoid_: Turn, Task, Job
 
+**ControlTarget**:
+The specific Run, standalone Compaction, or standalone wait a user chose to control within a Session, Thread and RuntimeIncarnation.
+_Avoid_: Current Thread, Latest Run
+
 **Step**:
 One model-and-tool cycle within a Run.
 _Avoid_: Turn, Iteration

@@ -402,6 +402,7 @@ fn aborting_waiting_root_keeps_aborted_wait_semantics_and_emits_no_model() {
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-r"),
         thread_id: tid("R"),
+        target: rt.control_target(&tid("R")).expect("active run target"),
         reason: Some("stop waiting".to_string()),
     }))
     .unwrap();

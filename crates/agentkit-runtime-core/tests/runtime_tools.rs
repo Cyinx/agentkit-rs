@@ -1284,6 +1284,7 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
         other => panic!("expected RunTool(t1_ask), got {other:?}"),
     };
 
+    let original_target = rt.control_target(&root).unwrap();
     // ask_user completes CLEANLY -> NO next RunModel, t2_trailing skipped with paired None result,
     // Run settles with InputRequired and Thread enters WaitingInput!
     rt.ingest_result(OperationResult::tool_ok(
@@ -1331,6 +1332,7 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
         rt.ingest_command(RuntimeCommand::Steer(SteerCommand {
             command_id: CommandId::new("bad-steer"),
             thread_id: root.clone(),
+            target: original_target.clone(),
             content: vec![ContentBlock::text("nope")],
         }))
         .is_err()
@@ -1339,6 +1341,7 @@ fn run_interrupting_tool_is_implicitly_sequential_settles_waiting_input_and_resu
         rt.ingest_command(RuntimeCommand::FollowUp(FollowUpCommand {
             command_id: CommandId::new("bad-fu"),
             thread_id: root.clone(),
+            target: original_target,
             content: vec![ContentBlock::text("nope")],
         }))
         .is_err()
@@ -1628,6 +1631,7 @@ fn same_tick_tool_result_and_abort_preserves_known_result_and_honestly_classifie
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-same-tick"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("user cancelled mid-batch".to_string()),
     }))
     .expect("ingest abort");
@@ -1824,6 +1828,7 @@ fn same_tick_tool_result_and_abort_preserves_known_result_and_honestly_classifie
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-seq"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("stop before write".to_string()),
     }))
     .expect("abort seq");

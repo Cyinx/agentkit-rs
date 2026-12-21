@@ -14,9 +14,10 @@ use agentkit_runtime_core::checkpoint::{
     decode_checkpoint_value,
 };
 use agentkit_runtime_core::{
-    CompactionPolicy, CoreCheckpoint, CoreError, LogicalTime, MessageRole, Operation, OperationId,
-    RecoveryPolicy, Runtime, RuntimeConfig, RuntimeIncarnation, SCHEMA_VERSION, SessionId,
-    SideEffectStatus, ThreadId, ThreadStatus, TranscriptEntry, TranscriptEntryKind,
+    AbortCommand, CommandId, CompactionPolicy, ControlTarget, CoreCheckpoint, CoreError,
+    LogicalTime, MessageRole, Operation, OperationId, RecoveryPolicy, RunId, Runtime,
+    RuntimeCommand, RuntimeConfig, RuntimeIncarnation, SCHEMA_VERSION, SessionId, SideEffectStatus,
+    ThreadId, ThreadStatus, TranscriptEntry, TranscriptEntryKind,
 };
 use serde_json::{Value, json};
 
@@ -468,6 +469,69 @@ fn v2_sample_recovers_without_replaying_or_dropping_approval() {
                 }
             )
     }));
+}
+
+#[test]
+fn legacy_v2_recovery_exposes_exact_run_target_for_preserved_approval() {
+    let checkpoint = CoreCheckpoint::from_json_str(V2_CHECKPOINT_JSON).unwrap();
+    let windows = fixture_windows();
+    let (mut recovered, out) = Runtime::recover(
+        sample_config(),
+        checkpoint,
+        windows,
+        ms(1000),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .expect("pinned v2 sample recovers");
+
+    let approval = ThreadId::new("approval");
+    let target = recovered
+        .control_target(&approval)
+        .expect("preserved approval keeps its Run target");
+    assert!(target.is_run());
+    assert_eq!(
+        target,
+        ControlTarget::run(
+            SessionId::new(SAMPLE_SESSION),
+            approval.clone(),
+            RuntimeIncarnation(2),
+            RunId(2),
+        )
+    );
+    let summary = recovered
+        .inspect_graph()
+        .threads
+        .into_iter()
+        .find(|summary| summary.thread_id == approval)
+        .expect("approval summary");
+    assert_eq!(summary.control_target, Some(target.clone()));
+    let stale = ControlTarget::run(
+        SessionId::new(SAMPLE_SESSION),
+        approval.clone(),
+        RuntimeIncarnation(1),
+        RunId(2),
+    );
+    assert_eq!(
+        recovered
+            .ingest_command(RuntimeCommand::Abort(AbortCommand {
+                command_id: CommandId::new("before-recovery"),
+                thread_id: approval.clone(),
+                target: stale,
+                reason: None,
+            }))
+            .unwrap_err(),
+        CoreError::ControlTargetChanged {
+            thread_id: approval.clone()
+        }
+    );
+    assert_eq!(recovered.control_target(&approval), Some(target));
+    assert!(out.operations.iter().any(|operation| matches!(
+        operation,
+        Operation::RequestApproval(request) if request.thread_id == approval
+    )));
+
+    assert_eq!(recovered.control_target(&ThreadId::new("active")), None);
+    assert_eq!(recovered.control_target(&ThreadId::new("compacting")), None);
 }
 
 #[test]

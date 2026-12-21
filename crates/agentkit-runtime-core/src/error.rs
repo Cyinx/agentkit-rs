@@ -282,6 +282,9 @@ pub enum CoreError {
         command: String,
     },
 
+    #[error("the control target on thread {thread_id} is no longer available")]
+    ControlTargetChanged { thread_id: ThreadId },
+
     #[error("cannot start `{command}` during finalization")]
     Finalizing { command: String },
 
@@ -423,6 +426,7 @@ impl CoreError {
             Self::ThreadBusy { .. } => "busy",
             Self::ThreadClosed { .. } => "thread_closed",
             Self::InvalidStateForCommand { .. } => "invalid_state_for_command",
+            Self::ControlTargetChanged { .. } => "control_target_changed",
             Self::Finalizing { .. } => "finalizing",
             Self::WrongOperationKind { .. } => "wrong_kind",
             Self::UnknownOperationId { .. } => "unknown_operation_id",

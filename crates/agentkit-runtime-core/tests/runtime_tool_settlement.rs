@@ -335,6 +335,7 @@ fn a_success_is_visible_while_b_waits_and_cancel_or_recovery_never_duplicates_it
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-1"),
             thread_id: root.clone(),
+            target: cancelled.control_target(&root).expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .unwrap();
@@ -369,10 +370,11 @@ fn a_success_is_visible_while_b_waits_and_cancel_or_recovery_never_duplicates_it
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-2"),
             thread_id: root.clone(),
+            target: base.control_target(&root).expect("original run target"),
             reason: Some("again".to_string()),
         }))
         .expect_err("idle thread rejects abort");
-    assert_eq!(rejected.code(), "invalid_state_for_command");
+    assert_eq!(rejected.code(), "control_target_changed");
     let again = cancelled.step(ms(210)).unwrap();
     assert!(again.call_facts.is_empty());
     assert!(tool_completions(&again).is_empty());
@@ -839,6 +841,7 @@ fn steer_timeout_and_recovery_only_fill_unsettled_items() {
         .ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("steer-1"),
             root.clone(),
+            steered.control_target(&root).expect("active run target"),
             "change plan",
         )))
         .unwrap();

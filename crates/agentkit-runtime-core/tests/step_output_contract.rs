@@ -79,12 +79,14 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-1"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "actually, do something else",
     )))
     .expect("steer is admissible while the run awaits the model");
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-1"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("user pressed stop".to_string()),
     }))
     .unwrap();
@@ -96,10 +98,8 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
             admitted("abort-1", &root),
             CommandOutcome::Rejected {
                 command_id: CommandId::new("steer-1"),
-                error: CoreError::InvalidStateForCommand {
+                error: CoreError::ControlTargetChanged {
                     thread_id: root.clone(),
-                    status: ThreadStatus::Idle,
-                    command: "steer".to_string(),
                 },
             },
         ],
@@ -121,12 +121,13 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
     }));
     assert_eq!(rt.inspect_thread(&root).unwrap().status, ThreadStatus::Idle);
 
-    // 2. Steer buffered first, CloseThread second: the steer is rejected as thread_closed.
+    // 2. CloseThread also removes the Steer target before it can be applied.
     rt.ingest_command(prompt("p2", &root, "again")).unwrap();
     rt.step(ms(30)).unwrap();
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-2"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "too late",
     )))
     .unwrap();
@@ -143,9 +144,8 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
         s4.command_outcomes[1],
         CommandOutcome::Rejected {
             command_id: CommandId::new("steer-2"),
-            error: CoreError::ThreadClosed {
+            error: CoreError::ControlTargetChanged {
                 thread_id: root.clone(),
-                status: ThreadStatus::Closed,
             },
         }
     );
@@ -167,6 +167,7 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
         agentkit_runtime_core::FollowUpCommand::text(
             CommandId::new("fu-1"),
             other.clone(),
+            rt.control_target(&other).expect("active run target"),
             "and then some",
         ),
     ))
@@ -178,10 +179,8 @@ fn same_tick_abort_rejects_steer_in_command_outcomes() {
         s6.command_outcomes,
         vec![CommandOutcome::Rejected {
             command_id: CommandId::new("fu-1"),
-            error: CoreError::InvalidStateForCommand {
+            error: CoreError::ControlTargetChanged {
                 thread_id: other.clone(),
-                status: ThreadStatus::Errored,
-                command: "follow_up".to_string(),
             },
         }]
     );
@@ -272,6 +271,8 @@ fn queued_prompt_during_compaction_reports_admitted_in_command_outcomes() {
         .ingest_command(RuntimeCommand::Steer(SteerCommand::text(
             CommandId::new("steer-late"),
             root.clone(),
+            rt.control_target(&root)
+                .expect("standalone compaction target"),
             "no",
         )))
         .unwrap_err();
@@ -323,6 +324,7 @@ fn queued_prompt_during_compaction_reports_admitted_in_command_outcomes() {
     rt.ingest_command(RuntimeCommand::Steer(SteerCommand::text(
         CommandId::new("steer-1"),
         root.clone(),
+        rt.control_target(&root).expect("active run target"),
         "focus",
     )))
     .unwrap();
@@ -350,6 +352,7 @@ fn noop_stale_result_sets_state_changed_false() {
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-1"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: None,
     }))
     .unwrap();

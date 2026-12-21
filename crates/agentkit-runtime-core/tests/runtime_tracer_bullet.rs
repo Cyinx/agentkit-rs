@@ -641,6 +641,7 @@ fn operation_result_protocol_errors_return_core_error_while_async_races_are_idem
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-1"),
             thread_id: root_id.clone(),
+            target: runtime.control_target(&root_id).expect("active run target"),
             reason: Some("user cancelled".to_string()),
         }))
         .expect("ingest abort");

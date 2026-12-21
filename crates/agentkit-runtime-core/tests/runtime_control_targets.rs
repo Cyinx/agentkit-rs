@@ -1,0 +1,533 @@
+//! Exact targets across delayed delivery, preemption, and standalone work.
+
+use agentkit_runtime_core::{
+    AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, CompactCommand,
+    CompactionSummary, ControlTarget, CoreError, FollowUpCommand, LogicalTime, MessageRole,
+    ModelFailureKind, ModelResponse, Operation, OperationError, OperationResult, PromptCommand,
+    RunModelOperation, RunOutcome, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    RuntimeIncarnation, SessionId, SteerCommand, StepMode, ThreadId, ThreadStatus, ThreadSummary,
+    WaitCommand, WaitMode, WaitOutcomeStatus,
+};
+use serde_json::{Value, json};
+
+const SESSION: &str = "session";
+
+fn setup() -> (Runtime, ThreadId) {
+    let mut cfg = RuntimeConfig::new(SessionId::new(SESSION));
+    cfg.compaction_policy.keep_recent_messages = 1;
+    cfg.compaction_policy.auto_compact_on_overflow = true;
+    let mut rt = Runtime::new(cfg, LogicalTime(0)).unwrap();
+    let root = ThreadId::new("root");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+    (rt, root)
+}
+
+fn start(rt: &mut Runtime, thread: &ThreadId, id: &str, at: u64) -> RunModelOperation {
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new(id),
+        thread.clone(),
+        id,
+    )))
+    .unwrap();
+    let step = rt.step(LogicalTime(at)).unwrap();
+    let [Operation::RunModel(model)] = step.operations.as_slice() else {
+        panic!("expected one model request: {step:?}");
+    };
+    model.clone()
+}
+
+fn finish(rt: &mut Runtime, op: &RunModelOperation, at: u64) {
+    rt.ingest_result(OperationResult::model_ok(
+        op.runtime_incarnation,
+        op.operation_id,
+        op.thread_id.clone(),
+        op.run_id,
+        op.step_id,
+        op.attempt,
+        false,
+        ModelResponse::from_message(CanonicalMessage::text(MessageRole::Assistant, "done")),
+    ))
+    .unwrap();
+    let out = rt.step(LogicalTime(at)).unwrap();
+    assert!(out.operations.is_empty());
+    assert_eq!(rt.control_target(&op.thread_id), None);
+}
+
+fn observed(rt: &Runtime, thread: &ThreadId) -> ControlTarget {
+    let summary = rt
+        .inspect_graph()
+        .threads
+        .into_iter()
+        .find(|s| &s.thread_id == thread)
+        .unwrap();
+    let target = summary.control_target.unwrap();
+    assert_eq!(rt.control_target(thread).as_ref(), Some(&target));
+    target
+}
+
+fn abort(thread: &ThreadId, target: &ControlTarget) -> RuntimeCommand {
+    RuntimeCommand::Abort(AbortCommand {
+        command_id: CommandId::new("stop"),
+        thread_id: thread.clone(),
+        target: target.clone(),
+        reason: None,
+    })
+}
+
+fn inputs(thread: &ThreadId, target: &ControlTarget) -> [RuntimeCommand; 2] {
+    [
+        RuntimeCommand::Steer(SteerCommand::text(
+            CommandId::new("s"),
+            thread.clone(),
+            target.clone(),
+            "redirect",
+        )),
+        RuntimeCommand::FollowUp(FollowUpCommand::text(
+            CommandId::new("f"),
+            thread.clone(),
+            target.clone(),
+            "more",
+        )),
+    ]
+}
+
+fn reject_stale(rt: &mut Runtime, thread: &ThreadId, target: &ControlTarget) {
+    for command in inputs(thread, target)
+        .into_iter()
+        .chain([abort(thread, target)])
+    {
+        assert_eq!(
+            rt.ingest_command(command).unwrap_err(),
+            CoreError::ControlTargetChanged {
+                thread_id: thread.clone()
+            },
+        );
+    }
+}
+
+#[test]
+fn only_exact_control_objects_and_canonical_u64_strings_decode() {
+    let targets: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/control_targets.json")).unwrap();
+    let encode_object = |entries: &[(String, Value)]| -> String {
+        let fields: Vec<String> = entries
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}:{}",
+                    serde_json::to_string(key).unwrap(),
+                    serde_json::to_string(value).unwrap()
+                )
+            })
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    };
+    for target in &targets {
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<ControlTarget>(target.clone()).unwrap())
+                .unwrap(),
+            *target
+        );
+        for field in target.as_object().unwrap().keys() {
+            let mut missing = target.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<ControlTarget>(missing).is_err(),
+                "missing {field}"
+            );
+            for bad in [json!(0), json!(null), json!([]), json!({})] {
+                let mut changed = target.clone();
+                changed[field] = bad;
+                assert!(
+                    serde_json::from_value::<ControlTarget>(changed.clone()).is_err(),
+                    "mistyped {field} in {changed}"
+                );
+            }
+        }
+        for field in ["extra", "run_id", "operation_id", "command_id"] {
+            if target.get(field).is_none() {
+                for value in [json!("1"), json!(null), json!([]), json!({"nested": true})] {
+                    let mut extra = target.clone();
+                    extra[field] = value;
+                    assert!(
+                        serde_json::from_value::<ControlTarget>(extra).is_err(),
+                        "extra {field}"
+                    );
+                }
+            }
+        }
+        for blank in ["", " ", "\t\n", "\u{3000}"] {
+            for scope in ["session_id", "thread_id"] {
+                let mut changed = target.clone();
+                changed[scope] = json!(blank);
+                assert!(
+                    serde_json::from_value::<ControlTarget>(changed).is_err(),
+                    "blank {scope}"
+                );
+            }
+            if target["kind"] == "wait" {
+                let mut changed = target.clone();
+                changed["command_id"] = json!(blank);
+                assert!(
+                    serde_json::from_value::<ControlTarget>(changed).is_err(),
+                    "blank wait command_id"
+                );
+            }
+        }
+        for field in ["runtime_incarnation", "run_id", "operation_id"] {
+            if target.get(field).is_some() {
+                for bad in [
+                    "",
+                    "00",
+                    "01",
+                    "+1",
+                    "-1",
+                    " 1",
+                    "1 ",
+                    "1.0",
+                    "1e3",
+                    "18446744073709551616",
+                    "999999999999999999999999999999",
+                ] {
+                    let mut changed = target.clone();
+                    changed[field] = json!(bad);
+                    let err = serde_json::from_value::<ControlTarget>(changed)
+                        .expect_err("non-canonical numeric id must be rejected")
+                        .to_string();
+                    if !bad.is_empty() {
+                        assert!(
+                            !err.contains(bad),
+                            "error echoed numeric input {bad}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        let entries: Vec<(String, Value)> = target
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for duplicate in 0..entries.len() {
+            let mut duplicated = entries.clone();
+            duplicated.push(entries[duplicate].clone());
+            let raw = encode_object(&duplicated);
+            let err = serde_json::from_str::<ControlTarget>(&raw)
+                .expect_err("duplicate field must be rejected")
+                .to_string();
+            assert!(
+                !err.contains("18446744073709551615"),
+                "duplicate error echoed numeric input: {err}"
+            );
+        }
+    }
+    for kind in ["thread", "Run", "run ", ""] {
+        let mut unknown = targets[0].clone();
+        unknown["kind"] = json!(kind);
+        assert!(serde_json::from_value::<ControlTarget>(unknown).is_err());
+    }
+    for wrong in [
+        json!(null),
+        json!(0),
+        json!("run"),
+        json!([]),
+        json!(["run", "s", "root", "1", "2"]),
+        json!(["compaction", "s", "root", "1", "2"]),
+        json!(["wait", "s", "root", "1", "wait-1"]),
+    ] {
+        assert!(
+            serde_json::from_value::<ControlTarget>(wrong.clone()).is_err(),
+            "wrong shape accepted: {wrong}"
+        );
+    }
+    let duplicate_run = r#"{"kind":"run","session_id":"s","thread_id":"t","runtime_incarnation":"0","run_id":"18446744073709551615","run_id":"18446744073709551615"}"#;
+    let err = serde_json::from_str::<ControlTarget>(duplicate_run)
+        .expect_err("duplicate run target must be rejected")
+        .to_string();
+    assert!(!err.contains("18446744073709551615"), "error echoed: {err}");
+}
+
+#[test]
+fn controls_require_a_target_and_only_abort_accepts_standalone_work() {
+    let samples: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/control_targets.json")).unwrap();
+    let commands: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/commands.json")).unwrap();
+    for mut command in commands.into_iter().filter(|c| c.get("target").is_some()) {
+        command.as_object_mut().unwrap().remove("target");
+        assert!(serde_json::from_value::<RuntimeCommand>(command.clone()).is_err());
+        for sample in &samples {
+            command["target"] = sample.clone();
+            let decoded = serde_json::from_value::<RuntimeCommand>(command.clone());
+            assert_eq!(
+                decoded.is_ok(),
+                command["kind"] == "abort" || sample["kind"] == "run",
+                "{command}"
+            );
+        }
+        command["target"] = samples[0].clone();
+        command["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<RuntimeCommand>(command).is_err());
+    }
+    // A legacy summary cannot supply a target, even when it reports an active_run_id.
+    let legacy = json!({"thread_id":"root", "depth":0, "child_thread_ids":[], "status":"running", "active_run_id":1});
+    let parsed: ThreadSummary = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(parsed.control_target, None);
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+}
+
+#[test]
+fn late_commands_for_a_never_stop_or_inject_into_b() {
+    let (mut rt, root) = setup();
+    let model_a = start(&mut rt, &root, "a", 1);
+    let a = observed(&rt, &root);
+    finish(&mut rt, &model_a, 2);
+    reject_stale(&mut rt, &root, &a);
+    let model_b = start(&mut rt, &root, "b", 3);
+    let b = observed(&rt, &root);
+    assert_eq!(
+        b,
+        ControlTarget::run(
+            SessionId::new(SESSION),
+            root.clone(),
+            model_b.runtime_incarnation,
+            model_b.run_id
+        )
+    );
+    let before = rt.checkpoint_v3();
+    reject_stale(&mut rt, &root, &a);
+    for (session, thread, generation) in [
+        ("other", "root", 1),
+        (SESSION, "other", 1),
+        (SESSION, "root", 2),
+    ] {
+        let foreign = ControlTarget::run(
+            SessionId::new(session),
+            ThreadId::new(thread),
+            RuntimeIncarnation(generation),
+            model_b.run_id,
+        );
+        reject_stale(&mut rt, &root, &foreign);
+    }
+    let out = rt.step(LogicalTime(3)).unwrap();
+    assert!(!out.state_changed);
+    assert!(out.operations.is_empty() && out.events.is_empty() && out.command_outcomes.is_empty());
+    assert_eq!(rt.checkpoint_v3(), before);
+    finish(&mut rt, &model_b, 4);
+}
+
+#[test]
+fn finalization_rechecks_buffered_targets_after_stop_once_and_deterministically() {
+    let (mut rt, root) = setup();
+    let model = start(&mut rt, &root, "a", 1);
+    let target = observed(&rt, &root);
+    for command in inputs(&root, &target)
+        .into_iter()
+        .chain([abort(&root, &target)])
+    {
+        rt.ingest_command(command).unwrap();
+    }
+    let mode = StepMode::Finalize {
+        reason: "shutdown".into(),
+    };
+    let mut replay = rt.clone();
+    let out = rt.step_with_mode(LogicalTime(2), mode.clone()).unwrap();
+    assert_eq!(replay.step_with_mode(LogicalTime(2), mode).unwrap(), out);
+    assert_eq!(replay.checkpoint_v3(), rt.checkpoint_v3());
+    let rejected = |id| CommandOutcome::Rejected {
+        command_id: CommandId::new(id),
+        error: CoreError::ControlTargetChanged {
+            thread_id: root.clone(),
+        },
+    };
+    assert_eq!(
+        out.command_outcomes,
+        [
+            CommandOutcome::Admitted {
+                command_id: CommandId::new("stop"),
+                thread_id: root.clone()
+            },
+            rejected("s"),
+            rejected("f"),
+        ]
+    );
+    assert!(
+        matches!(out.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == model.operation_id)
+    );
+    assert_eq!(
+        out.events
+            .iter()
+            .filter(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { .. }))
+            .count(),
+        1
+    );
+    assert!(out.new_entries.is_empty());
+    assert_eq!(rt.control_target(&root), None);
+}
+
+#[test]
+fn standalone_compactions_are_distinct_even_with_identical_history() {
+    let (mut rt, root) = setup();
+    let model = start(&mut rt, &root, "seed", 1);
+    finish(&mut rt, &model, 2);
+    let mut previous = None;
+    for at in [3, 5] {
+        rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
+            command_id: CommandId::new(format!("compact-{at}")),
+            thread_id: root.clone(),
+        }))
+        .unwrap();
+        let out = rt.step(LogicalTime(at)).unwrap();
+        let [Operation::CompactContext(op)] = out.operations.as_slice() else {
+            panic!("missing compaction")
+        };
+        let target = observed(&rt, &root);
+        assert_eq!(
+            serde_json::to_value(&target).unwrap(),
+            json!({
+                "kind": "compaction", "session_id": SESSION, "thread_id": root,
+                "runtime_incarnation": op.runtime_incarnation.0.to_string(), "operation_id": op.operation_id.0.to_string()
+            })
+        );
+        if let Some(old) = previous {
+            reject_stale(&mut rt, &root, &old);
+        }
+        rt.ingest_command(abort(&root, &target)).unwrap();
+        let aborted = rt.step(LogicalTime(at + 1)).unwrap();
+        assert!(
+            matches!(aborted.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == op.operation_id)
+        );
+        assert_eq!(rt.control_target(&root), None);
+        previous = Some(target);
+    }
+}
+
+#[test]
+fn overflow_suspends_but_does_not_retarget_the_run() {
+    let (mut rt, root) = setup();
+    let seed = start(&mut rt, &root, "seed", 1);
+    finish(&mut rt, &seed, 2);
+    let model = start(&mut rt, &root, "overflow", 3);
+    let target = observed(&rt, &root);
+    rt.ingest_result(OperationResult::model_err(
+        model.runtime_incarnation,
+        model.operation_id,
+        root.clone(),
+        model.run_id,
+        model.step_id,
+        model.attempt,
+        false,
+        OperationError::model(ModelFailureKind::ContextOverflow, "full"),
+    ))
+    .unwrap();
+    let out = rt.step(LogicalTime(4)).unwrap();
+    let [Operation::CompactContext(op)] = out.operations.as_slice() else {
+        panic!("missing compaction")
+    };
+    assert_eq!(observed(&rt, &root), target);
+    let wrong = serde_json::from_value(json!({
+        "kind": "compaction", "session_id": SESSION, "thread_id": root,
+        "runtime_incarnation": op.runtime_incarnation.0.to_string(), "operation_id": op.operation_id.0.to_string()
+    })).unwrap();
+    reject_stale(&mut rt, &root, &wrong);
+    for input in inputs(&root, &target) {
+        assert!(matches!(
+            rt.ingest_command(input),
+            Err(CoreError::InvalidStateForCommand {
+                status: ThreadStatus::Compacting,
+                ..
+            })
+        ));
+    }
+    let mut stopped = rt.clone();
+    stopped.ingest_command(abort(&root, &target)).unwrap();
+    let out = stopped.step(LogicalTime(5)).unwrap();
+    assert!(
+        matches!(out.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == op.operation_id)
+    );
+    assert!(out.events.iter().any(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { outcome: RunOutcome::Aborted { .. }, .. } if event.run_id == Some(model.run_id))));
+    assert_eq!(stopped.control_target(&root), None);
+
+    rt.ingest_result(OperationResult::compaction_ok(
+        op.runtime_incarnation,
+        op.operation_id,
+        root.clone(),
+        op.source_leaf_id,
+        op.context_hash.clone(),
+        CompactionSummary::from_text("summary"),
+    ))
+    .unwrap();
+    let resumed = rt.step(LogicalTime(5)).unwrap();
+    assert!(
+        matches!(resumed.operations.as_slice(), [Operation::RunModel(m)] if m.run_id == model.run_id)
+    );
+    assert_eq!(observed(&rt, &root), target);
+}
+
+#[test]
+fn standalone_wait_tracks_the_originating_command_and_leaves_children_running() {
+    let (mut rt, root) = setup();
+    let child = ThreadId::new("child");
+    rt.attach_thread(AttachThreadSpec {
+        parent_thread_id: Some(root.clone()),
+        ..AttachThreadSpec::new(child.clone())
+    })
+    .unwrap();
+    let model = start(&mut rt, &child, "child-work", 1);
+    let child_target = observed(&rt, &child);
+    let mut previous = None;
+    for at in [2, 4] {
+        let command_id = CommandId::new(format!("wait-{at}"));
+        rt.ingest_command(RuntimeCommand::Wait(WaitCommand {
+            command_id: command_id.clone(),
+            thread_id: root.clone(),
+            targets: vec![child.clone()],
+            mode: WaitMode::All,
+            timeout_ms: Some(100),
+        }))
+        .unwrap();
+        rt.step(LogicalTime(at)).unwrap();
+        let target = observed(&rt, &root);
+        assert_eq!(
+            serde_json::to_value(&target).unwrap(),
+            json!({
+                "kind": "wait", "session_id": SESSION, "thread_id": root,
+                "runtime_incarnation": model.runtime_incarnation.0.to_string(), "command_id": command_id
+            })
+        );
+        if let Some(old) = previous {
+            reject_stale(&mut rt, &root, &old);
+        }
+        reject_stale(&mut rt, &root, &child_target);
+        for input in inputs(&root, &target) {
+            assert!(matches!(
+                rt.ingest_command(input),
+                Err(CoreError::InvalidStateForCommand {
+                    status: ThreadStatus::WaitingAgents,
+                    ..
+                })
+            ));
+        }
+        rt.ingest_command(abort(&root, &target)).unwrap();
+        let aborted = rt.step(LogicalTime(at + 1)).unwrap();
+        assert!(aborted.operations.is_empty());
+        assert!(aborted.events.iter().any(|event| matches!(
+            &event.payload, RuntimeEventPayload::WaitCompleted { result, .. }
+                if result.status == WaitOutcomeStatus::Aborted && event.command_id.as_ref() == Some(&command_id)
+        )));
+        assert_eq!(observed(&rt, &child), child_target);
+        assert_eq!(rt.control_target(&root), None);
+        previous = Some(target);
+    }
+    let parent = start(&mut rt, &root, "parent-work", 6);
+    reject_stale(&mut rt, &root, &previous.unwrap());
+    let parent_target = observed(&rt, &root);
+    rt.ingest_command(abort(&root, &parent_target)).unwrap();
+    let out = rt.step(LogicalTime(7)).unwrap();
+    assert!(
+        matches!(out.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == parent.operation_id)
+    );
+    assert_eq!(observed(&rt, &child), child_target);
+}

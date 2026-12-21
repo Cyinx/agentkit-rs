@@ -137,7 +137,8 @@ cargo run -p agentkit-runtime-core --example readme_quickstart
 | `ingest_result(result)` | Checks protocol integrity, then buffers. A receipt that merely lost an async race (stale, late, duplicate) is accepted and reported as a `Diagnostic` event in the next step. |
 | `step(logical_time)` | Advance the state machine and return that tick's complete `StepOutput`. |
 | `step_with_mode` / `step_with_proofs` | Finalize without dispatching more work, or supply host proofs that specific tool operations have never started. |
-| `inspect_thread` / `inspect_graph` / `pending_approvals` | Read-only views. |
+| `inspect_thread` / `inspect_graph` / `pending_approvals` | Read-only views. Capture the `ThreadSummary::control_target` the user chose for `Abort`, `Steer` and `FollowUp`. |
+| `control_target(thread_id)` | Check the supplied target against live work without cloning the graph. Never retarget a delayed command. |
 | `checkpoint_v3()` / `recover_v3(...)` | Preserve execution identities and bounded run summaries. Use `checkpoint::decode_checkpoint_envelope` to read v2 or v3. |
 | `checkpoint()` / `recover(...)` | Legacy v2 checkpoint path. Its coverage of past execution effects is incomplete. |
 

@@ -7,7 +7,7 @@ use crate::collab::{ChildNotice, DEFAULT_MAX_CHILDREN_PER_PARENT, DEFAULT_MAX_DE
 use crate::compaction::{CompactionPolicy, CompactionReason};
 use crate::error::CoreError;
 use crate::hash::sha256_hex;
-use crate::identity::{CallRef, OpRef};
+use crate::identity::{CallRef, ControlTarget, OpRef};
 use crate::ids::{
     EntryId, LogicalTime, OperationId, RunId, RuntimeIncarnation, SessionId, StepId, ThreadId,
     ToolCallId,
@@ -929,6 +929,9 @@ pub struct ThreadSummary {
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<RunId>,
+    /// Exact execution to address with Abort; Steer and FollowUp also require an active Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_target: Option<ControlTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

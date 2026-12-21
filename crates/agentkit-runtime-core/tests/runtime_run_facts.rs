@@ -389,6 +389,7 @@ fn run_facts_accumulate_before_batch_close_and_match_views_checkpoint_and_events
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("user stop".to_string()),
     }))
     .unwrap();
@@ -694,6 +695,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active run target"),
         reason: Some("stop".to_string()),
     }))
     .unwrap();
@@ -840,6 +842,7 @@ fn active_and_compaction_suspended_runs_keep_facts_across_checkpoint_and_resume(
         .ingest_command(RuntimeCommand::Abort(AbortCommand {
             command_id: CommandId::new("abort-after-recover"),
             thread_id: root.clone(),
+            target: recovered.control_target(&root).expect("active run target"),
             reason: Some("stop".to_string()),
         }))
         .unwrap();
@@ -1549,6 +1552,7 @@ fn never_started_queued_prompt_has_no_fabricated_run_summary() {
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort-compaction"),
         thread_id: root.clone(),
+        target: rt.control_target(&root).expect("active compaction target"),
         reason: Some("stop".to_string()),
     }))
     .unwrap();

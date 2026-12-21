@@ -189,6 +189,10 @@
       "status": "closed"
     },
     {
+      "code": "control_target_changed",
+      "thread_id": "root"
+    },
+    {
       "code": "invalid_state_for_command",
       "thread_id": "root",
       "status": "idle",
