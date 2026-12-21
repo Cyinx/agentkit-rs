@@ -1,12 +1,15 @@
 //! Exact targets across delayed delivery, preemption, and standalone work.
 
+use std::collections::BTreeMap;
+
 use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, CompactCommand,
-    CompactionSummary, ControlTarget, CoreError, FollowUpCommand, LogicalTime, MessageRole,
-    ModelFailureKind, ModelResponse, Operation, OperationError, OperationResult, PromptCommand,
-    RunModelOperation, RunOutcome, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
-    RuntimeIncarnation, SessionId, SteerCommand, StepMode, ThreadId, ThreadStatus, ThreadSummary,
-    WaitCommand, WaitMode, WaitOutcomeStatus,
+    CompactionSummary, ControlTarget, CoreCheckpoint, CoreError, FollowUpCommand, LogicalTime,
+    MessageRole, ModelFailureKind, ModelResponse, Operation, OperationError, OperationId,
+    OperationResult, PromptCommand, RecoveryPolicy, RunModelOperation, RunOutcome, Runtime,
+    RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId,
+    SteerCommand, StepMode, ThreadId, ThreadStatus, ThreadSummary, TranscriptEntry, WaitCommand,
+    WaitMode, WaitOutcomeStatus,
 };
 use serde_json::{Value, json};
 
@@ -64,6 +67,17 @@ fn observed(rt: &Runtime, thread: &ThreadId) -> ControlTarget {
     let target = summary.control_target.unwrap();
     assert_eq!(rt.control_target(thread).as_ref(), Some(&target));
     target
+}
+
+fn transcript_windows(rt: &Runtime) -> BTreeMap<ThreadId, Vec<TranscriptEntry>> {
+    rt.inspect_graph()
+        .threads
+        .into_iter()
+        .map(|summary| {
+            let thread = rt.inspect_thread(&summary.thread_id).unwrap();
+            (summary.thread_id, thread.transcript)
+        })
+        .collect()
 }
 
 fn abort(thread: &ThreadId, target: &ControlTarget) -> RuntimeCommand {
@@ -467,6 +481,221 @@ fn overflow_suspends_but_does_not_retarget_the_run() {
 }
 
 #[test]
+fn reused_wait_command_id_cannot_make_an_old_target_abort_a_later_wait() {
+    let (mut rt, root) = setup();
+    let child = ThreadId::new("child");
+    rt.attach_thread(AttachThreadSpec {
+        parent_thread_id: Some(root.clone()),
+        ..AttachThreadSpec::new(child.clone())
+    })
+    .unwrap();
+    let model = start(&mut rt, &child, "child-work", 1);
+    let command_id = CommandId::new("same-wait");
+    let mut targets: Vec<(ControlTarget, u64)> = Vec::new();
+    for at in [2, 4] {
+        rt.ingest_command(RuntimeCommand::Wait(WaitCommand {
+            command_id: command_id.clone(),
+            thread_id: root.clone(),
+            targets: vec![child.clone()],
+            mode: WaitMode::All,
+            timeout_ms: Some(100),
+        }))
+        .unwrap();
+        rt.step(LogicalTime(at)).unwrap();
+        let target = observed(&rt, &root);
+        let operation_id = rt
+            .inspect_thread(&root)
+            .unwrap()
+            .active_wait
+            .unwrap()
+            .operation_id
+            .unwrap();
+        assert_eq!(
+            target,
+            serde_json::from_value(json!({
+                "kind": "wait", "session_id": SESSION, "thread_id": root,
+                "runtime_incarnation": model.runtime_incarnation.0.to_string(),
+                "command_id": command_id, "operation_id": operation_id.0.to_string()
+            }))
+            .unwrap()
+        );
+        if let Some((previous, previous_operation_id)) = targets.last() {
+            assert!(operation_id.0 > *previous_operation_id);
+            assert_ne!(&target, previous);
+            assert_eq!(
+                rt.ingest_command(abort(&root, previous)).unwrap_err(),
+                CoreError::ControlTargetChanged {
+                    thread_id: root.clone()
+                }
+            );
+        }
+        targets.push((target.clone(), operation_id.0));
+        rt.ingest_command(abort(&root, &target)).unwrap();
+        let aborted = rt.step(LogicalTime(at + 1)).unwrap();
+        assert!(aborted.events.iter().any(|event| matches!(
+            &event.payload, RuntimeEventPayload::WaitCompleted { result, .. }
+                if result.status == WaitOutcomeStatus::Aborted && event.command_id.as_ref() == Some(&command_id)
+        )));
+    }
+    assert_eq!(targets.len(), 2);
+    reject_stale(&mut rt, &root, &targets[0].0);
+    // Above ABA proof starts from ingest: the old target was rejected on Abort as soon as the
+    // same Wait command id became active again, and remains stale after settlement.
+}
+
+#[test]
+fn immediately_completed_or_timed_out_wait_does_not_allocate_an_operation_id() {
+    let (mut rt, root) = setup();
+    let child = ThreadId::new("child");
+    rt.attach_thread(AttachThreadSpec {
+        parent_thread_id: Some(root.clone()),
+        ..AttachThreadSpec::new(child.clone())
+    })
+    .unwrap();
+
+    let before_completed = rt.checkpoint().counters.next_operation_id;
+    rt.ingest_command(RuntimeCommand::Wait(WaitCommand {
+        command_id: CommandId::new("immediate-complete"),
+        thread_id: root.clone(),
+        targets: vec![child.clone()],
+        mode: WaitMode::All,
+        timeout_ms: Some(100),
+    }))
+    .unwrap();
+    let completed = rt.step(LogicalTime(1)).unwrap();
+    assert!(completed.events.iter().any(|event| matches!(
+        &event.payload, RuntimeEventPayload::WaitCompleted { result, .. }
+            if result.status == WaitOutcomeStatus::Completed
+    )));
+    assert_eq!(rt.checkpoint().counters.next_operation_id, before_completed);
+    assert_eq!(rt.control_target(&root), None);
+
+    let model = start(&mut rt, &child, "child-work", 2);
+    let before_timed_out = rt.checkpoint().counters.next_operation_id;
+    rt.ingest_command(RuntimeCommand::Wait(WaitCommand {
+        command_id: CommandId::new("immediate-timeout"),
+        thread_id: root.clone(),
+        targets: vec![child.clone()],
+        mode: WaitMode::All,
+        timeout_ms: Some(0),
+    }))
+    .unwrap();
+    let timed_out = rt.step(LogicalTime(3)).unwrap();
+    assert!(timed_out.events.iter().any(|event| matches!(
+        &event.payload, RuntimeEventPayload::WaitCompleted { result, .. }
+            if result.status == WaitOutcomeStatus::TimedOut
+    )));
+    assert_eq!(rt.checkpoint().counters.next_operation_id, before_timed_out);
+    assert_eq!(rt.control_target(&root), None);
+    finish(&mut rt, &model, 4);
+}
+
+#[test]
+fn checkpoint_serde_preserves_active_wait_operation_id_and_accepts_legacy_wait() {
+    let (mut rt, root) = setup();
+    let child = ThreadId::new("child");
+    rt.attach_thread(AttachThreadSpec {
+        parent_thread_id: Some(root.clone()),
+        ..AttachThreadSpec::new(child.clone())
+    })
+    .unwrap();
+    let model = start(&mut rt, &child, "child-work", 1);
+    rt.ingest_command(RuntimeCommand::Wait(WaitCommand {
+        command_id: CommandId::new("wait-legacy-shape"),
+        thread_id: root.clone(),
+        targets: vec![child.clone()],
+        mode: WaitMode::All,
+        timeout_ms: Some(100),
+    }))
+    .unwrap();
+    rt.step(LogicalTime(2)).unwrap();
+    let operation_id = rt
+        .inspect_thread(&root)
+        .unwrap()
+        .active_wait
+        .unwrap()
+        .operation_id
+        .unwrap();
+    let checkpoint = rt.checkpoint();
+    let rendered = serde_json::to_value(&checkpoint).unwrap();
+    let root_index = checkpoint
+        .threads
+        .iter()
+        .position(|thread| thread.thread_id == root)
+        .unwrap();
+    assert_eq!(
+        rendered["threads"][root_index]["active_wait"]["operation_id"],
+        json!(operation_id.0)
+    );
+    let decoded: CoreCheckpoint = serde_json::from_value(rendered.clone()).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(
+        decoded.threads[root_index]
+            .active_wait
+            .as_ref()
+            .unwrap()
+            .operation_id,
+        Some(operation_id)
+    );
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), rendered);
+    let mut beyond_counter = decoded.clone();
+    beyond_counter.threads[root_index]
+        .active_wait
+        .as_mut()
+        .unwrap()
+        .operation_id = Some(OperationId(decoded.counters.next_operation_id));
+    assert_eq!(
+        beyond_counter.validate().unwrap_err().code(),
+        "corrupted_checkpoint"
+    );
+
+    let mut legacy = rendered;
+    assert!(
+        legacy["threads"][root_index]["active_wait"]
+            .as_object_mut()
+            .unwrap()
+            .remove("operation_id")
+            .is_some()
+    );
+    let legacy: CoreCheckpoint = serde_json::from_value(legacy).unwrap();
+    legacy.validate().unwrap();
+    assert_eq!(
+        legacy.threads[root_index]
+            .active_wait
+            .as_ref()
+            .unwrap()
+            .operation_id,
+        None
+    );
+    let windows = transcript_windows(&rt);
+    let (recovered, out) = Runtime::recover(
+        RuntimeConfig::new(SessionId::new(SESSION)),
+        legacy,
+        windows,
+        LogicalTime(3),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap();
+    assert_eq!(
+        recovered.inspect_thread(&root).unwrap().status,
+        ThreadStatus::Idle
+    );
+    assert!(out.events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeEventPayload::WaitCompleted { result, .. }
+            if result.status == WaitOutcomeStatus::Recovered
+                && event.thread_id == root
+                && event.command_id.as_ref() == Some(&CommandId::new("wait-legacy-shape"))
+    )));
+    assert_eq!(recovered.control_target(&root), None);
+    assert_eq!(
+        recovered.inspect_thread(&child).unwrap().status,
+        ThreadStatus::Errored
+    );
+    finish(&mut rt, &model, 4);
+}
+
+#[test]
 fn standalone_wait_tracks_the_originating_command_and_leaves_children_running() {
     let (mut rt, root) = setup();
     let child = ThreadId::new("child");
@@ -489,12 +718,20 @@ fn standalone_wait_tracks_the_originating_command_and_leaves_children_running() 
         }))
         .unwrap();
         rt.step(LogicalTime(at)).unwrap();
+        let operation_id = rt
+            .inspect_thread(&root)
+            .unwrap()
+            .active_wait
+            .unwrap()
+            .operation_id
+            .expect("active standalone Wait exposes its runtime operation_id");
         let target = observed(&rt, &root);
         assert_eq!(
             serde_json::to_value(&target).unwrap(),
             json!({
                 "kind": "wait", "session_id": SESSION, "thread_id": root,
-                "runtime_incarnation": model.runtime_incarnation.0.to_string(), "command_id": command_id
+                "runtime_incarnation": model.runtime_incarnation.0.to_string(), "command_id": command_id,
+                "operation_id": operation_id.0.to_string()
             })
         );
         if let Some(old) = previous {

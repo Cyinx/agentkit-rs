@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes
 
-- `AbortCommand`, `SteerCommand` and `FollowUpCommand` require an explicit `ControlTarget`. Capture `ThreadSummary::control_target` when choosing the action; a later `ControlTargetChanged` rejection never redirects the command to a successor. Checkpoint schemas are unchanged.
+- `AbortCommand`, `SteerCommand` and `FollowUpCommand` require an explicit `ControlTarget`. Capture `ThreadSummary::control_target` when choosing the action; a later `ControlTargetChanged` rejection never redirects the command to a successor. Wait targets carry both the initiating `command_id` and a monotonic runtime `operation_id`, so reusing a command id cannot revive an old target. Checkpoints preserve that `operation_id` for active waits while remaining readable for checkpoints written before it existed.
 
 ## [0.4.0] - 2026-12-18
 

@@ -110,7 +110,8 @@ fn golden_control_targets_roundtrip_flat_and_canonical() {
             "session_id": "sess-golden",
             "thread_id": "root",
             "runtime_incarnation": "4",
-            "command_id": "wait-original"
+            "command_id": "wait-original",
+            "operation_id": "9007199254740993"
         }))
         .unwrap(),
     ];
@@ -1227,9 +1228,17 @@ fn collab_types_results_events_and_args_roundtrip_uniformly_in_snake_case() {
     };
     let wait_view = WaitView {
         call_id: Some(ToolCallId::new("call_wait_1")),
+        operation_id: None,
         mode: WaitMode::All,
         targets: vec![ThreadId::new("root/child-1")],
         deadline: Some(LogicalTime::from_millis(5_000)),
+    };
+    let standalone_wait_view = WaitView {
+        call_id: None,
+        operation_id: Some(OperationId(42)),
+        mode: WaitMode::Any,
+        targets: vec![ThreadId::new("root/child-2")],
+        deadline: None,
     };
     let child_notice = ChildNotice {
         child_thread_id: ThreadId::new("root/child-1"),
@@ -1309,6 +1318,7 @@ fn collab_types_results_events_and_args_roundtrip_uniformly_in_snake_case() {
         "wait_args": wait_args,
         "wait_result": wait_result,
         "wait_view": wait_view,
+        "standalone_wait_view": standalone_wait_view,
         "child_notice": child_notice,
         "collab_events": collab_events,
     });
@@ -1328,6 +1338,10 @@ fn collab_types_results_events_and_args_roundtrip_uniformly_in_snake_case() {
     assert_eq!(
         serde_json::from_value::<WaitView>(bundle["wait_view"].clone()).unwrap(),
         wait_view
+    );
+    assert_eq!(
+        serde_json::from_value::<WaitView>(bundle["standalone_wait_view"].clone()).unwrap(),
+        standalone_wait_view
     );
     assert_eq!(
         serde_json::from_value::<ChildNotice>(bundle["child_notice"].clone()).unwrap(),
@@ -1679,6 +1693,7 @@ fn rich_checkpoint() -> CoreCheckpoint {
                     targets: vec![child_approval.clone()],
                     mode: WaitMode::All,
                     deadline: Some(LogicalTime::from_millis(60_000)),
+                    operation_id: None,
                 }),
                 ..ThreadCheckpoint::new(root, ThreadStatus::WaitingAgents)
             },
@@ -2136,6 +2151,7 @@ fn golden_read_views_roundtrip_in_snake_case() {
         pending_approvals: Vec::new(),
         active_wait: Some(WaitView {
             call_id: Some(ToolCallId::new("call-wait-1")),
+            operation_id: None,
             mode: WaitMode::All,
             targets: vec![child.clone()],
             deadline: Some(LogicalTime::from_millis(60_000)),

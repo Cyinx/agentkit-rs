@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::ids::{EntryId, LogicalTime, RunId, StepId, ThreadId, ToolCallId};
+use crate::ids::{EntryId, LogicalTime, OperationId, RunId, StepId, ThreadId, ToolCallId};
 use crate::protocol::RunOutcome;
 use crate::types::{
     CanonicalMessage, ContentBlock, MessageRole, ThreadStatus, ToolSpec, TranscriptEntry,
@@ -114,6 +114,9 @@ pub struct WaitResult {
 pub struct WaitView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<ToolCallId>,
+    /// Monotonic runtime identity of an active standalone `Wait` command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
     pub mode: WaitMode,
     pub targets: Vec<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +319,7 @@ pub(crate) enum WaitSource {
     },
     Command {
         command_id: crate::ids::CommandId,
+        operation_id: OperationId,
     },
 }
 
@@ -329,12 +333,13 @@ pub(crate) struct ActiveWait {
 
 impl ActiveWait {
     pub(crate) fn to_view(&self) -> WaitView {
-        let call_id = match &self.source {
-            WaitSource::ToolCall { call_id, .. } => Some(call_id.clone()),
-            WaitSource::Command { .. } => None,
+        let (call_id, operation_id) = match &self.source {
+            WaitSource::ToolCall { call_id, .. } => (Some(call_id.clone()), None),
+            WaitSource::Command { operation_id, .. } => (None, Some(*operation_id)),
         };
         WaitView {
             call_id,
+            operation_id,
             mode: self.mode,
             targets: self.targets.clone(),
             deadline: self.deadline,

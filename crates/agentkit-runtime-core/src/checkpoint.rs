@@ -212,6 +212,9 @@ pub struct ActiveWaitCheckpoint {
     pub mode: WaitMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<LogicalTime>,
+    /// Monotonic identity of a standalone Wait; absent in legacy checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -547,6 +550,26 @@ impl CoreCheckpoint {
                         message: format!(
                             "thread `{}` active_wait targets must not be empty",
                             t.thread_id
+                        ),
+                    });
+                }
+                if wait.operation_id.is_some()
+                    && !matches!(&wait.source, WaitSourceCheckpoint::Command { .. })
+                {
+                    return Err(CoreError::CorruptedCheckpoint {
+                        message: format!(
+                            "thread `{}` active_wait operation_id is only valid for a command wait",
+                            t.thread_id
+                        ),
+                    });
+                }
+                if let Some(operation_id) = wait.operation_id
+                    && operation_id.0 >= self.counters.next_operation_id
+                {
+                    return Err(CoreError::CorruptedCheckpoint {
+                        message: format!(
+                            "thread `{}` active_wait operation_id ({}) must be < counters.next_operation_id ({})",
+                            t.thread_id, operation_id, self.counters.next_operation_id
                         ),
                     });
                 }

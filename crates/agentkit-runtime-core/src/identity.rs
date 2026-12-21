@@ -12,6 +12,8 @@ use crate::ids::{CommandId, OperationId, RunId, RuntimeIncarnation, SessionId, S
 /// A Run retains its identity across Steps, including an overflow Compaction. Only work
 /// outside a Run uses the standalone Compaction or Wait identity. All three are fenced by
 /// Session, Thread and RuntimeIncarnation, and carry numeric IDs as exact decimal strings.
+/// A standalone Wait retains both its initiating CommandId and its monotonic runtime
+/// OperationId so reusing the command id cannot revive an old target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct ControlTarget {
     pub session_id: SessionId,
@@ -57,6 +59,9 @@ pub(crate) enum ControlledWork {
     Wait {
         /// The initiating Wait command, not the Abort command.
         command_id: CommandId,
+        /// A monotonic runtime allocation that distinguishes repeated waits in one incarnation.
+        #[serde(serialize_with = "serialize_operation_id")]
+        operation_id: OperationId,
     },
 }
 
@@ -100,13 +105,16 @@ fn control_target_from_raw(raw: RawControlTarget) -> Result<ControlTarget, &'sta
         ("compaction", None, Some(operation_id), None) => {
             ControlledWork::Compaction { operation_id }
         }
-        ("wait", None, None, Some(command_id)) => {
+        ("wait", None, Some(operation_id), Some(command_id)) => {
             if command_id.as_str().trim().is_empty() {
                 return Err("control target command_id must not be blank");
             }
-            ControlledWork::Wait { command_id }
+            ControlledWork::Wait {
+                command_id,
+                operation_id,
+            }
         }
-        _ => return Err("control target kind must match exactly one execution identifier"),
+        _ => return Err("control target kind must match its required execution identifiers"),
     };
     Ok(ControlTarget {
         session_id: raw.session_id,

@@ -253,11 +253,16 @@ impl ThreadState {
                 }
             }
             ThreadStatus::WaitingAgents if self.active_run.is_none() => {
-                let WaitSource::Command { command_id } = &self.active_wait.as_ref()?.source else {
+                let WaitSource::Command {
+                    command_id,
+                    operation_id,
+                } = &self.active_wait.as_ref()?.source
+                else {
                     return None;
                 };
                 ControlledWork::Wait {
                     command_id: command_id.clone(),
+                    operation_id: *operation_id,
                 }
             }
             ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::WaitingAgents => {
@@ -334,28 +339,41 @@ impl ThreadState {
     }
 
     pub(super) fn to_checkpoint(&self) -> ThreadCheckpoint {
-        let active_wait = self.active_wait.as_ref().map(|w| ActiveWaitCheckpoint {
-            source: match &w.source {
+        let active_wait = self.active_wait.as_ref().map(|w| {
+            let (source, operation_id) = match &w.source {
                 WaitSource::ToolCall {
                     call_index,
                     call_id,
                     run_id,
                     step_id,
                     trigger_command_id,
-                } => WaitSourceCheckpoint::ToolCall {
-                    call_index: *call_index,
-                    call_id: call_id.clone(),
-                    run_id: *run_id,
-                    step_id: *step_id,
-                    trigger_command_id: trigger_command_id.clone(),
-                },
-                WaitSource::Command { command_id } => WaitSourceCheckpoint::Command {
-                    command_id: command_id.clone(),
-                },
-            },
-            targets: w.targets.clone(),
-            mode: w.mode,
-            deadline: w.deadline,
+                } => (
+                    WaitSourceCheckpoint::ToolCall {
+                        call_index: *call_index,
+                        call_id: call_id.clone(),
+                        run_id: *run_id,
+                        step_id: *step_id,
+                        trigger_command_id: trigger_command_id.clone(),
+                    },
+                    None,
+                ),
+                WaitSource::Command {
+                    command_id,
+                    operation_id,
+                } => (
+                    WaitSourceCheckpoint::Command {
+                        command_id: command_id.clone(),
+                    },
+                    Some(*operation_id),
+                ),
+            };
+            ActiveWaitCheckpoint {
+                source,
+                targets: w.targets.clone(),
+                mode: w.mode,
+                deadline: w.deadline,
+                operation_id,
+            }
         });
         let active_compaction =
             self.active_compaction

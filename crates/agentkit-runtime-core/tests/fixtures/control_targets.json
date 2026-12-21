@@ -25,6 +25,7 @@
     "thread_id": "root",
     "runtime_incarnation": "4",
     "kind": "wait",
-    "command_id": "wait-original"
+    "command_id": "wait-original",
+    "operation_id": "9007199254740993"
   }
 ]

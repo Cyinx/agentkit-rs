@@ -172,7 +172,7 @@ impl Runtime {
                 Some(*step_id),
                 Some(call_id.clone()),
             ),
-            WaitSource::Command { command_id } => (Some(command_id.clone()), None, None, None),
+            WaitSource::Command { command_id, .. } => (Some(command_id.clone()), None, None, None),
         };
         output.events.push(self.durable_event(
             waiter_id.clone(),
@@ -253,11 +253,13 @@ impl Runtime {
             return Ok(());
         }
 
+        let operation_id = self.counters.alloc_operation_id();
         if let Some(thread) = self.threads.get_mut(&cmd.thread_id) {
             thread.status = ThreadStatus::WaitingAgents;
             thread.active_wait = Some(ActiveWait {
                 source: WaitSource::Command {
                     command_id: cmd.command_id.clone(),
+                    operation_id,
                 },
                 targets: deduped_targets.clone(),
                 mode: cmd.mode,
@@ -300,7 +302,7 @@ impl Runtime {
         };
         let result = self.build_wait_result(&wait, status);
         match wait.source {
-            WaitSource::Command { command_id } => {
+            WaitSource::Command { command_id, .. } => {
                 if let Some(thread) = self.threads.get_mut(waiter_id)
                     && thread.status == ThreadStatus::WaitingAgents
                 {
