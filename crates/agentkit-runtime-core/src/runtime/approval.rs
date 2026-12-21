@@ -151,6 +151,7 @@ impl Runtime {
                 reason: Some(reason),
                 side_effect_status,
             },
+            None,
             now,
             output,
         );

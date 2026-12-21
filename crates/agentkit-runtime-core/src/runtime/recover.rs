@@ -261,17 +261,16 @@ impl Runtime {
                         Some(run.step_id),
                         now,
                         outcome.clone(),
+                        None,
                         output,
                     );
                 }
                 for prompt in comp.queued_prompts {
-                    self.push_run_settled(
+                    self.settle_unstarted_prompt(
                         tid,
                         prompt.command_id,
-                        None,
-                        None,
-                        now,
                         outcome.clone(),
+                        now,
                         output,
                     );
                 }
@@ -642,34 +641,10 @@ impl Runtime {
             Some(ctx.step_id),
             ctx.now,
             outcome.clone(),
+            None,
             output,
         );
         self.settle_thread_queued_prompts(ctx.thread_id, outcome, ctx.now, output);
-    }
-
-    /// Announces how a command's work ended during recovery without going through a run.
-    #[allow(clippy::too_many_arguments)]
-    fn push_run_settled(
-        &self,
-        thread_id: &ThreadId,
-        command_id: CommandId,
-        run_id: Option<RunId>,
-        step_id: Option<StepId>,
-        now: LogicalTime,
-        outcome: RunOutcome,
-        output: &mut StepOutput,
-    ) {
-        output.events.push(self.durable_event(
-            thread_id.clone(),
-            Some(command_id),
-            run_id,
-            step_id,
-            now,
-            RuntimeEventPayload::RunSettled {
-                outcome,
-                run_facts: None,
-            },
-        ));
     }
 }
 

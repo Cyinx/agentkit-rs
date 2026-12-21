@@ -92,6 +92,7 @@ impl Runtime {
                         RunOutcome::Failed {
                             error: OperationError::timeout(reason, side_effect_status),
                         },
+                        None,
                         now,
                         output,
                     );

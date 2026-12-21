@@ -10,10 +10,10 @@ use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CallDisposition, CallRef, CanonicalMessage, CloseThreadCommand,
     CommandId, ContentBlock, DurabilityClass, IgnoredResultReason, LogicalTime, MessageRole,
     ModelResponse, OpRef, Operation, OperationError, OperationResult, PromptCommand,
-    RemainingEffect, RunOutcome, RunToolOperation, Runtime, RuntimeCommand, RuntimeConfig,
-    RuntimeEventPayload, SessionId, SideEffectStatus, StepMode, StepOutput, ThreadId, ThreadStatus,
-    ToolAuthorizationDecision, ToolCall, ToolCallId, ToolFailureKind, ToolSpec,
-    TranscriptEntryKind,
+    RemainingEffect, RunAbortOrigin, RunOutcome, RunToolOperation, Runtime, RuntimeCommand,
+    RuntimeConfig, RuntimeEventPayload, SessionId, SideEffectStatus, StepMode, StepOutput,
+    ThreadId, ThreadStatus, ToolAuthorizationDecision, ToolCall, ToolCallId, ToolFailureKind,
+    ToolSpec, TranscriptEntryKind,
 };
 use serde_json::{Value, json};
 
@@ -481,6 +481,80 @@ fn abort_with_proof_settles_run_tool_not_started_and_later_intercept_receipt_is_
                 }
             )
     }));
+}
+
+#[test]
+fn in_flight_write_keeps_unknown_effects_but_only_finalization_has_an_abort_origin() {
+    let mut running = start_running_write("write-interrupted", None);
+    let cp = running.runtime.checkpoint_v3();
+    let entries = running
+        .runtime
+        .inspect_thread(&running.root)
+        .unwrap()
+        .transcript;
+    let (recovered, recovery) = Runtime::recover_v3(
+        config(&running.session, vec![spec("write_seq", false, true)], None),
+        cp,
+        BTreeMap::from([(running.root.clone(), entries)]),
+        ms(200),
+        agentkit_runtime_core::RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap();
+    assert!(recovery.operations.is_empty());
+    let finalized = running
+        .runtime
+        .step_with_mode(
+            ms(200),
+            StepMode::Finalize {
+                reason: "shutdown".into(),
+            },
+        )
+        .unwrap();
+    for (runtime, step, expected) in [
+        (&recovered, &recovery, None),
+        (
+            &running.runtime,
+            &finalized,
+            Some(RunAbortOrigin::Finalization),
+        ),
+    ] {
+        let mut terminal = step.events.iter().filter_map(|event| match &event.payload {
+            RuntimeEventPayload::RunSettled {
+                outcome,
+                abort_origin,
+                ..
+            } => {
+                assert_eq!(event.run_id, Some(running.run_tool.run_id));
+                assert_eq!(*abort_origin, expected);
+                Some(outcome)
+            }
+            _ => None,
+        });
+        let outcome = terminal.next().unwrap();
+        assert!(terminal.next().is_none());
+        assert_eq!(runtime.last_run_outcome(&running.root), Some(outcome));
+        assert!(matches!(
+            (expected, outcome),
+            (
+                None,
+                RunOutcome::Interrupted {
+                    side_effect_status: SideEffectStatus::Unknown,
+                    ..
+                }
+            ) | (
+                Some(RunAbortOrigin::Finalization),
+                RunOutcome::Aborted {
+                    side_effect_status: SideEffectStatus::Unknown,
+                    ..
+                }
+            )
+        ));
+        assert_eq!(step.call_facts.len(), 1);
+        assert_eq!(
+            step.call_facts[0].remaining_effect,
+            RemainingEffect::Unknown
+        );
+    }
 }
 
 #[test]

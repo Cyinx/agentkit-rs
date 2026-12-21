@@ -165,9 +165,43 @@ impl Runtime {
                 reason,
                 side_effect_status,
             },
+            None,
             now,
             output,
         );
+    }
+
+    /// Only an actual Run can report why it was aborted. Neither the step mode nor a
+    /// reason supplied by a command can establish provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_run_settled(
+        &self,
+        thread_id: &ThreadId,
+        command_id: CommandId,
+        run_id: Option<RunId>,
+        step_id: Option<StepId>,
+        now: LogicalTime,
+        outcome: RunOutcome,
+        abort_origin: Option<RunAbortOrigin>,
+        output: &mut StepOutput,
+    ) {
+        let abort_origin = if run_id.is_some() && matches!(outcome, RunOutcome::Aborted { .. }) {
+            abort_origin
+        } else {
+            None
+        };
+        output.events.push(self.durable_event(
+            thread_id.clone(),
+            Some(command_id),
+            run_id,
+            step_id,
+            now,
+            RuntimeEventPayload::RunSettled {
+                outcome,
+                run_facts: None,
+                abort_origin,
+            },
+        ));
     }
 
     /// Records `outcome` as the latest outcome of `run_id` on the thread and emits the
@@ -180,6 +214,7 @@ impl Runtime {
         step_id: StepId,
         trigger_command_id: &CommandId,
         outcome: RunOutcome,
+        abort_origin: Option<RunAbortOrigin>,
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
@@ -187,17 +222,16 @@ impl Runtime {
             thread.last_run_id = Some(run_id);
             thread.last_run_outcome = Some(outcome.clone());
         }
-        output.events.push(self.durable_event(
-            thread_id.clone(),
-            Some(trigger_command_id.clone()),
+        self.push_run_settled(
+            thread_id,
+            trigger_command_id.clone(),
             Some(run_id),
             Some(step_id),
             now,
-            RuntimeEventPayload::RunSettled {
-                outcome: outcome.clone(),
-                run_facts: None,
-            },
-        ));
+            outcome,
+            abort_origin,
+            output,
+        );
     }
 
     /// Terminal transition of a run whose `Thread` status the caller has already set and
@@ -220,6 +254,7 @@ impl Runtime {
             step_id,
             trigger_command_id,
             outcome.clone(),
+            None,
             now,
             output,
         );
@@ -229,7 +264,8 @@ impl Runtime {
     /// Terminal transition of a run whose `Thread` status the caller has already set and
     /// whose thread will not continue (aborted, failed, closed): records the outcome, settles
     /// every queued prompt with the same outcome (they were reported `Admitted` when queued,
-    /// so they are owed an explicit terminal event), and wakes waiting parents.
+    /// so they are owed an explicit terminal event), and wakes waiting parents. Queued prompts
+    /// never started a Run, so they never carry the Run's abort origin.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn settle_run_draining_queue(
         &mut self,
@@ -238,6 +274,7 @@ impl Runtime {
         step_id: StepId,
         trigger_command_id: &CommandId,
         outcome: RunOutcome,
+        abort_origin: Option<RunAbortOrigin>,
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
@@ -247,6 +284,7 @@ impl Runtime {
             step_id,
             trigger_command_id,
             outcome.clone(),
+            abort_origin,
             now,
             output,
         );
@@ -262,23 +300,31 @@ impl Runtime {
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
-        let drained: Vec<PromptCommand> = self
-            .threads
-            .get_mut(thread_id)
-            .map(|t| t.queued_prompts.drain(..).collect())
-            .unwrap_or_default();
-        for prompt in drained {
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(prompt.command_id),
-                None,
-                None,
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return;
+        };
+        for prompt in std::mem::take(&mut thread.queued_prompts) {
+            self.settle_unstarted_prompt(
+                thread_id,
+                prompt.command_id,
+                outcome.clone(),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                output,
+            );
         }
+    }
+
+    /// Admitted but unstarted Prompts have neither a Run identity nor an abort origin.
+    pub(super) fn settle_unstarted_prompt(
+        &self,
+        thread_id: &ThreadId,
+        command_id: CommandId,
+        outcome: RunOutcome,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) {
+        self.push_run_settled(
+            thread_id, command_id, None, None, now, outcome, None, output,
+        );
     }
 }

@@ -1969,6 +1969,7 @@ fn explicit_abort_run_policy_aborts_run_on_denial_or_expiration_with_paired_resu
                         side_effect_status: SideEffectStatus::None,
                         ..
                     },
+                    abort_origin: None,
                     ..
                 }
             )

@@ -28,16 +28,16 @@ use crate::protocol::{
     CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand, CompactContextOperation,
     CompactionOperationResult, FollowUpCommand, IgnoredResultReason, ModelOperationResult,
     Operation, OperationKind, OperationResult, OperationResultPayload, PromptCommand,
-    ResolveApprovalCommand, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RuntimeCommand,
-    RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput,
-    ThreadEntryDelta, ThreadHeader, ToolOperationResult, WaitCommand,
+    ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome,
+    RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand,
+    StepOutput, ThreadEntryDelta, ThreadHeader, ToolOperationResult, WaitCommand,
 };
 use crate::tool_batch::{FrozenApprovalSpec, NeverStartedProofs, PendingCollabAction, ToolBatch};
 use crate::types::{
     AttachThreadSpec, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, DurabilityClass,
     GraphView, MessageRole, PendingApprovalView, RunPhase, RuntimeConfig, SystemPrompt,
     ThreadStatus, ThreadSummary, ThreadView, TokenUsage, TranscriptEntry, TranscriptEntryKind,
-    validate_thread_id,
+    thread_has_pending_work, validate_thread_id,
 };
 
 mod admission;
@@ -555,6 +555,13 @@ impl Runtime {
         Some(view)
     }
 
+    /// Borrows [`ThreadView::last_run_outcome`] without cloning the transcript. A standalone
+    /// Compaction failure can replace this value without starting a Run. Use the actual
+    /// [`RuntimeEventPayload::RunSettled`] for Run identity and abort provenance.
+    pub fn last_run_outcome(&self, thread_id: &ThreadId) -> Option<&RunOutcome> {
+        self.threads.get(thread_id)?.last_run_outcome.as_ref()
+    }
+
     /// Returns the exact control target currently exposed for `thread_id` without cloning the
     /// thread graph or transcript. Hosts must recheck this before installing cancellation guards.
     pub fn control_target(&self, thread_id: &ThreadId) -> Option<ControlTarget> {
@@ -599,6 +606,12 @@ impl Runtime {
             }
             let (last_run_facts, active_run_facts, suspended_run_facts) =
                 self.thread_run_facts(&thread.thread_id);
+            let has_pending_work = thread_has_pending_work(
+                thread.active_run.as_ref(),
+                thread.active_wait.as_ref(),
+                thread.active_compaction.as_ref(),
+                thread.queued_prompts.len(),
+            );
             summaries.push(ThreadSummary {
                 thread_id: thread.thread_id.clone(),
                 parent_thread_id: thread.parent_thread_id.clone(),
@@ -607,6 +620,8 @@ impl Runtime {
                 child_thread_ids: children_map.remove(&thread.thread_id).unwrap_or_default(),
                 status: thread.status,
                 active_run_id: thread.active_run.as_ref().map(|r| r.run_id),
+                latest_run_id: thread.last_run_id,
+                has_pending_work,
                 control_target: thread
                     .control_target(&self.config.session_id, self.runtime_incarnation),
                 leaf_id: thread.leaf_id,
@@ -905,20 +920,16 @@ impl Runtime {
         let command_id = cmd.command_id.clone();
         let thread_id = cmd.thread_id.clone();
         if let Err(error) = self.start_prompt_run(cmd, now, output) {
-            output.events.push(self.durable_event(
-                thread_id,
-                Some(command_id),
-                None,
-                None,
-                now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: RunOutcome::Aborted {
-                        reason: Some(format!("prompt could not start: {error}")),
-                        side_effect_status: SideEffectStatus::None,
-                    },
-                    run_facts: None,
+            self.settle_unstarted_prompt(
+                &thread_id,
+                command_id,
+                RunOutcome::Aborted {
+                    reason: Some(format!("prompt could not start: {error}")),
+                    side_effect_status: SideEffectStatus::None,
                 },
-            ));
+                now,
+                output,
+            );
         }
     }
 }

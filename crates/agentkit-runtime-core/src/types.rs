@@ -916,6 +916,23 @@ pub struct ThreadView {
     pub suspended_run_facts: Option<RunFacts>,
 }
 
+fn legacy_pending_work() -> bool {
+    true
+}
+
+/// One pending-work predicate shared by live summaries and checkpoints.
+pub(crate) fn thread_has_pending_work<R, W, C>(
+    active_run: Option<&R>,
+    active_wait: Option<&W>,
+    active_compaction: Option<&C>,
+    queued_prompts: usize,
+) -> bool {
+    active_run.is_some()
+        || active_wait.is_some()
+        || active_compaction.is_some()
+        || queued_prompts != 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ThreadSummary {
@@ -929,6 +946,20 @@ pub struct ThreadSummary {
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<RunId>,
+    /// Most recently started Run (`last_run_id`), active, suspended or settled, encoded as a
+    /// canonical decimal string. `active_run_id` remains the older Run identity field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::identity::serialize_optional_run_id",
+        deserialize_with = "crate::identity::present_run_id"
+    )]
+    pub latest_run_id: Option<RunId>,
+    /// An active Run, wait, Compaction (including its suspended Run or queue), or queued Prompt.
+    /// Legacy summaries that omit this field conservatively report `true`; new summaries
+    /// always serialize it.
+    #[serde(default = "legacy_pending_work")]
+    pub has_pending_work: bool,
     /// Exact execution to address with Abort; Steer and FollowUp also require an active Run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_target: Option<ControlTarget>,

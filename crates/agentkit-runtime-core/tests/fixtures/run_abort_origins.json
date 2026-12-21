@@ -1,0 +1,28 @@
+[
+  {
+    "event_type": "run_settled",
+    "outcome": {
+      "status": "aborted",
+      "reason": "daemon shutdown",
+      "side_effect_status": "none"
+    },
+    "abort_origin": "command"
+  },
+  {
+    "event_type": "run_settled",
+    "outcome": {
+      "status": "aborted",
+      "reason": "daemon shutdown",
+      "side_effect_status": "none"
+    },
+    "abort_origin": "finalization"
+  },
+  {
+    "event_type": "run_settled",
+    "outcome": {
+      "status": "aborted",
+      "reason": "daemon shutdown",
+      "side_effect_status": "none"
+    }
+  }
+]

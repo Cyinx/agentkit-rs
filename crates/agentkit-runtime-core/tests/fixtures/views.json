@@ -19,6 +19,8 @@
           "thread_id": "root"
         },
         "depth": 0,
+        "has_pending_work": true,
+        "latest_run_id": "5",
         "leaf_id": 7,
         "status": "waiting_agents",
         "system_prompt_version": 2,
@@ -39,6 +41,8 @@
           "root",
           5
         ],
+        "has_pending_work": true,
+        "latest_run_id": "6",
         "leaf_id": 7,
         "parent_thread_id": "root",
         "status": "waiting_approval",

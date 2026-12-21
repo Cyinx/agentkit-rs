@@ -2,8 +2,8 @@ use agentkit_runtime_core::{
     ApprovalDecision, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome,
     CompactCommand, CompactionPolicy, CompactionSummary, DurabilityClass, EntryId, LogicalTime,
     MessageRole, ModelResponse, Operation, OperationResult, PromptCommand, ResolveApprovalCommand,
-    RunOutcome, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId,
-    SideEffectStatus, StepMode, ThreadId, ThreadStatus, ToolAuthorizationDecision,
+    RunAbortOrigin, RunOutcome, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    SessionId, SideEffectStatus, StepMode, ThreadId, ThreadStatus, ToolAuthorizationDecision,
 };
 
 #[test]
@@ -94,6 +94,7 @@ fn finalize_admits_idle_prompt_as_started_and_aborted_in_one_step() {
                 reason: Some(reason),
                 side_effect_status: SideEffectStatus::None,
             },
+            abort_origin: Some(RunAbortOrigin::Finalization),
             ..
         } if reason == "daemon shutdown"
     ));
@@ -101,6 +102,9 @@ fn finalize_admits_idle_prompt_as_started_and_aborted_in_one_step() {
     let view = runtime.inspect_thread(&root).expect("view");
     assert_eq!(view.status, ThreadStatus::Idle);
     assert_eq!(view.active_run_id, None);
+    let summary = &runtime.inspect_graph().threads[0];
+    assert_eq!(summary.latest_run_id, Some(run_id));
+    assert!(!summary.has_pending_work);
     assert_eq!(
         view.last_run_outcome,
         Some(RunOutcome::Aborted {
@@ -192,6 +196,7 @@ fn finalize_keeps_natural_completion_and_does_not_start_authorization_or_tools()
         &event.payload,
         RuntimeEventPayload::RunSettled {
             outcome: RunOutcome::Settled { .. },
+            abort_origin: None,
             ..
         }
     )));
@@ -270,6 +275,7 @@ fn finalize_keeps_natural_completion_and_does_not_start_authorization_or_tools()
                 reason: Some(reason),
                 ..
             },
+            abort_origin: Some(RunAbortOrigin::Finalization),
             ..
         } if reason == "daemon shutdown"
     )));
@@ -395,6 +401,7 @@ fn finalize_preserves_natural_input_required_and_pairs_the_interrupting_tool_onc
         &event.payload,
         RuntimeEventPayload::RunSettled {
             outcome: RunOutcome::InputRequired { final_entry_id: Some(id) },
+            abort_origin: None,
             ..
         } if *id == final_entry_id
     )));
@@ -532,6 +539,7 @@ fn finalize_after_compaction_completion_settles_queued_prompts_by_command_id() {
                             reason: Some(reason),
                             side_effect_status: SideEffectStatus::None,
                         },
+                        abort_origin: None,
                         ..
                     } if reason == "daemon shutdown"
                 )
@@ -695,6 +703,7 @@ fn finalize_keeps_approved_decision_and_settles_unstarted_tool_once() {
                 reason: Some(reason),
                 ..
             },
+            abort_origin: Some(RunAbortOrigin::Finalization),
             ..
         } if reason == "daemon shutdown"
     )));
@@ -776,6 +785,7 @@ fn finalize_settles_retryable_model_failure_as_shutdown_without_retry() {
                 reason: Some(reason),
                 ..
             },
+            abort_origin: Some(RunAbortOrigin::Finalization),
             ..
         } if reason == "daemon shutdown"
     )));
@@ -904,6 +914,7 @@ fn finalize_expires_quiescent_approval_once_without_starting_tool() {
                 reason: Some(reason),
                 ..
             },
+            abort_origin: Some(RunAbortOrigin::Finalization),
             ..
         } if reason == "daemon shutdown"
     )));

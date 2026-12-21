@@ -195,7 +195,19 @@ fn deserialize_operation_id<'de, D: Deserializer<'de>>(
     deserialize_decimal(deserializer).map(OperationId)
 }
 
-fn present_run_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<RunId>, D::Error> {
+pub(crate) fn serialize_optional_run_id<S: Serializer>(
+    value: &Option<RunId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(run_id) => serialize_run_id(run_id, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+pub(crate) fn present_run_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RunId>, D::Error> {
     deserialize_run_id(deserializer).map(Some)
 }
 

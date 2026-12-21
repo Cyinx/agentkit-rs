@@ -308,7 +308,16 @@ impl Runtime {
                             .get(&cmd.thread_id)
                             .is_some_and(|thread| thread.status != ThreadStatus::Compacting)
                     {
-                        self.settle_compaction_queued_prompt(cmd, reason, now, output);
+                        self.settle_unstarted_prompt(
+                            &cmd.thread_id,
+                            cmd.command_id,
+                            RunOutcome::Aborted {
+                                reason: Some(reason.to_string()),
+                                side_effect_status: SideEffectStatus::None,
+                            },
+                            now,
+                            output,
+                        );
                         Ok(())
                     } else {
                         self.handle_prompt(cmd, now, output)

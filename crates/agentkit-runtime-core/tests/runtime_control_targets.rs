@@ -6,10 +6,10 @@ use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CanonicalMessage, CommandId, CommandOutcome, CompactCommand,
     CompactionSummary, ControlTarget, CoreCheckpoint, CoreError, FollowUpCommand, LogicalTime,
     MessageRole, ModelFailureKind, ModelResponse, Operation, OperationError, OperationId,
-    OperationResult, PromptCommand, RecoveryPolicy, RunModelOperation, RunOutcome, Runtime,
-    RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation, SessionId,
-    SteerCommand, StepMode, ThreadId, ThreadStatus, ThreadSummary, TranscriptEntry, WaitCommand,
-    WaitMode, WaitOutcomeStatus,
+    OperationResult, PromptCommand, RecoveryPolicy, RunAbortOrigin, RunId, RunModelOperation,
+    RunOutcome, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, RuntimeIncarnation,
+    SessionId, SteerCommand, StepMode, ThreadId, ThreadStatus, ThreadSummary, TranscriptEntry,
+    WaitCommand, WaitMode, WaitOutcomeStatus,
 };
 use serde_json::{Value, json};
 
@@ -64,6 +64,15 @@ fn observed(rt: &Runtime, thread: &ThreadId) -> ControlTarget {
         .into_iter()
         .find(|s| &s.thread_id == thread)
         .unwrap();
+    assert!(summary.has_pending_work);
+    let checkpoint = rt.checkpoint();
+    let cold = checkpoint
+        .threads
+        .iter()
+        .find(|t| &t.thread_id == thread)
+        .unwrap();
+    assert!(cold.has_pending_work());
+    assert_eq!(summary.latest_run_id, cold.last_run_id);
     let target = summary.control_target.unwrap();
     assert_eq!(rt.control_target(thread).as_ref(), Some(&target));
     target
@@ -286,10 +295,41 @@ fn controls_require_a_target_and_only_abort_accepts_standalone_work() {
         assert!(serde_json::from_value::<RuntimeCommand>(command).is_err());
     }
     // A legacy summary cannot supply a target, even when it reports an active_run_id.
-    let legacy = json!({"thread_id":"root", "depth":0, "child_thread_ids":[], "status":"running", "active_run_id":1});
+    let mut legacy = json!({"thread_id":"root", "depth":0, "child_thread_ids":[], "status":"running", "active_run_id":1});
     let parsed: ThreadSummary = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(parsed.control_target, None);
+    assert_eq!(parsed.latest_run_id, None);
+    assert!(parsed.has_pending_work);
+    legacy["has_pending_work"] = json!(true);
     assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+}
+
+#[test]
+fn latest_run_id_uses_the_same_exact_decimal_wire_format_as_a_run_target() {
+    let (rt, _) = setup();
+    let mut summary = rt.inspect_graph().threads.remove(0);
+    let mut wire = serde_json::to_value(&summary).unwrap();
+    assert!(wire.get("latest_run_id").is_none());
+    assert_eq!(wire["has_pending_work"], false);
+    for id in [0, 9_007_199_254_740_993, u64::MAX] {
+        summary.latest_run_id = Some(RunId(id));
+        wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["latest_run_id"], id.to_string());
+        assert_eq!(
+            serde_json::from_value::<ThreadSummary>(wire.clone()).unwrap(),
+            summary
+        );
+    }
+    for bad in [
+        json!(1),
+        json!(null),
+        json!("01"),
+        json!("+1"),
+        json!("18446744073709551616"),
+    ] {
+        wire["latest_run_id"] = bad;
+        assert!(serde_json::from_value::<ThreadSummary>(wire.clone()).is_err());
+    }
 }
 
 #[test]
@@ -330,6 +370,173 @@ fn late_commands_for_a_never_stop_or_inject_into_b() {
     assert!(out.operations.is_empty() && out.events.is_empty() && out.command_outcomes.is_empty());
     assert_eq!(rt.checkpoint_v3(), before);
     finish(&mut rt, &model_b, 4);
+}
+
+#[test]
+fn finalization_only_marks_runs_it_actually_stops_even_with_identical_reasons() {
+    use agentkit_runtime_core::{CloseThreadCommand, SideEffectStatus};
+
+    let (mut rt, root) = setup();
+    let [done, pending, cancelled, closed] =
+        ["done", "pending", "cancelled", "closed"].map(ThreadId::new);
+    for id in [&done, &pending, &cancelled, &closed] {
+        rt.attach_thread(AttachThreadSpec::new(id.clone())).unwrap();
+    }
+    let stopped = start(&mut rt, &root, "user", 1);
+    let completed = start(&mut rt, &done, "complete", 2);
+    let unfinished = start(&mut rt, &pending, "unfinished", 3);
+    let receipt = start(&mut rt, &cancelled, "worker", 4);
+    // All four main slots are occupied. This Run starts, but cannot dispatch yet.
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("close-me"),
+        closed.clone(),
+        "waiting for a slot",
+    )))
+    .unwrap();
+    let waiting = rt.step(LogicalTime(5)).unwrap();
+    assert!(waiting.operations.is_empty());
+    let waiting_run = rt.inspect_thread(&closed).unwrap().active_run_id.unwrap();
+    let reason = "daemon shutdown";
+    rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
+        command_id: CommandId::new("stop"),
+        thread_id: root.clone(),
+        target: observed(&rt, &root),
+        reason: Some(reason.into()),
+    }))
+    .unwrap();
+    rt.ingest_command(RuntimeCommand::CloseThread(CloseThreadCommand {
+        command_id: CommandId::new("close"),
+        thread_id: closed.clone(),
+    }))
+    .unwrap();
+    rt.ingest_result(OperationResult::model_ok(
+        completed.runtime_incarnation,
+        completed.operation_id,
+        done.clone(),
+        completed.run_id,
+        completed.step_id,
+        completed.attempt,
+        false,
+        ModelResponse::from_message(CanonicalMessage::text(MessageRole::Assistant, "done")),
+    ))
+    .unwrap();
+    rt.ingest_result(OperationResult::model_err(
+        receipt.runtime_incarnation,
+        receipt.operation_id,
+        cancelled.clone(),
+        receipt.run_id,
+        receipt.step_id,
+        receipt.attempt,
+        false,
+        OperationError::cancelled(reason, SideEffectStatus::None),
+    ))
+    .unwrap();
+
+    let mode = StepMode::Finalize {
+        reason: reason.into(),
+    };
+    let mut replay = rt.clone();
+    let out = rt.step_with_mode(LogicalTime(6), mode.clone()).unwrap();
+    assert_eq!(out, replay.step_with_mode(LogicalTime(6), mode).unwrap());
+    assert_eq!(rt.checkpoint_v3(), replay.checkpoint_v3());
+    assert_eq!(rt.inspect_graph(), replay.inspect_graph());
+    assert!(matches!(
+        out.operations.as_slice(),
+        [Operation::Cancel(user), Operation::Cancel(shutdown)]
+            if user.target_operation_id == stopped.operation_id
+                && shutdown.target_operation_id == unfinished.operation_id
+    ));
+    assert!(matches!(
+        out.command_outcomes.as_slice(),
+        [CommandOutcome::Admitted { thread_id: user, .. }, CommandOutcome::Admitted { thread_id: closing, .. }]
+            if user == &root && closing == &closed
+    ));
+    let terminal: Vec<_> = out
+        .events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            RuntimeEventPayload::RunSettled {
+                outcome,
+                abort_origin,
+                ..
+            } => {
+                assert_eq!(rt.last_run_outcome(&event.thread_id), Some(outcome));
+                Some((&event.thread_id, event.run_id, *abort_origin))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminal,
+        [
+            (&root, Some(stopped.run_id), Some(RunAbortOrigin::Command)),
+            (&closed, Some(waiting_run), None),
+            (&done, Some(completed.run_id), None),
+            (&cancelled, Some(receipt.run_id), None),
+            (
+                &pending,
+                Some(unfinished.run_id),
+                Some(RunAbortOrigin::Finalization)
+            ),
+        ]
+    );
+    for id in [&root, &pending, &cancelled] {
+        assert_eq!(
+            rt.last_run_outcome(id),
+            Some(&RunOutcome::Aborted {
+                reason: Some(reason.into()),
+                side_effect_status: SideEffectStatus::None,
+            })
+        );
+    }
+    assert!(matches!(
+        rt.last_run_outcome(&done),
+        Some(RunOutcome::Settled { .. })
+    ));
+    assert_eq!(rt.last_run_outcome(&ThreadId::new("missing")), None);
+    assert!(
+        rt.inspect_graph()
+            .threads
+            .iter()
+            .all(|thread| !thread.has_pending_work)
+    );
+    let cp = rt.checkpoint_v3();
+    assert!(
+        cp.body
+            .threads
+            .iter()
+            .all(|thread| !thread.has_pending_work())
+    );
+    assert!(!serde_json::to_string(&cp).unwrap().contains("abort_origin"));
+    let (mut recovered, recovery) = Runtime::recover_v3(
+        RuntimeConfig::new(SessionId::new(SESSION)),
+        cp,
+        transcript_windows(&rt),
+        LogicalTime(7),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap();
+    assert!(
+        !recovery
+            .events
+            .iter()
+            .any(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { .. }))
+    );
+    assert_eq!(
+        recovered.last_run_outcome(&pending),
+        rt.last_run_outcome(&pending)
+    );
+    let successor = start(&mut recovered, &pending, "next", 8);
+    assert_ne!(successor.run_id, unfinished.run_id);
+    let next = recovered
+        .inspect_graph()
+        .threads
+        .into_iter()
+        .find(|s| s.thread_id == pending)
+        .unwrap();
+    assert_eq!(next.latest_run_id, Some(successor.run_id));
+    assert!(next.has_pending_work);
+    assert_eq!(recovered.last_run_outcome(&pending), None);
 }
 
 #[test]
@@ -419,6 +626,103 @@ fn standalone_compactions_are_distinct_even_with_identical_history() {
 }
 
 #[test]
+fn standalone_compaction_failure_overwrites_the_legacy_outcome_but_has_no_run() {
+    let (mut rt, root) = setup();
+    let model = start(&mut rt, &root, "seed", 1);
+    finish(&mut rt, &model, 2);
+    assert!(matches!(
+        rt.last_run_outcome(&root),
+        Some(RunOutcome::Settled { .. })
+    ));
+    rt.ingest_command(RuntimeCommand::Compact(CompactCommand {
+        command_id: CommandId::new("compact"),
+        thread_id: root.clone(),
+    }))
+    .unwrap();
+    let step = rt.step(LogicalTime(3)).unwrap();
+    let [Operation::CompactContext(op)] = step.operations.as_slice() else {
+        panic!("missing compaction");
+    };
+    rt.ingest_result(OperationResult::compaction_err(
+        op.runtime_incarnation,
+        op.operation_id,
+        root.clone(),
+        op.source_leaf_id,
+        op.context_hash.clone(),
+        OperationError::compaction_failed("error"),
+    ))
+    .unwrap();
+    let failed = rt.step(LogicalTime(4)).unwrap();
+    assert!(
+        !failed
+            .events
+            .iter()
+            .any(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { .. }))
+    );
+    let summary = &rt.inspect_graph().threads[0];
+    assert!(!summary.has_pending_work);
+    assert_eq!(summary.latest_run_id, Some(model.run_id));
+    assert!(
+        matches!(rt.last_run_outcome(&root), Some(RunOutcome::Failed { error }) if error.code == "compaction_failed")
+    );
+    assert_eq!(
+        rt.last_run_outcome(&root),
+        rt.checkpoint().threads[0].last_run_outcome.as_ref()
+    );
+}
+
+#[test]
+fn a_queued_prompt_alone_counts_as_pending_without_inventing_a_run() {
+    let (rt, root) = setup();
+    let mut checkpoint = rt.checkpoint();
+    let thread = &mut checkpoint.threads[0];
+    assert!(!thread.has_pending_work());
+    // A checkpoint may retain queued work without an active Run or Compaction.
+    thread.queued_prompts.push(PromptCommand::text(
+        CommandId::new("queued"),
+        root.clone(),
+        "later",
+    ));
+    assert!(thread.has_pending_work());
+    let (mut recovered, output) = Runtime::recover(
+        RuntimeConfig::new(SessionId::new(SESSION)),
+        checkpoint,
+        transcript_windows(&rt),
+        LogicalTime(1),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap();
+    assert!(output.operations.is_empty());
+    let summary = &recovered.inspect_graph().threads[0];
+    assert!(summary.has_pending_work);
+    assert_eq!(summary.latest_run_id, None);
+    assert_eq!(summary.control_target, None);
+    let finalized = recovered
+        .step_with_mode(
+            LogicalTime(2),
+            StepMode::Finalize {
+                reason: "shutdown".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(finalized.events.len(), 1);
+    let event = &finalized.events[0];
+    assert_eq!(event.run_id, None);
+    assert_eq!(event.command_id, Some(CommandId::new("queued")));
+    assert!(matches!(
+        event.payload,
+        RuntimeEventPayload::RunSettled {
+            outcome: RunOutcome::Aborted { .. },
+            abort_origin: None,
+            run_facts: None,
+        }
+    ));
+    assert!(!recovered.inspect_graph().threads[0].has_pending_work);
+    assert!(!recovered.checkpoint().threads[0].has_pending_work());
+    assert_eq!(recovered.last_run_outcome(&root), None);
+}
+
+#[test]
 fn overflow_suspends_but_does_not_retarget_the_run() {
     let (mut rt, root) = setup();
     let seed = start(&mut rt, &root, "seed", 1);
@@ -455,14 +759,63 @@ fn overflow_suspends_but_does_not_retarget_the_run() {
             })
         ));
     }
-    let mut stopped = rt.clone();
-    stopped.ingest_command(abort(&root, &target)).unwrap();
-    let out = stopped.step(LogicalTime(5)).unwrap();
-    assert!(
-        matches!(out.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == op.operation_id)
-    );
-    assert!(out.events.iter().any(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { outcome: RunOutcome::Aborted { .. }, .. } if event.run_id == Some(model.run_id))));
-    assert_eq!(stopped.control_target(&root), None);
+    let suspended = &rt.inspect_graph().threads[0];
+    assert_eq!(suspended.active_run_id, None);
+    assert_eq!(suspended.latest_run_id, Some(model.run_id));
+    for origin in [RunAbortOrigin::Command, RunAbortOrigin::Finalization] {
+        let mut stopped = rt.clone();
+        let queued = CommandId::new("queued");
+        stopped
+            .ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+                queued.clone(),
+                root.clone(),
+                "later",
+            )))
+            .unwrap();
+        assert!(stopped.step(LogicalTime(5)).unwrap().operations.is_empty());
+        let mode = if origin == RunAbortOrigin::Command {
+            stopped.ingest_command(abort(&root, &target)).unwrap();
+            StepMode::Normal
+        } else {
+            StepMode::Finalize {
+                reason: "shutdown".into(),
+            }
+        };
+        let out = stopped.step_with_mode(LogicalTime(6), mode).unwrap();
+        assert!(
+            matches!(out.operations.as_slice(), [Operation::Cancel(c)] if c.target_operation_id == op.operation_id)
+        );
+        let settlements: Vec<_> = out
+            .events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                RuntimeEventPayload::RunSettled {
+                    outcome,
+                    abort_origin,
+                    ..
+                } => {
+                    assert!(matches!(outcome, RunOutcome::Aborted { .. }));
+                    Some((event.command_id.clone(), event.run_id, *abort_origin))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            settlements,
+            [
+                (
+                    Some(CommandId::new("overflow")),
+                    Some(model.run_id),
+                    Some(origin)
+                ),
+                (Some(queued), None, None),
+            ]
+        );
+        assert_eq!(stopped.control_target(&root), None);
+        let settled = &stopped.inspect_graph().threads[0];
+        assert!(!settled.has_pending_work);
+        assert_eq!(settled.latest_run_id, Some(model.run_id));
+    }
 
     rt.ingest_result(OperationResult::compaction_ok(
         op.runtime_incarnation,

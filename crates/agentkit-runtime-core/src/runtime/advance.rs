@@ -150,6 +150,7 @@ impl Runtime {
                                 step_id,
                                 &trigger_cmd,
                                 RunOutcome::Failed { error },
+                                None,
                                 now,
                                 output,
                             );

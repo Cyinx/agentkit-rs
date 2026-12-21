@@ -275,6 +275,18 @@ pub struct ThreadCheckpoint {
 }
 
 impl ThreadCheckpoint {
+    /// Whether this checkpoint has an active Run, wait, Compaction (including a suspended Run
+    /// or its queue), or queued Prompt. Matches [`crate::ThreadSummary::has_pending_work`]
+    /// without recovering the Runtime; pending child notices are not work.
+    pub fn has_pending_work(&self) -> bool {
+        crate::types::thread_has_pending_work(
+            self.active_run.as_ref(),
+            self.active_wait.as_ref(),
+            self.active_compaction.as_ref(),
+            self.queued_prompts.len(),
+        )
+    }
+
     /// Builds an empty, idle root-thread checkpoint; fill the remaining fields for richer
     /// fixtures.
     pub fn new(thread_id: ThreadId, status: ThreadStatus) -> Self {

@@ -251,32 +251,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Settles a Prompt that was accepted while `Compacting` and never started because a
-    /// same-step compaction completion met finalization. It keeps its command id and gets no
-    /// invented `RunId`, matching other unstarted queued prompts.
-    pub(super) fn settle_compaction_queued_prompt(
-        &self,
-        cmd: PromptCommand,
-        reason: &str,
-        now: LogicalTime,
-        output: &mut StepOutput,
-    ) {
-        output.events.push(self.durable_event(
-            cmd.thread_id,
-            Some(cmd.command_id),
-            None,
-            None,
-            now,
-            RuntimeEventPayload::RunSettled {
-                outcome: RunOutcome::Aborted {
-                    reason: Some(reason.to_string()),
-                    side_effect_status: SideEffectStatus::None,
-                },
-                run_facts: None,
-            },
-        ));
-    }
-
     pub(super) fn handle_prompt(
         &mut self,
         cmd: PromptCommand,
@@ -310,17 +284,13 @@ impl Runtime {
                     .get(&cmd.thread_id)
                     .cloned()
                 {
-                    output.events.push(self.durable_event(
-                        cmd.thread_id,
-                        Some(cmd.command_id),
-                        None,
-                        None,
+                    self.settle_unstarted_prompt(
+                        &cmd.thread_id,
+                        cmd.command_id,
+                        terminal_outcome,
                         now,
-                        RuntimeEventPayload::RunSettled {
-                            outcome: terminal_outcome,
-                            run_facts: None,
-                        },
-                    ));
+                        output,
+                    );
                     return Ok(());
                 }
                 self.start_prompt_run(cmd, now, output)
@@ -487,7 +457,14 @@ impl Runtime {
             }
         });
         if let Some(comp) = active_compaction {
-            self.abort_active_compaction(&cmd.thread_id, comp, cmd.reason, now, output);
+            self.abort_active_compaction(
+                &cmd.thread_id,
+                comp,
+                cmd.reason,
+                RunAbortOrigin::Command,
+                now,
+                output,
+            );
             return Ok(());
         }
 
@@ -569,6 +546,7 @@ impl Runtime {
                 reason: cmd.reason,
                 side_effect_status,
             },
+            Some(RunAbortOrigin::Command),
             now,
             output,
         );

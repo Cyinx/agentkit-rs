@@ -73,10 +73,10 @@ pub use protocol::{
     CompactContextOperation, CompactionOperationResult, FollowUpCommand, IgnoredResultReason,
     ModelOperationResult, Operation, OperationKind, OperationResult, OperationResultPayload,
     PromptCommand, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand,
-    RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RunToolOperation, RuntimeCommand,
-    RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput,
-    ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome,
-    ToolEvidence, ToolOperationResult, WaitCommand,
+    RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RunToolOperation,
+    RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand,
+    StepOutput, ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision,
+    ToolAuthorizationOutcome, ToolEvidence, ToolOperationResult, WaitCommand,
 };
 pub use runtime::{Runtime, StepMode};
 pub use types::{

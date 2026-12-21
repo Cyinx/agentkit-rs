@@ -281,7 +281,7 @@ impl Runtime {
             }
             Err(error) => {
                 if error.kind == OperationErrorKind::Cancelled {
-                    // A cancelled RunModel receipt (host worker ack) after an Abort/close.
+                    // A worker cancellation receipt alone cannot identify an Abort command.
                     thread.active_run = None;
                     thread.status = ThreadStatus::Idle;
                     self.settle_run_draining_queue(
@@ -293,6 +293,7 @@ impl Runtime {
                             reason: Some(error.message),
                             side_effect_status: error.side_effect_status,
                         },
+                        None,
                         now,
                         output,
                     );
@@ -408,6 +409,7 @@ impl Runtime {
                         step_id,
                         &trigger_command_id,
                         RunOutcome::Failed { error },
+                        None,
                         now,
                         output,
                     );

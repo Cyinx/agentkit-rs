@@ -10,10 +10,10 @@ use agentkit_runtime_core::{
     AbortCommand, AttachThreadSpec, CallDisposition, CallFact, CallRef, CanonicalMessage,
     CommandId, CompactCommand, CompactionPolicy, ContentBlock, CoreCheckpoint, LogicalTime,
     MessageRole, ModelFailureKind, ModelResponse, Operation, OperationError, OperationResult,
-    PromptCommand, RecoveryPolicy, RemainingEffect, RunFactUpdate, RunFacts, RunOutcome,
-    RunToolOperation, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload, SessionId,
-    StepOutput, ThreadId, ThreadView, ToolAuthorizationDecision, ToolAuthorizationMode, ToolCall,
-    ToolCallId, ToolEvidence, ToolSpec, TranscriptEntry,
+    PromptCommand, RecoveryPolicy, RemainingEffect, RunAbortOrigin, RunFactUpdate, RunFacts,
+    RunOutcome, RunToolOperation, Runtime, RuntimeCommand, RuntimeConfig, RuntimeEventPayload,
+    SessionId, StepMode, StepOutput, ThreadId, ThreadView, ToolAuthorizationDecision,
+    ToolAuthorizationMode, ToolCall, ToolCallId, ToolEvidence, ToolSpec, TranscriptEntry,
 };
 use serde_json::json;
 
@@ -705,6 +705,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
         &event.payload,
         RuntimeEventPayload::RunSettled {
             outcome: RunOutcome::Aborted { .. },
+            abort_origin: Some(RunAbortOrigin::Command),
             ..
         }
     )));
@@ -740,6 +741,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
         &event.payload,
         RuntimeEventPayload::RunSettled {
             outcome: RunOutcome::Failed { .. },
+            abort_origin: None,
             ..
         }
     )));
@@ -782,6 +784,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
             &event.payload,
             RuntimeEventPayload::RunSettled {
                 outcome: RunOutcome::Interrupted { .. },
+                abort_origin: None,
                 ..
             }
         )));
@@ -799,6 +802,50 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
             decode_checkpoint_str(&serde_json::to_string(&recovered_cp).unwrap()).unwrap();
         assert_eq!(decoded.readout.run_facts, recovered_cp.run_facts);
     }
+}
+
+#[test]
+fn valid_quiescent_approval_stays_pending_through_finalization_and_recovery() {
+    let (mut rt, cfg, root, run_id, _) = a_done_b_waiting();
+    let before = rt.pending_approvals().remove(0);
+    let finalized = rt
+        .step_with_mode(
+            ms(145),
+            StepMode::Finalize {
+                reason: "shutdown".into(),
+            },
+        )
+        .unwrap();
+    assert!(finalized.operations.is_empty());
+    let cp = rt.checkpoint_v3();
+    assert!(cp.body.threads[0].has_pending_work());
+    let (recovered, recovery) = Runtime::recover_v3(
+        cfg,
+        cp,
+        transcripts(&rt),
+        ms(150),
+        RecoveryPolicy::PreserveValidApprovals,
+    )
+    .unwrap();
+    for (runtime, step) in [(&rt, &finalized), (&recovered, &recovery)] {
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event.payload, RuntimeEventPayload::RunSettled { .. }))
+        );
+        let summary = runtime.inspect_graph().threads.remove(0);
+        assert_eq!(
+            summary.status,
+            agentkit_runtime_core::ThreadStatus::WaitingApproval
+        );
+        assert!(summary.has_pending_work);
+        assert_eq!(summary.latest_run_id, Some(run_id));
+        assert_eq!(runtime.last_run_outcome(&root), None);
+    }
+    let after = recovered.pending_approvals().remove(0);
+    assert_ne!(before.operation_id, after.operation_id);
+    assert_ne!(before.runtime_incarnation, after.runtime_incarnation);
 }
 
 #[test]
@@ -970,8 +1017,13 @@ fn active_and_compaction_suspended_runs_keep_facts_across_checkpoint_and_resume(
         .events
         .iter()
         .find_map(|event| match &event.payload {
-            RuntimeEventPayload::RunSettled { run_facts, .. }
-                if event.thread_id == root && event.run_id == Some(m1.run_id) =>
+            RuntimeEventPayload::RunSettled {
+                run_facts,
+                outcome: RunOutcome::Failed { error },
+                abort_origin: None,
+            } if event.thread_id == root
+                && event.run_id == Some(m1.run_id)
+                && error.code == "compaction_failed" =>
             {
                 *run_facts
             }
@@ -1272,9 +1324,14 @@ fn fixed_width_overflow_is_marked_legacy_coverage_survives_and_old_events_decode
     });
     let decoded: RuntimeEventPayload = serde_json::from_value(old_wire).expect("old RunSettled");
     match decoded {
-        RuntimeEventPayload::RunSettled { outcome, run_facts } => {
+        RuntimeEventPayload::RunSettled {
+            outcome,
+            run_facts,
+            abort_origin,
+        } => {
             assert!(matches!(outcome, RunOutcome::Aborted { .. }));
             assert_eq!(run_facts, None);
+            assert_eq!(abort_origin, None);
         }
         other => panic!("expected RunSettled, got {other:?}"),
     }
@@ -1283,8 +1340,10 @@ fn fixed_width_overflow_is_marked_legacy_coverage_survives_and_old_events_decode
             final_entry_id: None,
         },
         run_facts: Some(facts),
+        abort_origin: None,
     };
     let wire = serde_json::to_value(&payload).unwrap();
+    assert!(wire.get("abort_origin").is_none());
     assert_eq!(wire["run_facts"]["terminated"], u32::MAX);
     assert_eq!(wire["run_facts"]["overflowed"], true);
     assert_eq!(

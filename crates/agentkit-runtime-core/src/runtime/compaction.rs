@@ -362,17 +362,16 @@ impl Runtime {
                 thread.last_run_id = Some(run.run_id);
                 thread.last_run_outcome = Some(outcome.clone());
             }
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(run.trigger_command_id),
+            self.push_run_settled(
+                thread_id,
+                run.trigger_command_id,
                 Some(run.run_id),
                 Some(run.step_id),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                outcome.clone(),
+                None,
+                output,
+            );
             Some((run.run_id, outcome.clone()))
         } else {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -385,17 +384,13 @@ impl Runtime {
         // CRITICAL: Never drop pending_child_notices, and NEVER blindly start queued Prompts!
         // Settle every queued Prompt immediately with explicit Failed(CompactionFailed) terminal outcome.
         for prompt in comp.queued_prompts {
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(prompt.command_id),
-                None,
-                None,
+            self.settle_unstarted_prompt(
+                thread_id,
+                prompt.command_id,
+                outcome.clone(),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                output,
+            );
         }
         self.settle_thread_queued_prompts(thread_id, outcome, now, output);
         self.on_thread_became_wakeable(thread_id, completed_run, now, output);
@@ -406,6 +401,7 @@ impl Runtime {
         thread_id: &ThreadId,
         comp: ActiveCompaction,
         abort_reason: Option<String>,
+        abort_origin: RunAbortOrigin,
         now: LogicalTime,
         output: &mut StepOutput,
     ) {
@@ -450,17 +446,16 @@ impl Runtime {
                 thread.last_run_id = Some(run.run_id);
                 thread.last_run_outcome = Some(outcome.clone());
             }
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(run.trigger_command_id),
+            self.push_run_settled(
+                thread_id,
+                run.trigger_command_id,
                 Some(run.run_id),
                 Some(run.step_id),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                outcome.clone(),
+                Some(abort_origin),
+                output,
+            );
             Some((run.run_id, outcome.clone()))
         } else {
             if let Some(thread) = self.threads.get_mut(thread_id) {
@@ -470,18 +465,15 @@ impl Runtime {
         };
 
         // Retain pending_child_notices untouched; immediately settle every queued Prompt as Aborted.
+        // Unstarted prompts never carry a structured origin; only the suspended real Run does.
         for prompt in comp.queued_prompts {
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(prompt.command_id),
-                None,
-                None,
+            self.settle_unstarted_prompt(
+                thread_id,
+                prompt.command_id,
+                outcome.clone(),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                output,
+            );
         }
         self.settle_thread_queued_prompts(thread_id, outcome, now, output);
         self.on_thread_became_wakeable(thread_id, completed_run, now, output);
@@ -527,30 +519,25 @@ impl Runtime {
             },
         ));
         if let Some(run) = comp.suspended_run {
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(run.trigger_command_id),
+            self.push_run_settled(
+                thread_id,
+                run.trigger_command_id,
                 Some(run.run_id),
                 Some(run.step_id),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                outcome.clone(),
+                None,
+                output,
+            );
         }
         for prompt in comp.queued_prompts {
-            output.events.push(self.durable_event(
-                thread_id.clone(),
-                Some(prompt.command_id),
-                None,
-                None,
+            self.settle_unstarted_prompt(
+                thread_id,
+                prompt.command_id,
+                outcome.clone(),
                 now,
-                RuntimeEventPayload::RunSettled {
-                    outcome: outcome.clone(),
-                    run_facts: None,
-                },
-            ));
+                output,
+            );
         }
     }
 

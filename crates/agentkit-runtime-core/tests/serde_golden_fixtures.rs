@@ -15,14 +15,15 @@ use agentkit_runtime_core::{
     IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind, ModelOperationResult,
     ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationErrorKind, OperationId,
     OperationKind, OperationResult, OperationResultPayload, PendingApprovalView, PromptCommand,
-    RecoveryPolicy, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand, RunFacts,
-    RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand, RuntimeConfig, RuntimeEvent,
-    RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION, SessionId, SideEffectStatus,
-    SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt, ThreadCheckpoint,
-    ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary, ThreadView, TokenUsage,
-    ToolAuthorizationDecision, ToolAuthorizationMode, ToolAuthorizationOutcome, ToolCall,
-    ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry, TranscriptEntryKind, WaitAgentsArgs,
-    WaitMode, WaitOutcomeStatus, WaitResult, WaitTargetSnapshot, WaitView, jcs_canonicalize,
+    RecoveryPolicy, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand,
+    RunAbortOrigin, RunFacts, RunId, RunOutcome, RunPhase, RunTimeoutCheckpoint, RuntimeCommand,
+    RuntimeConfig, RuntimeEvent, RuntimeEventPayload, RuntimeIncarnation, SCHEMA_VERSION,
+    SessionId, SideEffectStatus, SpawnAgentArgs, SpawnMode, StepId, StepOutput, SystemPrompt,
+    ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary,
+    ThreadView, TokenUsage, ToolAuthorizationDecision, ToolAuthorizationMode,
+    ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry,
+    TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult,
+    WaitTargetSnapshot, WaitView, jcs_canonicalize,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -123,6 +124,31 @@ fn golden_control_targets_roundtrip_flat_and_canonical() {
     assert!(!reparsed[2].is_run());
     assert!(!reparsed[3].is_run());
     assert_schema_keys_snake_case(&serde_json::to_value(&targets).unwrap(), "control_targets");
+}
+
+#[test]
+fn golden_run_abort_origins_are_optional_and_independent_of_reason_text() {
+    let payloads = [
+        Some(RunAbortOrigin::Command),
+        Some(RunAbortOrigin::Finalization),
+        None,
+    ]
+    .map(|abort_origin| RuntimeEventPayload::RunSettled {
+        outcome: RunOutcome::Aborted {
+            reason: Some("daemon shutdown".into()),
+            side_effect_status: SideEffectStatus::None,
+        },
+        run_facts: None,
+        abort_origin,
+    });
+    let rendered = pretty(&payloads);
+    check_golden("run_abort_origins.json", &rendered);
+    let decoded: [RuntimeEventPayload; 3] = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(decoded, payloads);
+    let wire = serde_json::to_value(payloads).unwrap();
+    assert_eq!(wire[0]["abort_origin"], "command");
+    assert_eq!(wire[1]["abort_origin"], "finalization");
+    assert!(wire[2].get("abort_origin").is_none());
 }
 
 #[test]
@@ -679,6 +705,8 @@ fn all_remaining_public_enums_specs_and_views_serialize_uniformly_in_snake_case(
             child_thread_ids: Vec::new(),
             status: ThreadStatus::Idle,
             active_run_id: None,
+            latest_run_id: None,
+            has_pending_work: false,
             control_target: None,
             leaf_id: Some(EntryId(1)),
             system_prompt_version: Some(1),
@@ -2177,6 +2205,8 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 child_thread_ids: vec![child.clone()],
                 status: ThreadStatus::WaitingAgents,
                 active_run_id: Some(RunId(5)),
+                latest_run_id: Some(RunId(5)),
+                has_pending_work: true,
                 control_target: Some(ControlTarget::run(
                     SessionId::new("sess-rich-recover"),
                     root.clone(),
@@ -2197,6 +2227,8 @@ fn golden_read_views_roundtrip_in_snake_case() {
                 child_thread_ids: Vec::new(),
                 status: ThreadStatus::WaitingApproval,
                 active_run_id: Some(RunId(6)),
+                latest_run_id: Some(RunId(6)),
+                has_pending_work: true,
                 control_target: Some(ControlTarget::run(
                     SessionId::new("sess-rich-recover"),
                     child.clone(),
@@ -2325,6 +2357,7 @@ fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts()
             RuntimeEventPayload::RunSettled {
                 run_facts,
                 outcome: RunOutcome::Failed { error },
+                abort_origin: None,
             } => {
                 assert_eq!(error.code, "tool_timeout");
                 assert_eq!(error.side_effect_status, SideEffectStatus::Unknown);

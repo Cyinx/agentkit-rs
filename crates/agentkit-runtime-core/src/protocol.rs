@@ -1301,6 +1301,17 @@ pub enum IgnoredResultReason {
     Duplicate,
 }
 
+/// The transition that actually aborted a Run, independent of the reason text or step mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunAbortOrigin {
+    /// An admitted [`RuntimeCommand::Abort`] stopped this Run.
+    Command,
+    /// Finalization stopped this still-unfinished Run after processing buffered inputs.
+    Finalization,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1449,6 +1460,10 @@ pub enum RuntimeEventPayload {
         outcome: RunOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_facts: Option<RunFacts>,
+        /// Present only for a Run aborted by an explicit Abort command or by finalization.
+        /// Absent for legacy records, other outcomes or causes, and unstarted queued Prompts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        abort_origin: Option<RunAbortOrigin>,
     },
     ThreadClosed,
     ThreadSpawned {

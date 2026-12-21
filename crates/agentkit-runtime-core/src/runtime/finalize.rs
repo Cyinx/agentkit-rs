@@ -44,7 +44,14 @@ impl Runtime {
 
             if let Some(comp) = active_compaction {
                 self.remove_slot_waiter(&tid);
-                self.abort_active_compaction(&tid, comp, Some(reason.to_string()), now, output);
+                self.abort_active_compaction(
+                    &tid,
+                    comp,
+                    Some(reason.to_string()),
+                    RunAbortOrigin::Finalization,
+                    now,
+                    output,
+                );
             }
 
             if let Some(wait) = active_wait {
@@ -101,6 +108,7 @@ impl Runtime {
                             reason: Some(reason.to_string()),
                             side_effect_status,
                         },
+                        Some(RunAbortOrigin::Finalization),
                         now,
                         output,
                     );
