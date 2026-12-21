@@ -19,7 +19,7 @@
 //! - Independent RFC 8785 (JCS) canonical JSON serialization and SHA-256 hashing (`hash`)
 //! - Pre-execution tool authorization, first-class `WaitingApproval` with frozen JCS hashes,
 //!   and sole `ResolveApproval` command resolution
-//! - `Prompt` / `Steer` / `FollowUp` mid-run control matrix and run-interrupting tool support
+//! - `Prompt` / `ContinueRun` / `Steer` / `FollowUp` control matrix and run-interrupting tool support
 //! - Built-in sequential multi-agent collaboration (`spawn_agent`, `wait_agents`, `close_agent`)
 //!   as a pure in-memory thread graph with synchronous child creation and forking
 //! - Single-path `CompactContext` barriers that trim superseded entries from memory
@@ -70,12 +70,12 @@ pub use protocol::{
     AbortCommand, ApprovalDecision, ApprovalRejectionAction, ApprovalResolutionOutcome,
     AuthorizeToolOperation, AuthorizeToolOperationResult, CallDisposition, CallFact,
     CancelOperation, CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand,
-    CompactContextOperation, CompactionOperationResult, FollowUpCommand, IgnoredResultReason,
-    ModelOperationResult, Operation, OperationKind, OperationResult, OperationResultPayload,
-    PromptCommand, RemainingEffect, RequestApprovalOperation, ResolveApprovalCommand,
-    RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome, RunToolOperation,
-    RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand,
-    StepOutput, ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision,
+    CompactContextOperation, CompactionOperationResult, ContinueRunCommand, FollowUpCommand,
+    IgnoredResultReason, ModelOperationResult, Operation, OperationKind, OperationResult,
+    OperationResultPayload, PromptCommand, RemainingEffect, RequestApprovalOperation,
+    ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome,
+    RunToolOperation, RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand,
+    SteerCommand, StepOutput, ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision,
     ToolAuthorizationOutcome, ToolEvidence, ToolOperationResult, WaitCommand,
 };
 pub use runtime::{Runtime, StepMode};

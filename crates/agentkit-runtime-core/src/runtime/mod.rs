@@ -477,7 +477,8 @@ impl Runtime {
         // Phase 4: Apply Abort/CloseThread first, then ResolveApproval, then non-model results
         // (AuthorizeTool / Compaction), then mid-run Steer/FollowUp commands (so same-tick
         // Steer/FollowUp is queued before ModelResult decides whether to settle or dispatch tools),
-        // then ModelResult, then remaining commands (Prompt / SetSystemPrompt / Compact / Wait).
+        // then ModelResult, then remaining commands (Prompt / ContinueRun / SetSystemPrompt /
+        // Compact / Wait) in arrival order.
         let mut abort_close_commands = Vec::new();
         let mut resolve_approval_commands = Vec::new();
         let mut mid_run_commands = Vec::new();
@@ -606,12 +607,6 @@ impl Runtime {
             }
             let (last_run_facts, active_run_facts, suspended_run_facts) =
                 self.thread_run_facts(&thread.thread_id);
-            let has_pending_work = thread_has_pending_work(
-                thread.active_run.as_ref(),
-                thread.active_wait.as_ref(),
-                thread.active_compaction.as_ref(),
-                thread.queued_prompts.len(),
-            );
             summaries.push(ThreadSummary {
                 thread_id: thread.thread_id.clone(),
                 parent_thread_id: thread.parent_thread_id.clone(),
@@ -621,7 +616,7 @@ impl Runtime {
                 status: thread.status,
                 active_run_id: thread.active_run.as_ref().map(|r| r.run_id),
                 latest_run_id: thread.last_run_id,
-                has_pending_work,
+                has_pending_work: thread.has_pending_work(),
                 control_target: thread
                     .control_target(&self.config.session_id, self.runtime_incarnation),
                 leaf_id: thread.leaf_id,
@@ -919,7 +914,7 @@ impl Runtime {
     ) {
         let command_id = cmd.command_id.clone();
         let thread_id = cmd.thread_id.clone();
-        if let Err(error) = self.start_prompt_run(cmd, now, output) {
+        if let Err(error) = self.start_prompt_run(cmd, None, now, output) {
             self.settle_unstarted_prompt(
                 &thread_id,
                 command_id,

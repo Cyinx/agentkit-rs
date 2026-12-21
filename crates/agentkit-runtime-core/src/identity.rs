@@ -131,7 +131,10 @@ fn serialize_incarnation<S: Serializer>(
     serializer.collect_str(&value.0)
 }
 
-fn serialize_run_id<S: Serializer>(value: &RunId, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_run_id<S: Serializer>(
+    value: &RunId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_str(&value.0)
 }
 
@@ -185,7 +188,9 @@ fn deserialize_incarnation<'de, D: Deserializer<'de>>(
     deserialize_decimal(deserializer).map(RuntimeIncarnation)
 }
 
-fn deserialize_run_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RunId, D::Error> {
+pub(crate) fn deserialize_run_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RunId, D::Error> {
     deserialize_decimal(deserializer).map(RunId)
 }
 

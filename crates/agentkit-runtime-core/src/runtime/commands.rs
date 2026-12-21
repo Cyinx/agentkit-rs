@@ -293,7 +293,7 @@ impl Runtime {
                     );
                     return Ok(());
                 }
-                self.start_prompt_run(cmd, now, output)
+                self.start_prompt_run(cmd, None, now, output)
             }
             // An accepted Prompt colliding with a same-tick Overflow compaction that resumed its
             // suspended Run into Running stays queued so it is never dropped.
@@ -319,6 +319,7 @@ impl Runtime {
     pub(super) fn start_prompt_run(
         &mut self,
         cmd: PromptCommand,
+        continued_from: Option<RunId>,
         now: LogicalTime,
         output: &mut StepOutput,
     ) -> Result<(), CoreError> {
@@ -432,6 +433,7 @@ impl Runtime {
             now,
             RuntimeEventPayload::RunStarted {
                 prompt_entry_id: entry_id,
+                continued_from,
             },
         ));
         Ok(())

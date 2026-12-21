@@ -10,8 +10,8 @@ use agentkit_runtime_core::{
     AbortCommand, ApprovalRejectionAction, ApprovalResolutionOutcome, AttachThreadSpec,
     AuthorizeToolOperationResult, BlobRef, CallDisposition, CancelOperation, CanonicalMessage,
     ChildNotice, CloseAgentArgs, CommandAck, CommandId, CommandOutcome, CompactionOperationResult,
-    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, ControlTarget,
-    CoreCheckpoint, CoreError, DurabilityClass, EntryId, GraphView, IdCounters,
+    CompactionPolicy, CompactionReason, CompactionSummary, ContentBlock, ContinueRunCommand,
+    ControlTarget, CoreCheckpoint, CoreError, DurabilityClass, EntryId, GraphView, IdCounters,
     IgnoredResultReason, LogicalTime, MessageRole, ModelFailureKind, ModelOperationResult,
     ModelResponse, ModelRetryPolicy, Operation, OperationError, OperationErrorKind, OperationId,
     OperationKind, OperationResult, OperationResultPayload, PendingApprovalView, PromptCommand,
@@ -156,8 +156,9 @@ fn golden_commands_roundtrip_and_uniform_snake_case() {
     let expected_json: Value = serde_json::from_str(COMMANDS_GOLDEN).expect("valid fixture");
     let commands: Vec<RuntimeCommand> =
         serde_json::from_str(COMMANDS_GOLDEN).expect("deserialize RuntimeCommand golden");
-    assert_eq!(commands.len(), 9);
+    assert_eq!(commands.len(), 10);
     for (command, wire) in commands.iter().zip(expected_json.as_array().unwrap()) {
+        assert_eq!(command.kind_name(), wire["kind"]);
         assert_eq!(
             command
                 .control_target()
@@ -334,7 +335,7 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
     let parsed: EventsAndErrorsFixture =
         serde_json::from_str(EVENTS_AND_ERRORS_GOLDEN).expect("deserialize events & errors");
 
-    assert_eq!(parsed.events.len(), 9);
+    assert_eq!(parsed.events.len(), 10);
     assert_eq!(parsed.run_outcomes.len(), 5);
     assert_eq!(parsed.core_errors.len(), 30);
 
@@ -356,6 +357,73 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
     });
     assert_eq!(reserialized, expected_json);
     assert_schema_keys_snake_case(&reserialized, "events_and_errors");
+}
+
+#[test]
+fn continue_run_and_run_started_link_use_canonical_decimal_strings() {
+    let commands: Vec<Value> = serde_json::from_str(COMMANDS_GOLDEN).unwrap();
+    let base = commands
+        .iter()
+        .find(|cmd| cmd["kind"] == "continue_run")
+        .unwrap();
+    let started = json!({"event_type": "run_started", "prompt_entry_id": 4});
+    for id in [0, 9_007_199_254_740_993, u64::MAX] {
+        let mut wire = base.clone();
+        wire["predecessor_run_id"] = json!(id.to_string());
+        let command: RuntimeCommand = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(command, RuntimeCommand::ContinueRun(ContinueRunCommand { predecessor_run_id: RunId(value), .. }) if value == id)
+        );
+        assert_eq!(serde_json::to_value(command).unwrap(), wire);
+
+        let mut event = started.clone();
+        event["continued_from"] = json!(id.to_string());
+        let payload: RuntimeEventPayload = serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(
+            payload,
+            RuntimeEventPayload::RunStarted {
+                prompt_entry_id: EntryId(4),
+                continued_from: Some(RunId(id)),
+            }
+        );
+        assert_eq!(serde_json::to_value(payload).unwrap(), event);
+    }
+    for invalid in [
+        json!(1),
+        json!(9007199254740993_u64),
+        json!(null),
+        json!(""),
+        json!("01"),
+        json!("+1"),
+        json!(" 1"),
+        json!("1 "),
+        json!("-1"),
+        json!("18446744073709551616"),
+    ] {
+        let mut bad = base.clone();
+        bad["predecessor_run_id"] = invalid.clone();
+        assert!(serde_json::from_value::<RuntimeCommand>(bad).is_err());
+        let mut event = started.clone();
+        event["continued_from"] = invalid;
+        assert!(serde_json::from_value::<RuntimeEventPayload>(event).is_err());
+    }
+    for required in ["command_id", "thread_id", "predecessor_run_id", "text"] {
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove(required);
+        assert!(serde_json::from_value::<RuntimeCommand>(missing).is_err());
+    }
+    let mut unknown = base.clone();
+    unknown["content"] = json!([]);
+    assert!(serde_json::from_value::<RuntimeCommand>(unknown).is_err());
+    let legacy: RuntimeEventPayload = serde_json::from_value(started.clone()).unwrap();
+    assert!(matches!(
+        legacy,
+        RuntimeEventPayload::RunStarted {
+            continued_from: None,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(legacy).unwrap(), started);
 }
 
 #[test]

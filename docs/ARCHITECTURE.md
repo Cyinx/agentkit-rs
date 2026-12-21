@@ -12,7 +12,7 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md).
 
 Every interaction with `Runtime` uses four directional pure-data concepts:
 
-- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `Compact`, `Wait`, `CloseThread`).
+- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `ContinueRun`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `Compact`, `Wait`, `CloseThread`).
 - **`Operation`** (`Runtime` → caller): pure-data request for external work, in exactly six variants: `RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `Cancel`.
 - **`OperationResult`** (caller → `Runtime`): authoritative completion receipt for the operations that have one — `RunModel`, `AuthorizeTool`, `RunTool`, and `CompactContext`. `RequestApproval` resolves exclusively via `RuntimeCommand::ResolveApproval` (see [ADR-0003](adr/0003-first-class-approval-and-command-seam.md)), and `Cancel` is fire-and-forget with no result variant.
 - **`RuntimeEvent`** (`Runtime` → observers): authoritative state fact tagged with `DurabilityClass`.
@@ -96,7 +96,11 @@ Each target names its Session, Thread and RuntimeIncarnation. Runs use their Run
 | `Compacting` | Queued; `Admitted` is reported in the step that evaluates it, and it starts when the compaction succeeds (or settles with the compaction's terminal outcome on failure/timeout/abort) | Rejected | Rejected |
 | `Closed` | Rejected | Rejected | Rejected |
 
-Only one of `Prompt` / `Wait` / `Compact` may be buffered per thread per step (except multiple `Prompt`s may queue in FIFO order while the thread is `Compacting`); a conflicting command is rejected with `ThreadBusy` (`WaitingAgents` for `Wait`, `Compacting` for `Compact` or when a `Compact` is already buffered, otherwise `Running`). All threads share this one lifecycle; there is no per-thread persistence mode.
+Only one of `Prompt` / `ContinueRun` / `Wait` / `Compact` may be buffered per thread per step (except multiple `Prompt`s may queue in FIFO order while the thread is `Compacting`); a conflicting command is rejected with `ThreadBusy` (`WaitingAgents` for `Wait`, `Compacting` for `Compact` or when a `Compact` is already buffered, otherwise `Running`). All threads share this one lifecycle; there is no per-thread persistence mode.
+
+`ContinueRun` starts a **new** Run on the same Thread, never a queued Prompt. It requires a startable status (`Idle`, `WaitingInput`, or `Errored`), no pending work, a `predecessor_run_id` matching `ThreadSummary::latest_run_id`, and nonblank text. The Runtime repeats these checks at application, so a same-step `CloseThread` preempts the request. The Host verifies interruption provenance, authority, and review versions: a standalone Compaction can overwrite `last_run_outcome` without starting a Run.
+
+An admitted continuation appends the exact text as a User message in the normal context. Match its `CommandOutcome` and durable `RunStarted` by command and Thread to commit the predecessor, successor and `prompt_entry_id` together. Both `predecessor_run_id` and `RunStarted.continued_from` are canonical decimal strings. Ordinary Prompts omit `continued_from`. Run creation does not imply dispatch: a Run can wait for a concurrency slot, or finalization can abort it in the same step without issuing `RunModel`.
 
 ---
 

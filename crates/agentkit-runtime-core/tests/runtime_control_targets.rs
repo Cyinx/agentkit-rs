@@ -762,6 +762,20 @@ fn overflow_suspends_but_does_not_retarget_the_run() {
     let suspended = &rt.inspect_graph().threads[0];
     assert_eq!(suspended.active_run_id, None);
     assert_eq!(suspended.latest_run_id, Some(model.run_id));
+    assert!(matches!(
+        rt.ingest_command(RuntimeCommand::ContinueRun(
+            agentkit_runtime_core::ContinueRunCommand {
+                command_id: CommandId::new("continue-suspended"),
+                thread_id: root.clone(),
+                predecessor_run_id: model.run_id,
+                text: "do not queue behind overflow".into(),
+            }
+        )),
+        Err(CoreError::ThreadBusy {
+            status: ThreadStatus::Compacting,
+            ..
+        })
+    ));
     for origin in [RunAbortOrigin::Command, RunAbortOrigin::Finalization] {
         let mut stopped = rt.clone();
         let queued = CommandId::new("queued");

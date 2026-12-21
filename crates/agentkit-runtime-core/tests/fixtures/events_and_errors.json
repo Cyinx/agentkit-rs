@@ -87,6 +87,20 @@
     },
     {
       "runtime_incarnation": 1,
+      "logical_time": 145,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-continue-1",
+      "run_id": 9007199254740994,
+      "step_id": 2,
+      "payload": {
+        "event_type": "run_started",
+        "prompt_entry_id": 4,
+        "continued_from": "9007199254740993"
+      }
+    },
+    {
+      "runtime_incarnation": 1,
       "logical_time": 150,
       "durability": "durable",
       "thread_id": "root/child-1",

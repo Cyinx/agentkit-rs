@@ -76,6 +76,10 @@ _Avoid_: InterruptibleTool, BlockingTool
 A user input that starts a new Run on an idle, errored, or input-waiting Thread, or queues behind an active Compaction.
 _Avoid_: Steer, FollowUp, Turn
 
+**ContinueRun**:
+An explicit request to start a new Run immediately as the successor of the latest Run on the same Thread, without queuing a Prompt.
+_Avoid_: Resume, Retry, Replay
+
 **Steer**:
 A mid-run user redirection that skips unstarted tools in the current batch and injects guidance before the next model step.
 _Avoid_: FollowUp, Prompt, Interrupt

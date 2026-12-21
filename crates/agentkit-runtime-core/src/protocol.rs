@@ -43,6 +43,23 @@ impl PromptCommand {
     }
 }
 
+/// Starts a successor to the latest Run on a Thread without queuing a Prompt.
+/// The Host verifies the predecessor's interruption and the user's authority to continue it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct ContinueRunCommand {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    /// The exact Run confirmed by the caller, encoded as a canonical decimal string.
+    #[serde(
+        serialize_with = "crate::identity::serialize_run_id",
+        deserialize_with = "crate::identity::deserialize_run_id"
+    )]
+    pub predecessor_run_id: RunId,
+    /// Nonblank user input, preserved verbatim as a single text block.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SteerCommand {
@@ -203,6 +220,7 @@ pub struct WaitCommand {
 #[non_exhaustive]
 pub enum RuntimeCommand {
     Prompt(PromptCommand),
+    ContinueRun(ContinueRunCommand),
     Steer(SteerCommand),
     FollowUp(FollowUpCommand),
     Abort(AbortCommand),
@@ -221,6 +239,7 @@ impl RuntimeCommand {
             Self::Steer(cmd) => Some(&cmd.target),
             Self::FollowUp(cmd) => Some(&cmd.target),
             Self::Prompt(_)
+            | Self::ContinueRun(_)
             | Self::SetSystemPrompt(_)
             | Self::ResolveApproval(_)
             | Self::CloseThread(_)
@@ -232,6 +251,7 @@ impl RuntimeCommand {
     pub fn command_id(&self) -> &CommandId {
         match self {
             Self::Prompt(c) => &c.command_id,
+            Self::ContinueRun(c) => &c.command_id,
             Self::Steer(c) => &c.command_id,
             Self::FollowUp(c) => &c.command_id,
             Self::Abort(c) => &c.command_id,
@@ -246,6 +266,7 @@ impl RuntimeCommand {
     pub fn thread_id(&self) -> &ThreadId {
         match self {
             Self::Prompt(c) => &c.thread_id,
+            Self::ContinueRun(c) => &c.thread_id,
             Self::Steer(c) => &c.thread_id,
             Self::FollowUp(c) => &c.thread_id,
             Self::Abort(c) => &c.thread_id,
@@ -260,6 +281,7 @@ impl RuntimeCommand {
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::Prompt(_) => "prompt",
+            Self::ContinueRun(_) => "continue_run",
             Self::Steer(_) => "steer",
             Self::FollowUp(_) => "follow_up",
             Self::Abort(_) => "abort",
@@ -1370,6 +1392,15 @@ pub enum RuntimeEventPayload {
     },
     RunStarted {
         prompt_entry_id: EntryId,
+        /// The predecessor Run explicitly continued by this Run, when it started via
+        /// [`RuntimeCommand::ContinueRun`]. Absent for ordinary Prompts and legacy records.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::identity::serialize_optional_run_id",
+            deserialize_with = "crate::identity::present_run_id"
+        )]
+        continued_from: Option<RunId>,
     },
     StepStarted,
     MessageAppended {

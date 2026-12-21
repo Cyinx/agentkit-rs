@@ -283,6 +283,15 @@ impl ThreadState {
         })
     }
 
+    pub(super) fn has_pending_work(&self) -> bool {
+        thread_has_pending_work(
+            self.active_run.as_ref(),
+            self.active_wait.as_ref(),
+            self.active_compaction.as_ref(),
+            self.queued_prompts.len(),
+        )
+    }
+
     pub(super) fn has_pending_approval(&self) -> bool {
         self.active_run
             .as_ref()

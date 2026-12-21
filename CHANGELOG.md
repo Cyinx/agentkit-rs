@@ -10,10 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `AbortCommand`, `SteerCommand` and `FollowUpCommand` require an explicit `ControlTarget`. Capture `ThreadSummary::control_target` when choosing the action; a later `ControlTargetChanged` rejection never redirects the command to a successor. Wait targets carry both the initiating `command_id` and a monotonic runtime `operation_id`, so reusing a command id cannot revive an old target. Checkpoints preserve that `operation_id` for active waits while remaining readable for checkpoints written before it existed.
 - `RuntimeEventPayload::RunSettled` adds optional `abort_origin`; `ThreadSummary` adds `latest_run_id` (an exact decimal string on the wire) and `has_pending_work`. Update struct literals and exhaustive matches. Older events decode without an origin. Older graph summaries lack a latest identity and conservatively report pending work.
+- `RuntimeEventPayload::RunStarted` adds optional `continued_from`. Update struct literals and exhaustive matches. Ordinary Prompts omit this field, and earlier events still decode.
 
 ### Added
 
 - `ThreadCheckpoint::has_pending_work()` mirrors live pending work without recovery. `Runtime::last_run_outcome` borrows the existing thread outcome without copying the transcript. Neither the outcome nor its reason establishes abort provenance; persist the actual Run's `RunSettled` with its step.
+- `RuntimeCommand::ContinueRun` starts a new Run linked to the same Thread's latest Run or rejects without queuing. `ContinueRunCommand::predecessor_run_id` and `RunStarted.continued_from` use canonical decimal strings. The Host verifies interruption provenance and authorization.
 
 ## [0.4.0] - 2026-12-18
 

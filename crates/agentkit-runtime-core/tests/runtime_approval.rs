@@ -220,6 +220,21 @@ fn require_approval_freezes_binding_fields_enters_waiting_approval_and_resolves_
     assert_eq!(rt.pending_approvals().len(), 1);
     assert_eq!(rt.inspect_graph().active_main_runs, 0);
 
+    assert!(matches!(
+        rt.ingest_command(RuntimeCommand::ContinueRun(
+            agentkit_runtime_core::ContinueRunCommand {
+                command_id: CommandId::new("continue-pending"),
+                thread_id: root.clone(),
+                predecessor_run_id: req_op.run_id,
+                text: "do not bypass approval".into(),
+            }
+        )),
+        Err(CoreError::ThreadBusy {
+            status: ThreadStatus::WaitingApproval,
+            ..
+        })
+    ));
+
     // Human approves exclusively via RuntimeCommand::ResolveApproval!
     let approve_cmd = CommandId::new("cmd-approve-1");
     rt.ingest_command(RuntimeCommand::ResolveApproval(ResolveApprovalCommand {

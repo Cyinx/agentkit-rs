@@ -82,7 +82,10 @@ fn finalize_admits_idle_prompt_as_started_and_aborted_in_one_step() {
     let step_id = payloads[1].2.expect("RunStarted carries StepId");
     assert!(matches!(
         payloads[1].0,
-        RuntimeEventPayload::RunStarted { prompt_entry_id }
+        RuntimeEventPayload::RunStarted {
+            prompt_entry_id,
+            continued_from: None,
+        }
             if *prompt_entry_id == entry.entry_id
     ));
     assert_eq!(payloads[2].1, Some(run_id));

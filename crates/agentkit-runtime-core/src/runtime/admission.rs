@@ -27,11 +27,16 @@ impl Runtime {
                 thread_id: tid.clone(),
             });
         }
-        // Only one of Prompt / Wait / Compact may be buffered for a thread in the same step.
+        // Only one immediate start per Thread can be buffered in the same step.
         let conflicts_with_buffered = |c: &RuntimeCommand| {
-            matches!(c, RuntimeCommand::Prompt(p) if &p.thread_id == tid)
-                || matches!(c, RuntimeCommand::Wait(w) if &w.thread_id == tid)
-                || matches!(c, RuntimeCommand::Compact(cm) if &cm.thread_id == tid)
+            c.thread_id() == tid
+                && matches!(
+                    c,
+                    RuntimeCommand::Prompt(_)
+                        | RuntimeCommand::ContinueRun(_)
+                        | RuntimeCommand::Wait(_)
+                        | RuntimeCommand::Compact(_)
+                )
         };
         let closed = || CoreError::ThreadClosed {
             thread_id: tid.clone(),
@@ -44,11 +49,9 @@ impl Runtime {
         };
 
         match command {
-            RuntimeCommand::Prompt(_) => {
-                // During Compacting, multiple Prompts may queue cleanly in FIFO order.
-                if thread.status == ThreadStatus::Compacting {
-                    return Ok(());
-                }
+            // Only ordinary Prompts may queue during Compaction.
+            RuntimeCommand::Prompt(_) if thread.status == ThreadStatus::Compacting => Ok(()),
+            RuntimeCommand::Prompt(_) | RuntimeCommand::ContinueRun(_) => {
                 if self.pending_commands.iter().any(conflicts_with_buffered) {
                     let compact_buffered = self
                         .pending_commands
@@ -64,15 +67,31 @@ impl Runtime {
                     });
                 }
                 match thread.status {
-                    ThreadStatus::Idle | ThreadStatus::WaitingInput | ThreadStatus::Errored => {
-                        Ok(())
+                    ThreadStatus::Idle | ThreadStatus::WaitingInput | ThreadStatus::Errored => {}
+                    ThreadStatus::Closed => return Err(closed()),
+                    status => {
+                        return Err(CoreError::ThreadBusy {
+                            thread_id: tid.clone(),
+                            status,
+                        });
                     }
-                    ThreadStatus::Closed => Err(closed()),
-                    other => Err(CoreError::ThreadBusy {
-                        thread_id: tid.clone(),
-                        status: other,
-                    }),
                 }
+                if let RuntimeCommand::ContinueRun(cmd) = command {
+                    if thread.has_pending_work() {
+                        return Err(CoreError::ThreadBusy {
+                            thread_id: tid.clone(),
+                            status: thread.status,
+                        });
+                    }
+                    // Standalone Compaction can replace last_run_outcome without starting
+                    // a Run. Check the identity here; the Host checks interruption provenance.
+                    if thread.last_run_id != Some(cmd.predecessor_run_id)
+                        || cmd.text.trim().is_empty()
+                    {
+                        return Err(invalid_state(thread.status));
+                    }
+                }
+                Ok(())
             }
             RuntimeCommand::Wait(cmd) => {
                 if self.pending_commands.iter().any(conflicts_with_buffered) {
@@ -324,6 +343,16 @@ impl Runtime {
                     }
                     .err()
                 }
+                // After generic re-validation, a continuation must create a Run or reject,
+                // never take handle_prompt's queue or unstarted-settlement paths.
+                RuntimeCommand::ContinueRun(cmd) => self
+                    .start_prompt_run(
+                        PromptCommand::text(cmd.command_id, cmd.thread_id, cmd.text),
+                        Some(cmd.predecessor_run_id),
+                        now,
+                        output,
+                    )
+                    .err(),
                 RuntimeCommand::Steer(cmd) => self.handle_steer(cmd, now, output).err(),
                 RuntimeCommand::FollowUp(cmd) => self.handle_follow_up(cmd, now, output).err(),
                 RuntimeCommand::SetSystemPrompt(cmd) => {

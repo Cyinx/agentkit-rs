@@ -72,7 +72,8 @@ fn prompt_to_run_model_to_settled_with_deterministic_ids_and_durable_events() {
             && matches!(
                 ev.payload,
                 RuntimeEventPayload::RunStarted {
-                    prompt_entry_id: EntryId(1)
+                    prompt_entry_id: EntryId(1),
+                    continued_from: None,
                 }
             )
     }));
