@@ -44,7 +44,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), an
 
 ```toml
 [dependencies]
-agentkit-runtime-core = "0.4"
+agentkit-runtime-core = "0.5"
 ```
 
 ## Quickstart
