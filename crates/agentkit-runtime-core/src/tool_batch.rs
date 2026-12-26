@@ -1367,7 +1367,11 @@ impl ToolBatch {
             )
         })?;
 
-        let ToolOperationResult { outcome, evidence } = tool_res;
+        let ToolOperationResult {
+            outcome,
+            evidence,
+            background: _background,
+        } = tool_res;
         let write_pause_message = match &outcome {
             Err(error) if !item.read_only && error.is_write_paused_not_started() => {
                 Some(error.message.clone())
@@ -2911,84 +2915,129 @@ fn call_fact_for_item_raw(
     synthetic_reason: Option<String>,
 ) -> CallFact {
     let call = call.expect("settled tool call must carry a CallRef");
-    let (source, verified_refs, remaining_effect, unknown_scope, uncertainty_reason) =
-        if let Some(evidence) = evidence {
-            // A Host may describe an unknown remaining scope without also spelling out the
-            // enum; an explicit unknown_scope still means Unknown rather than proven None.
-            let remaining_effect = if evidence.remaining_effect == RemainingEffect::None
-                && evidence.unknown_scope.is_some()
-            {
-                RemainingEffect::Unknown
-            } else {
-                evidence.remaining_effect
-            };
-            let reason = evidence.uncertainty_reason.clone().or_else(|| {
-                if remaining_effect == RemainingEffect::Unknown {
-                    synthetic_reason.clone()
-                } else {
-                    None
-                }
-            });
-            (
-                evidence.source.clone(),
-                evidence.verified_refs.clone(),
-                remaining_effect,
-                evidence.unknown_scope.clone(),
-                reason,
-            )
+    let (
+        source,
+        remote_id,
+        consumed_background_job_id,
+        verified_refs,
+        remaining_effect,
+        unknown_scope,
+        uncertainty_reason,
+    ) = if let Some(evidence) = evidence {
+        // A Host may describe an unknown remaining scope without also spelling out the
+        // enum; an explicit unknown_scope still means Unknown rather than proven None.
+        let remaining_effect = if evidence.remaining_effect == RemainingEffect::None
+            && evidence.unknown_scope.is_some()
+        {
+            RemainingEffect::Unknown
         } else {
-            let side_effect_status = outcome
-                .map(|outcome| outcome.side_effect_status)
-                .unwrap_or(SideEffectStatus::None);
-            let error_code = outcome.and_then(|outcome| outcome.error_code.clone());
-            match disposition {
-                CallDisposition::NotStarted => {
-                    (None, Vec::new(), RemainingEffect::None, None, None)
-                }
-                CallDisposition::ReturnedOk => {
-                    let remaining = if read_only || is_collab {
-                        RemainingEffect::None
-                    } else {
-                        RemainingEffect::Unverified
-                    };
-                    (None, Vec::new(), remaining, None, None)
-                }
-                CallDisposition::ReturnedError => {
-                    if read_only || is_collab {
-                        (None, Vec::new(), RemainingEffect::None, None, None)
-                    } else if side_effect_status == SideEffectStatus::Unknown {
-                        let reason = synthetic_reason.or(error_code);
-                        (None, Vec::new(), RemainingEffect::Unknown, None, reason)
-                    } else {
-                        (None, Vec::new(), RemainingEffect::Unverified, None, None)
-                    }
-                }
-                CallDisposition::Interrupted => {
-                    if read_only || is_collab {
-                        (
-                            None,
-                            Vec::new(),
-                            RemainingEffect::None,
-                            None,
-                            synthetic_reason,
-                        )
-                    } else {
-                        (
-                            None,
-                            Vec::new(),
-                            RemainingEffect::Unknown,
-                            None,
-                            synthetic_reason,
-                        )
-                    }
+            evidence.remaining_effect
+        };
+        let reason = evidence.uncertainty_reason.clone().or_else(|| {
+            if remaining_effect == RemainingEffect::Unknown {
+                synthetic_reason.clone()
+            } else {
+                None
+            }
+        });
+        (
+            evidence.source.clone(),
+            evidence.remote_id.clone(),
+            evidence.consumed_background_job_id.clone(),
+            evidence.verified_refs.clone(),
+            remaining_effect,
+            evidence.unknown_scope.clone(),
+            reason,
+        )
+    } else {
+        let side_effect_status = outcome
+            .map(|outcome| outcome.side_effect_status)
+            .unwrap_or(SideEffectStatus::None);
+        let error_code = outcome.and_then(|outcome| outcome.error_code.clone());
+        match disposition {
+            CallDisposition::NotStarted => (
+                None,
+                None,
+                None,
+                Vec::new(),
+                RemainingEffect::None,
+                None,
+                None,
+            ),
+            CallDisposition::ReturnedOk => {
+                let remaining = if read_only || is_collab {
+                    RemainingEffect::None
+                } else {
+                    RemainingEffect::Unverified
+                };
+                (None, None, None, Vec::new(), remaining, None, None)
+            }
+            CallDisposition::ReturnedError => {
+                if read_only || is_collab {
+                    (
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        RemainingEffect::None,
+                        None,
+                        None,
+                    )
+                } else if side_effect_status == SideEffectStatus::Unknown {
+                    let reason = synthetic_reason.or(error_code);
+                    (
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        RemainingEffect::Unknown,
+                        None,
+                        reason,
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        RemainingEffect::Unverified,
+                        None,
+                        None,
+                    )
                 }
             }
-        };
+            CallDisposition::Interrupted => {
+                if read_only || is_collab {
+                    (
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        RemainingEffect::None,
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        RemainingEffect::Unknown,
+                        None,
+                        synthetic_reason,
+                    )
+                }
+            }
+        }
+    };
     CallFact {
         call,
         execution,
         disposition,
         source,
+        remote_id,
+        consumed_background_job_id,
         verified_refs,
         remaining_effect,
         unknown_scope,

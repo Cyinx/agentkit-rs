@@ -7,6 +7,78 @@
 use super::*;
 
 impl Runtime {
+    pub(super) fn handle_background_notice(
+        &mut self,
+        cmd: BackgroundNoticeCommand,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) -> Result<(), CoreError> {
+        let prompt = cmd.into_prompt();
+        let status = self
+            .threads
+            .get(&prompt.thread_id)
+            .map(|thread| thread.status)
+            .ok_or_else(|| CoreError::ThreadNotFound {
+                thread_id: prompt.thread_id.clone(),
+            })?;
+        match status {
+            ThreadStatus::Compacting => {
+                if let Some(thread) = self.threads.get_mut(&prompt.thread_id) {
+                    if let Some(compaction) = thread.active_compaction.as_mut() {
+                        compaction.queued_prompts.push_back(prompt);
+                    } else {
+                        thread.queued_prompts.push_back(prompt);
+                    }
+                }
+                Ok(())
+            }
+            ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::WaitingAgents => {
+                self.threads
+                    .get_mut(&prompt.thread_id)
+                    .expect("thread checked above")
+                    .queued_prompts
+                    .push_back(prompt);
+                Ok(())
+            }
+            ThreadStatus::Idle | ThreadStatus::WaitingInput | ThreadStatus::Errored => {
+                self.start_prompt_run(prompt, None, now, output)
+            }
+            ThreadStatus::Closed => {
+                let entry_id = self
+                    .append_entry(
+                        &prompt.thread_id,
+                        None,
+                        None,
+                        TranscriptEntryKind::Message {
+                            message: CanonicalMessage {
+                                role: MessageRole::User,
+                                content: prompt.content,
+                                provider_metadata: BTreeMap::new(),
+                                extra: prompt.metadata,
+                            },
+                        },
+                        now,
+                        output,
+                    )
+                    .ok_or_else(|| CoreError::ThreadNotFound {
+                        thread_id: prompt.thread_id.clone(),
+                    })?;
+                output.events.push(self.durable_event(
+                    prompt.thread_id,
+                    Some(prompt.command_id),
+                    None,
+                    None,
+                    now,
+                    RuntimeEventPayload::MessageAppended {
+                        entry_id,
+                        role: MessageRole::User,
+                    },
+                ));
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn handle_steer(
         &mut self,
         cmd: SteerCommand,
@@ -370,7 +442,7 @@ impl Runtime {
             role: MessageRole::User,
             content: cmd.content,
             provider_metadata: BTreeMap::new(),
-            extra: BTreeMap::new(),
+            extra: cmd.metadata,
         };
         let entry_id = self
             .append_entry(

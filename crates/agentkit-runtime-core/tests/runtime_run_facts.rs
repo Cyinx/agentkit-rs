@@ -150,6 +150,8 @@ fn fact(call_ref: CallRef, disposition: CallDisposition) -> CallFact {
         execution: None,
         disposition,
         source: Some("test".to_string()),
+        remote_id: None,
+        consumed_background_job_id: None,
         verified_refs: Vec::new(),
         remaining_effect: RemainingEffect::None,
         unknown_scope: None,
@@ -277,6 +279,8 @@ fn a_done_b_waiting() -> (
     let run_a = run_tool(&s3);
     let evidence = ToolEvidence {
         source: Some("fs-adapter".to_string()),
+        remote_id: None,
+        consumed_background_job_id: None,
         verified_refs: vec!["workspace:/a.txt@sha256:aaa".to_string()],
         remaining_effect: RemainingEffect::Unknown,
         unknown_scope: Some("workspace:/a.txt tail".to_string()),

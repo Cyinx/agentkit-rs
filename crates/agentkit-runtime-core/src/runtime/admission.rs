@@ -51,6 +51,7 @@ impl Runtime {
         match command {
             // Only ordinary Prompts may queue during Compaction.
             RuntimeCommand::Prompt(_) if thread.status == ThreadStatus::Compacting => Ok(()),
+            RuntimeCommand::BackgroundNotice(_) => Ok(()),
             RuntimeCommand::Prompt(_) | RuntimeCommand::ContinueRun(_) => {
                 if self.pending_commands.iter().any(conflicts_with_buffered) {
                     let compact_buffered = self
@@ -342,6 +343,9 @@ impl Runtime {
                         self.handle_prompt(cmd, now, output)
                     }
                     .err()
+                }
+                RuntimeCommand::BackgroundNotice(cmd) => {
+                    self.handle_background_notice(cmd, now, output).err()
                 }
                 // After generic re-validation, a continuation must create a Run or reject,
                 // never take handle_prompt's queue or unstarted-settlement paths.

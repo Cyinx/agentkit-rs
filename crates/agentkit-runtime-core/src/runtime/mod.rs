@@ -24,13 +24,14 @@ use crate::ids::{
     StepId, ThreadId, ToolCallId,
 };
 use crate::protocol::{
-    AbortCommand, ApprovalRejectionAction, AuthorizeToolOperationResult, CancelOperation,
-    CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand, CompactContextOperation,
-    CompactionOperationResult, FollowUpCommand, IgnoredResultReason, ModelOperationResult,
-    Operation, OperationKind, OperationResult, OperationResultPayload, PromptCommand,
-    ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome,
-    RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand, SteerCommand,
-    StepOutput, ThreadEntryDelta, ThreadHeader, ToolOperationResult, WaitCommand,
+    AbortCommand, ApprovalRejectionAction, AuthorizeToolOperationResult, BackgroundNoticeCommand,
+    CancelOperation, CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand,
+    CompactContextOperation, CompactionOperationResult, FollowUpCommand, IgnoredResultReason,
+    ModelOperationResult, Operation, OperationKind, OperationResult, OperationResultPayload,
+    PromptCommand, ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts,
+    RunModelOperation, RunOutcome, RuntimeCommand, RuntimeEvent, RuntimeEventPayload,
+    SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta, ThreadHeader,
+    ToolOperationResult, WaitCommand,
 };
 use crate::tool_batch::{FrozenApprovalSpec, NeverStartedProofs, PendingCollabAction, ToolBatch};
 use crate::types::{

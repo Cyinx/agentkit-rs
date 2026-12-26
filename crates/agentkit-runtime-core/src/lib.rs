@@ -68,15 +68,16 @@ pub use ids::{
 };
 pub use protocol::{
     AbortCommand, ApprovalDecision, ApprovalRejectionAction, ApprovalResolutionOutcome,
-    AuthorizeToolOperation, AuthorizeToolOperationResult, CallDisposition, CallFact,
-    CancelOperation, CloseThreadCommand, CommandAck, CommandOutcome, CompactCommand,
-    CompactContextOperation, CompactionOperationResult, ContinueRunCommand, FollowUpCommand,
-    IgnoredResultReason, ModelOperationResult, Operation, OperationKind, OperationResult,
-    OperationResultPayload, PromptCommand, RemainingEffect, RequestApprovalOperation,
-    ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts, RunModelOperation, RunOutcome,
-    RunToolOperation, RuntimeCommand, RuntimeEvent, RuntimeEventPayload, SetSystemPromptCommand,
-    SteerCommand, StepOutput, ThreadEntryDelta, ThreadHeader, ToolAuthorizationDecision,
-    ToolAuthorizationOutcome, ToolEvidence, ToolOperationResult, WaitCommand,
+    AuthorizeToolOperation, AuthorizeToolOperationResult, BackgroundExecution,
+    BackgroundNoticeCommand, CallDisposition, CallFact, CancelOperation, CloseThreadCommand,
+    CommandAck, CommandOutcome, CompactCommand, CompactContextOperation, CompactionOperationResult,
+    ContinueRunCommand, FollowUpCommand, IgnoredResultReason, ModelOperationResult, Operation,
+    OperationKind, OperationResult, OperationResultPayload, PromptCommand, RemainingEffect,
+    RequestApprovalOperation, ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts,
+    RunModelOperation, RunOutcome, RunToolOperation, RuntimeCommand, RuntimeEvent,
+    RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta,
+    ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolEvidence,
+    ToolOperationResult, WaitCommand,
 };
 pub use runtime::{Runtime, StepMode};
 pub use types::{

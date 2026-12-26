@@ -32,6 +32,41 @@ pub struct PromptCommand {
     pub metadata: BTreeMap<String, Value>,
 }
 
+/// Daemon-owned completion notice for work that continued after its originating operation
+/// returned. This command remains distinct from a user Prompt all the way to transcript
+/// metadata, so a background result cannot be mistaken for user-authored input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct BackgroundNoticeCommand {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub job_id: String,
+    pub tool_name: String,
+    pub state: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+impl BackgroundNoticeCommand {
+    pub fn into_prompt(self) -> PromptCommand {
+        let mut metadata = self.metadata;
+        metadata.insert(
+            "notification_type".to_string(),
+            Value::String("background_tool_result".to_string()),
+        );
+        metadata.insert("job_id".to_string(), Value::String(self.job_id));
+        metadata.insert("tool_name".to_string(), Value::String(self.tool_name));
+        metadata.insert("state".to_string(), Value::String(self.state));
+        PromptCommand {
+            command_id: self.command_id,
+            thread_id: self.thread_id,
+            content: vec![ContentBlock::text(self.text)],
+            metadata,
+        }
+    }
+}
+
 impl PromptCommand {
     pub fn text(command_id: CommandId, thread_id: ThreadId, text: impl Into<String>) -> Self {
         Self {
@@ -220,6 +255,7 @@ pub struct WaitCommand {
 #[non_exhaustive]
 pub enum RuntimeCommand {
     Prompt(PromptCommand),
+    BackgroundNotice(BackgroundNoticeCommand),
     ContinueRun(ContinueRunCommand),
     Steer(SteerCommand),
     FollowUp(FollowUpCommand),
@@ -239,6 +275,7 @@ impl RuntimeCommand {
             Self::Steer(cmd) => Some(&cmd.target),
             Self::FollowUp(cmd) => Some(&cmd.target),
             Self::Prompt(_)
+            | Self::BackgroundNotice(_)
             | Self::ContinueRun(_)
             | Self::SetSystemPrompt(_)
             | Self::ResolveApproval(_)
@@ -251,6 +288,7 @@ impl RuntimeCommand {
     pub fn command_id(&self) -> &CommandId {
         match self {
             Self::Prompt(c) => &c.command_id,
+            Self::BackgroundNotice(c) => &c.command_id,
             Self::ContinueRun(c) => &c.command_id,
             Self::Steer(c) => &c.command_id,
             Self::FollowUp(c) => &c.command_id,
@@ -266,6 +304,7 @@ impl RuntimeCommand {
     pub fn thread_id(&self) -> &ThreadId {
         match self {
             Self::Prompt(c) => &c.thread_id,
+            Self::BackgroundNotice(c) => &c.thread_id,
             Self::ContinueRun(c) => &c.thread_id,
             Self::Steer(c) => &c.thread_id,
             Self::FollowUp(c) => &c.thread_id,
@@ -281,6 +320,7 @@ impl RuntimeCommand {
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::Prompt(_) => "prompt",
+            Self::BackgroundNotice(_) => "background_notice",
             Self::ContinueRun(_) => "continue_run",
             Self::Steer(_) => "steer",
             Self::FollowUp(_) => "follow_up",
@@ -735,6 +775,13 @@ pub struct ToolEvidence {
     /// Trusted adapter/evidence source that produced the observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Stable adapter-owned identity for work that continues after the originating call returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    /// Background job whose terminal notice was consumed by this tool call. The Host clears that
+    /// job's pending notice in the same CommitFrame as this call's settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_background_job_id: Option<String>,
     /// Opaque references to objects whose change the adapter verified (for example a path plus
     /// content digest). Non-empty means a `verified` effect exists independently of
     /// `remaining_effect`.
@@ -779,6 +826,16 @@ impl ToolEvidence {
         self
     }
 
+    pub fn with_remote_id(mut self, remote_id: impl Into<String>) -> Self {
+        self.remote_id = Some(remote_id.into());
+        self
+    }
+
+    pub fn with_consumed_background_job(mut self, job_id: impl Into<String>) -> Self {
+        self.consumed_background_job_id = Some(job_id.into());
+        self
+    }
+
     pub fn with_remaining_effect(mut self, remaining_effect: RemainingEffect) -> Self {
         self.remaining_effect = remaining_effect;
         self
@@ -811,6 +868,10 @@ pub struct CallFact {
     /// Trusted adapter/evidence source that produced the evidence, when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_background_job_id: Option<String>,
     /// Verified object references reported by trusted Host evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_refs: Vec<String>,
@@ -946,6 +1007,18 @@ pub struct ToolOperationResult {
     pub outcome: Result<Value, OperationError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<ToolEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundExecution>,
+}
+
+/// Receipt for work that was accepted by a tool adapter and will settle through a separate
+/// daemon-owned background notice. This is metadata about the already-started job, not a second
+/// `RunTool` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct BackgroundExecution {
+    pub job_id: String,
+    pub tool_name: String,
 }
 
 impl ToolOperationResult {
@@ -1128,6 +1201,7 @@ impl OperationResult {
             payload: OperationResultPayload::RunTool(ToolOperationResult {
                 outcome: Ok(output),
                 evidence: None,
+                background: None,
             }),
         }
     }
@@ -1223,6 +1297,7 @@ impl OperationResult {
             payload: OperationResultPayload::RunTool(ToolOperationResult {
                 outcome: Err(error),
                 evidence: None,
+                background: None,
             }),
         }
     }
@@ -1255,6 +1330,13 @@ impl OperationResult {
     pub fn with_tool_evidence(mut self, evidence: ToolEvidence) -> Self {
         if let OperationResultPayload::RunTool(result) = &mut self.payload {
             result.evidence = Some(evidence);
+        }
+        self
+    }
+
+    pub fn with_background(mut self, background: BackgroundExecution) -> Self {
+        if let OperationResultPayload::RunTool(result) = &mut self.payload {
+            result.background = Some(background);
         }
         self
     }

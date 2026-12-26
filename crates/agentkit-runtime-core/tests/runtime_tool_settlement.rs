@@ -551,6 +551,8 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
     // Out of order: c1 succeeds first with partial verified + unknown remaining evidence.
     let c1_evidence = ToolEvidence {
         source: Some("executor-a".to_string()),
+        remote_id: None,
+        consumed_background_job_id: None,
         verified_refs: vec!["workspace:/partial.txt@sha256:111".to_string()],
         remaining_effect: RemainingEffect::Unknown,
         unknown_scope: Some("workspace:/partial.txt tail".to_string()),
@@ -597,6 +599,8 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
     // c0 returns an error receipt with trusted partial evidence.
     let c0_evidence = ToolEvidence {
         source: Some("executor-a".to_string()),
+        remote_id: None,
+        consumed_background_job_id: None,
         verified_refs: vec!["workspace:/partial.txt@sha256:222".to_string()],
         remaining_effect: RemainingEffect::Unknown,
         unknown_scope: Some("workspace:/partial.txt rest".to_string()),
@@ -1162,6 +1166,8 @@ fn old_and_new_protocol_shapes_decode_with_optional_evidence_and_call_facts() {
     // New ToolEvidence is pure data and roundtrips without serializing absent fields as null.
     let evidence = ToolEvidence {
         source: Some("fs-adapter".to_string()),
+        remote_id: None,
+        consumed_background_job_id: None,
         verified_refs: vec!["workspace:/a.txt@sha256:1".to_string()],
         remaining_effect: RemainingEffect::Unknown,
         unknown_scope: Some("workspace:/b.txt".to_string()),
