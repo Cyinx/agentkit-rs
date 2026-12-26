@@ -838,12 +838,12 @@ impl CoreCheckpointV3 {
                         fact.thread_id
                     ),
                 })?;
-            let found = thread.active_run.as_ref().is_some_and(&matches_run)
+            let found = thread.active_run.as_ref().is_some_and(matches_run)
                 || thread
                     .active_compaction
                     .as_ref()
                     .and_then(|c| c.suspended_run.as_ref())
-                    .is_some_and(&matches_run);
+                    .is_some_and(matches_run);
             if !found {
                 return Err(CoreError::CorruptedCheckpoint {
                     message: format!(
