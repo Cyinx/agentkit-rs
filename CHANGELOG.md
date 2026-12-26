@@ -4,6 +4,20 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-27
+
+### Breaking changes
+
+- `RuntimeCommand` adds `BackgroundNotice(BackgroundNoticeCommand)`. Update exhaustive matches. The command remains distinct from a user Prompt and preserves its notification metadata in the transcript.
+- `ToolEvidence` and `CallFact` add optional `remote_id` and `consumed_background_job_id` fields, and `ToolOperationResult` adds optional `background: Option<BackgroundExecution>`. Update struct literals and exhaustive matches; prefer the provided constructors and builders.
+
+### Added
+
+- `BackgroundNoticeCommand` and `BackgroundNoticeCommand::into_prompt` carry daemon-owned background completion notices through Runtime admission with `notification_type = "background_tool_result"`, `job_id`, `tool_name`, and `state` metadata. Notices queue behind active work, approvals, waits, or compaction instead of entering as ordinary user input. A notice for a closed Thread is appended to its transcript without starting a new Run.
+- `BackgroundExecution` reports that a tool adapter accepted work which will settle through a separate Host-owned background notice, while the originating `RunTool` still settles once.
+- `ToolEvidence::with_remote_id`, `ToolEvidence::with_consumed_background_job`, `OperationResult::with_background`, and the corresponding `CallFact` fields propagate stable background job identity and an atomic notice-consumption marker for Host commit frames.
+- `PromptCommand.metadata` is preserved on appended canonical transcript messages.
+
 ## [0.5.0] - 2026-12-23
 
 ### Breaking changes
