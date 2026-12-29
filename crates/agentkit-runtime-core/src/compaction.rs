@@ -8,8 +8,8 @@ use crate::hash::jcs_sha256_hex;
 use crate::ids::{EntryId, ToolCallId};
 use crate::protocol::RunModelOperation;
 use crate::types::{
-    CanonicalMessage, ContentBlock, MessageRole, SystemPrompt, TokenUsage, TranscriptEntry,
-    TranscriptEntryKind,
+    CanonicalMessage, ContentBlock, MessageRole, SystemPrompt, TokenUsage, ToolSpec,
+    TranscriptEntry, TranscriptEntryKind,
 };
 
 pub const DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES: usize = 2;
@@ -197,15 +197,31 @@ pub(crate) struct CompactionPlan {
 /// randomness or I/O. ASCII text is estimated at `ceil(bytes / 4)` tokens and non-ASCII
 /// characters conservatively at 1 token each (CJK-friendly, never undercounting Chinese).
 pub fn estimate_input_tokens(operation: &RunModelOperation) -> u64 {
+    estimate_input_parts_tokens(
+        operation.system_prompt.as_ref(),
+        &operation.messages,
+        &operation.tools,
+    )
+}
+
+/// Shared pure estimator for the request parts used by [`estimate_input_tokens`] and the
+/// runtime's read-only context estimate. Keeping one implementation here guarantees that
+/// pressure checks, provider fitting, read-only queries and UI projections use the same
+/// deterministic token rule.
+pub(crate) fn estimate_input_parts_tokens(
+    system_prompt: Option<&SystemPrompt>,
+    messages: &[CanonicalMessage],
+    tools: &[ToolSpec],
+) -> u64 {
     let mut total = 0u64;
-    if let Some(sp) = operation.system_prompt.as_ref() {
+    if let Some(sp) = system_prompt {
         total = total.saturating_add(
             estimate_text_tokens(&sp.content).saturating_add(MESSAGE_OVERHEAD_TOKENS),
         );
     }
-    for (idx, message) in operation.messages.iter().enumerate() {
+    for (idx, message) in messages.iter().enumerate() {
         if idx == 0
-            && let Some(sp) = operation.system_prompt.as_ref()
+            && let Some(sp) = system_prompt
             && is_duplicate_leading_system_message(sp, message)
         {
             continue;
@@ -215,7 +231,7 @@ pub fn estimate_input_tokens(operation: &RunModelOperation) -> u64 {
             total = total.saturating_add(estimate_block_tokens(block));
         }
     }
-    for tool in &operation.tools {
+    for tool in tools {
         let serialized = serde_json::to_string(tool).unwrap_or_default();
         total = total.saturating_add(
             estimate_text_tokens(&serialized).saturating_add(TOOL_SPEC_OVERHEAD_TOKENS),

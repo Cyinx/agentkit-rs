@@ -278,6 +278,7 @@ impl Runtime {
                             .model_timeout_ms
                             .map(|ms| now.saturating_add_millis(ms));
 
+                        let (system_prompt, messages, tools) = self.model_input_parts(thread);
                         let op = RunModelOperation {
                             runtime_incarnation: self.runtime_incarnation,
                             operation_id: op_id,
@@ -285,12 +286,9 @@ impl Runtime {
                             run_id,
                             step_id,
                             attempt,
-                            system_prompt: thread.system_prompt.clone(),
-                            messages: thread.project_model_messages(),
-                            tools: effective_model_tools(
-                                &self.config.tools,
-                                self.config.enable_collab_tools,
-                            ),
+                            system_prompt,
+                            messages,
+                            tools,
                             deadline: model_deadline,
                         };
 

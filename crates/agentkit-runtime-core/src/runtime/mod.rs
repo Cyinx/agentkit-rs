@@ -13,7 +13,7 @@ use crate::collab::{
     extract_safe_fork_seed, is_wakeable_for_wait,
 };
 use crate::compaction::{
-    CompactionPolicy, CompactionReason, estimate_input_tokens,
+    CompactionPolicy, CompactionReason, estimate_input_parts_tokens, estimate_input_tokens,
     has_new_entries_since_last_compaction, plan_compaction,
     project_model_messages as project_compacted_messages,
 };
@@ -39,8 +39,8 @@ use crate::tool_batch::{FrozenApprovalSpec, NeverStartedProofs, PendingCollabAct
 use crate::types::{
     AttachThreadSpec, CanonicalMessage, ContentBlock, DEFAULT_APPROVAL_TIMEOUT_MS, DurabilityClass,
     GraphView, MessageRole, PendingApprovalView, RunPhase, RuntimeConfig, SystemPrompt,
-    ThreadStatus, ThreadSummary, ThreadView, TokenUsage, TranscriptEntry, TranscriptEntryKind,
-    thread_has_pending_work, validate_thread_id,
+    ThreadStatus, ThreadSummary, ThreadView, TokenUsage, ToolSpec, TranscriptEntry,
+    TranscriptEntryKind, thread_has_pending_work, validate_thread_id,
 };
 
 mod admission;
@@ -566,6 +566,34 @@ impl Runtime {
         view.active_run_facts = active;
         view.suspended_run_facts = suspended;
         Some(view)
+    }
+
+    /// Pure, read-only estimate of the input tokens the next `RunModel` operation for
+    /// `thread_id` would carry: the same system prompt, projected active transcript messages,
+    /// and effective tool list as Stage 5b dispatch, measured by the same deterministic
+    /// [`estimate_input_tokens`] rule. Returns `None` when the thread does not exist. Calling
+    /// this never mutates state, allocates identities, emits events, or advances a step.
+    pub fn context_estimate_tokens(&self, thread_id: &ThreadId) -> Option<u64> {
+        let thread = self.threads.get(thread_id)?;
+        let (system_prompt, messages, tools) = self.model_input_parts(thread);
+        Some(estimate_input_parts_tokens(
+            system_prompt.as_ref(),
+            &messages,
+            &tools,
+        ))
+    }
+
+    /// Builds the exact request parts Stage 5b will place into `RunModelOperation` for this
+    /// thread. Shared with the read-only context estimate so both can never drift.
+    fn model_input_parts(
+        &self,
+        thread: &ThreadState,
+    ) -> (Option<SystemPrompt>, Vec<CanonicalMessage>, Vec<ToolSpec>) {
+        (
+            thread.system_prompt.clone(),
+            thread.project_model_messages(),
+            effective_model_tools(&self.config.tools, self.config.enable_collab_tools),
+        )
     }
 
     /// Borrows [`ThreadView::last_run_outcome`] without cloning the transcript. A standalone

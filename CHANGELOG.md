@@ -4,6 +4,16 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- `Runtime::context_estimate_tokens(&ThreadId) -> Option<u64>`: a pure read-only estimate of the input tokens the next `RunModel` operation for that thread would carry. It uses the exact same system prompt, projected active transcript messages, effective tool list, and deterministic estimator as Stage 5b dispatch, sharing the request-part construction with the pressure-compaction check. It does not mutate state, allocate identities, emit events, advance a step, or read I/O.
+
+### Compatibility and recovery notes
+
+- Zero checkpoint format changes, zero wire-protocol field changes, and unchanged state-machine transitions. Existing pressure compaction, provider fitting, and golden fixtures are unchanged; only the private estimator implementation is factored into a shared request-parts helper.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added
