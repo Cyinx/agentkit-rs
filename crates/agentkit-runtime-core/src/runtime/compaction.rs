@@ -287,8 +287,13 @@ impl Runtime {
         let mut queued_prompts = comp.queued_prompts;
         if let Some(mut suspended_run) = comp.suspended_run {
             let next_step_id = self.counters.alloc_step_id();
-            suspended_run.overflow_compactions =
-                suspended_run.overflow_compactions.saturating_add(1);
+            // Only overflow compactions consume the per-Run overflow retry budget. Proactive
+            // pressure compactions (`Threshold` with a suspended run) are guarded by
+            // post-barrier progress instead and must not disarm overflow recovery.
+            if comp.reason == CompactionReason::Overflow {
+                suspended_run.overflow_compactions =
+                    suspended_run.overflow_compactions.saturating_add(1);
+            }
             suspended_run.step_id = next_step_id;
             suspended_run.attempt = 1;
             suspended_run.phase = RunPhase::AwaitingSlot;

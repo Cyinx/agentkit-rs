@@ -96,6 +96,10 @@ _Avoid_: ToolGate, BeforeToolHook
 A logical context barrier that summarizes prior conversation history while preserving pinned prompts and complete trailing assistant-tool groups.
 _Avoid_: Truncation, Summarization
 
+**Context Pressure Compaction**:
+In-run Compaction with reason `Threshold` triggered at a `Step` dispatch boundary before `RunModel` when the estimated input of the next model call reaches `CompactionPolicy.pressure_trigger_tokens`, suspending the active Run and resuming it after the compaction barrier.
+_Avoid_: Turn compaction, Truncation
+
 ### Step Handoff & Recovery
 
 **StepOutput**:

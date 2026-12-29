@@ -261,62 +261,125 @@ impl Runtime {
                         }
                     }
 
-                    let Some(thread) = self.threads.get_mut(&tid) else {
-                        continue;
-                    };
-                    let Some(run) = thread.active_run.as_mut() else {
-                        continue;
-                    };
-                    let op_id = self.counters.alloc_operation_id();
-                    let model_deadline = self
-                        .config
-                        .model_timeout_ms
-                        .map(|ms| now.saturating_add_millis(ms));
-                    run.active_model_op_id = Some(op_id);
-                    run.model_deadline = model_deadline;
-                    run.needs_model_dispatch = false;
-                    let attempt = run.attempt;
-                    let trigger_command_id = run.trigger_command_id.clone();
+                    // Build the exact candidate RunModel payload first without touching run
+                    // dispatch bookkeeping; pressure compaction inspects this exact payload.
+                    let model_dispatch = 'model_op: {
+                        let Some(thread) = self.threads.get(&tid) else {
+                            break 'model_op None;
+                        };
+                        let Some(run) = thread.active_run.as_ref() else {
+                            break 'model_op None;
+                        };
+                        let attempt = run.attempt;
+                        let trigger_command_id = run.trigger_command_id.clone();
+                        let op_id = self.counters.alloc_operation_id();
+                        let model_deadline = self
+                            .config
+                            .model_timeout_ms
+                            .map(|ms| now.saturating_add_millis(ms));
 
-                    let op = RunModelOperation {
-                        runtime_incarnation: self.runtime_incarnation,
-                        operation_id: op_id,
-                        thread_id: tid.clone(),
-                        run_id,
-                        step_id,
-                        attempt,
-                        system_prompt: thread.system_prompt.clone(),
-                        messages: thread.project_model_messages(),
-                        tools: effective_model_tools(
-                            &self.config.tools,
-                            self.config.enable_collab_tools,
-                        ),
-                        deadline: model_deadline,
+                        let op = RunModelOperation {
+                            runtime_incarnation: self.runtime_incarnation,
+                            operation_id: op_id,
+                            thread_id: tid.clone(),
+                            run_id,
+                            step_id,
+                            attempt,
+                            system_prompt: thread.system_prompt.clone(),
+                            messages: thread.project_model_messages(),
+                            tools: effective_model_tools(
+                                &self.config.tools,
+                                self.config.enable_collab_tools,
+                            ),
+                            deadline: model_deadline,
+                        };
+
+                        let should_pressure_compact = self
+                            .config
+                            .compaction_policy
+                            .pressure_trigger_tokens
+                            .is_some_and(|trigger_tokens| {
+                                estimate_input_tokens(&op) >= trigger_tokens
+                            })
+                            && has_new_entries_since_last_compaction(&thread.transcript)
+                            && plan_compaction(
+                                &thread.transcript,
+                                thread.leaf_id,
+                                thread.system_prompt.as_ref(),
+                                self.config.compaction_policy.keep_recent_messages,
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some();
+
+                        if should_pressure_compact {
+                            // Context Pressure Compaction: suspend this Run before issuing
+                            // the model call, using the same suspend/resume machinery as
+                            // overflow compaction (with CompactionReason::Threshold).
+                            // Shutdown finalization never reaches phase_advance_threads.
+                            let detached = self
+                                .threads
+                                .get_mut(&tid)
+                                .and_then(|t| t.active_run.take())
+                                .map(|mut run| {
+                                    run.holds_slot = false;
+                                    run.run_timeout.pause(now);
+                                    run.needs_model_dispatch = false;
+                                    run
+                                });
+                            if let Some(suspended_run) = detached {
+                                let mut suspended = Some(suspended_run);
+                                if self.start_compaction(
+                                    tid.clone(),
+                                    CompactionReason::Threshold,
+                                    None,
+                                    &mut suspended,
+                                    now,
+                                    output,
+                                ) {
+                                    made_progress = true;
+                                    break 'model_op None;
+                                }
+                                // `plan_compaction` precheck above guarantees a plan exists;
+                                // restore defensively without touching timeout/deadline state.
+                                if let Some(t) = self.threads.get_mut(&tid)
+                                    && let Some(mut run) = suspended
+                                {
+                                    run.holds_slot = true;
+                                    run.needs_model_dispatch = true;
+                                    t.active_run = Some(run);
+                                }
+                            }
+                        }
+
+                        let Some(thread) = self.threads.get_mut(&tid) else {
+                            break 'model_op None;
+                        };
+                        let Some(run) = thread.active_run.as_mut() else {
+                            break 'model_op None;
+                        };
+                        run.active_model_op_id = Some(op_id);
+                        run.model_deadline = model_deadline;
+                        run.needs_model_dispatch = false;
+                        break 'model_op Some((op, trigger_command_id, attempt));
                     };
                     Some((
-                        op,
-                        trigger_command_id,
                         run_id,
                         step_id,
-                        attempt,
                         notice_entry_ids,
                         steer_events,
+                        model_dispatch,
                     ))
                 };
 
-                let Some((
-                    op,
-                    trigger_command_id,
-                    run_id,
-                    step_id,
-                    attempt,
-                    notice_entry_ids,
-                    steer_events,
-                )) = dispatch
+                let Some((run_id, step_id, notice_entry_ids, steer_events, model_dispatch)) =
+                    dispatch
                 else {
                     continue;
                 };
 
+                // Emit durable events for notices/steers already appended above even when
+                // pressure compaction suspended the Run before RunModel dispatch.
                 for entry_id in notice_entry_ids {
                     output.events.push(self.durable_event(
                         tid.clone(),
@@ -351,6 +414,9 @@ impl Runtime {
                         RuntimeEventPayload::SteerApplied { entry_id },
                     ));
                 }
+                let Some((op, trigger_command_id, attempt)) = model_dispatch else {
+                    continue;
+                };
                 let operation_id = op.operation_id;
                 self.record_issued_op(
                     operation_id,

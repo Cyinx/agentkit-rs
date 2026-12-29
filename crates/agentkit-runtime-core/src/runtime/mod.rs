@@ -13,7 +13,9 @@ use crate::collab::{
     extract_safe_fork_seed, is_wakeable_for_wait,
 };
 use crate::compaction::{
-    CompactionReason, plan_compaction, project_model_messages as project_compacted_messages,
+    CompactionPolicy, CompactionReason, estimate_input_tokens,
+    has_new_entries_since_last_compaction, plan_compaction,
+    project_model_messages as project_compacted_messages,
 };
 use crate::error::{
     CoreError, ModelFailureKind, OperationError, OperationErrorKind, SideEffectStatus,
@@ -543,6 +545,15 @@ impl Runtime {
         self.debug_assert_no_unreported_mutation(&checkpoint_before, &output);
 
         Ok(output)
+    }
+
+    /// Replaces the in-memory `CompactionPolicy` on this `Runtime` without emitting events,
+    /// advancing logical steps or mutating checkpoint state. Pure loop rule: `RuntimeConfig`
+    /// is not part of the checkpoint; the embedding `Host` persists the config change in its
+    /// own durable summary first and calls this after the commit succeeds (and after
+    /// `recover` loads the persisted config).
+    pub fn set_compaction_policy(&mut self, policy: CompactionPolicy) {
+        self.config.compaction_policy = policy;
     }
 
     pub fn inspect_thread(&self, thread_id: &ThreadId) -> Option<ThreadView> {

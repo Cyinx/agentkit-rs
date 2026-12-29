@@ -50,8 +50,9 @@ pub use collab::{
     WaitView,
 };
 pub use compaction::{
-    CompactionPolicy, CompactionReason, CompactionSummary, DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
-    compute_compaction_context_hash,
+    BLOB_REF_ESTIMATED_TOKENS, CompactionPolicy, CompactionReason, CompactionSummary,
+    DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES, compute_compaction_context_hash,
+    estimate_input_tokens,
 };
 pub use error::{
     CoreError, ModelFailureKind, OperationError, OperationErrorKind, SideEffectStatus,
