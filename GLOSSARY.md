@@ -100,6 +100,10 @@ _Avoid_: Truncation, Summarization
 In-run Compaction with reason `Threshold` triggered at a `Step` dispatch boundary before `RunModel` when the estimated input of the next model call reaches `CompactionPolicy.pressure_trigger_tokens`, suspending the active Run and resuming it after the compaction barrier.
 _Avoid_: Turn compaction, Truncation
 
+**Fitted Output Limit**:
+Provider-side per-request `max_tokens` cap applied before an HTTP model call when `compaction.pressure_compact` is enabled and the model's `context_window` is known, computed from `room = context_window - estimate_input_tokens(request)`: it only lowers `max_tokens` below the unfitted wire baseline (fitting Anthropic thinking `budget_tokens` down alongside it so `max_tokens >= budget_tokens + 1024` holds), and when `room` falls below the floor (`pressure_min_output_tokens` for business calls, `max(8_192, pressure_min_output_tokens)` for summary calls) it sends no HTTP request and returns a `ContextOverflow` model error for overflow recovery.
+_Avoid_: Output budget pool, Token quota, Truncation
+
 ### Step Handoff & Recovery
 
 **StepOutput**:

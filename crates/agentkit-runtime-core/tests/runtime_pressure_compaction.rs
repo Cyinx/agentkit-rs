@@ -1172,3 +1172,108 @@ fn set_compaction_policy_is_pure_memory_update_and_switches_pressure_loop_live()
     assert!(find_compact(&sc.operations, &root_c).is_none());
     assert!(find_run_model(&sc.operations, &root_c).is_some());
 }
+
+#[test]
+fn prompt_queued_during_pressure_compaction_runs_after_suspended_run() {
+    let trigger = 2_500u64;
+    let config = pressure_config(Some(trigger), 0, false);
+    let mut rt = Runtime::new(config, ms(0)).unwrap();
+    let root = ThreadId::new("root");
+    rt.attach_thread(AttachThreadSpec::new(root.clone()))
+        .unwrap();
+
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p-first"),
+        root.clone(),
+        "r".repeat(16_000),
+    )))
+    .unwrap();
+    let s1 = rt.step(ms(10)).unwrap();
+    assert!(find_compact(&s1.operations, &root).is_some());
+    assert_eq!(
+        rt.inspect_thread(&root).unwrap().status,
+        ThreadStatus::Compacting
+    );
+
+    // A Prompt submitted while Thread is Compacting queues behind the compaction.
+    rt.ingest_command(RuntimeCommand::Prompt(PromptCommand::text(
+        CommandId::new("p-queued"),
+        root.clone(),
+        "second prompt text".to_string(),
+    )))
+    .unwrap();
+    let s_q = rt.step(ms(15)).unwrap();
+    assert!(find_run_model(&s_q.operations, &root).is_none());
+    assert!(find_compact(&s_q.operations, &root).is_none());
+    assert_eq!(
+        rt.inspect_thread(&root).unwrap().status,
+        ThreadStatus::Compacting
+    );
+
+    // Compaction finishes: suspended Run resumes first; queued Prompt does not start yet.
+    let c1 = s1
+        .operations
+        .iter()
+        .find_map(|op| match op {
+            Operation::CompactContext(c) => Some(c.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let s_resume = reply_compact(&mut rt, &root, &c1, "pressure summary", 20);
+    assert!(find_compact(&s_resume.operations, &root).is_none());
+    let m_resumed = find_run_model(&s_resume.operations, &root)
+        .expect("suspended Run resumes model call after pressure compaction");
+    let resumed_run_id = m_resumed.run_id;
+    assert!(
+        !m_resumed.messages.iter().any(|msg| {
+            msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::Text { text, .. } if text.contains("second prompt text")
+                )
+            })
+        }),
+        "queued Prompt content is not in resumed Run's model call"
+    );
+
+    // Once suspended Run settles, queued Prompt starts its own new Run.
+    ingest_model_ok(
+        &mut rt,
+        &root,
+        &m_resumed,
+        ModelResponse::from_message(CanonicalMessage::text(
+            MessageRole::Assistant,
+            "first run done",
+        )),
+    );
+    let s_after_first = rt.step(ms(30)).unwrap();
+    let m_next = find_run_model(&s_after_first.operations, &root)
+        .expect("queued Prompt dispatched after suspended Run settled");
+    assert_ne!(
+        m_next.run_id, resumed_run_id,
+        "queued Prompt starts a new Run"
+    );
+    assert!(
+        m_next.messages.iter().any(|msg| {
+            msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::Text { text, .. } if text.contains("second prompt text")
+                )
+            })
+        }),
+        "second RunModel carries the queued Prompt text"
+    );
+
+    ingest_model_ok(
+        &mut rt,
+        &root,
+        &m_next,
+        ModelResponse::from_message(CanonicalMessage::text(
+            MessageRole::Assistant,
+            "second run done",
+        )),
+    );
+    let _ = rt.step(ms(40)).unwrap();
+    assert_eq!(rt.inspect_thread(&root).unwrap().status, ThreadStatus::Idle);
+}
