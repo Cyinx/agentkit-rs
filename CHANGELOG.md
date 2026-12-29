@@ -4,6 +4,20 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- `CompactionPolicy.pressure_trigger_tokens: Option<u64>` (default `None`, omitted from JSON when `None`) and `CompactionPolicy::with_pressure_trigger_tokens`. When set, Context Pressure Compaction (`CompactionReason::Threshold`) triggers inside an active `Run` at a `Step` dispatch boundary (after queued child notices and steers are appended to the transcript and before the next `RunModel` is issued) whenever the estimated input reaches the threshold, a compaction plan exists, and at least one `Message` entry has been appended after the latest compaction barrier (or the branch has never compacted).
+- `estimate_input_tokens(&RunModelOperation) -> u64` and `BLOB_REF_ESTIMATED_TOKENS` (`1_024`): a pure, deterministic input token estimator shared by runtime pressure checks and host-side providers. ASCII text is estimated at `ceil(bytes / 4)`, non-ASCII characters at `1` token each, matching leading system messages are deduplicated like host providers, and `BlobRef` blocks use a fixed placeholder without reading blob bytes. `OperationId`, `deadline` and other routing fields are ignored.
+- `Runtime::set_compaction_policy(CompactionPolicy)`: pure in-memory policy replacement with no events, operations or checkpoint mutation. The `Host` persists `RuntimeConfig` changes in its durable store first and calls this afterwards (and after `recover` loads the persisted config).
+
+### Compatibility and recovery notes
+
+- Zero checkpoint format changes, zero `ThreadStatus`/`RunOutcome`/`RuntimeCommand`/`CompactionReason` variant additions, and unchanged golden fixtures. Manual `Compact` admission remains unchanged (`Idle | WaitingInput | Errored`).
+- Pressure compactions reuse the overflow suspend/resume machinery (releasing the Run slot and resuming the same `Run` automatically after the compaction barrier) but do not increment `overflow_compactions`, so an earlier pressure compaction never consumes the per-`Run` `auto_compact_on_overflow` retry budget. Only `Overflow` compactions increment `overflow_compactions` (unchanged behavior compared with `0.6.0`, where only overflow compactions carried a suspended run).
+- Crash recovery follows the existing fail-closed compaction contract (`recover` never replays an in-flight `CompactContext`): an interrupted pressure compaction settles as `compaction_failed` with no fabricated summary barrier and the untrimmed transcript intact, identical to `Overflow` compactions.
+
 ## [0.6.0] - 2026-12-27
 
 ### Breaking changes
