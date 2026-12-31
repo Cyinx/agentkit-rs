@@ -750,17 +750,21 @@ pub enum CallDisposition {
     Interrupted,
 }
 
-/// Effect scope that trusted evidence has not covered.
+/// Residual external side-effect uncertainty after a tool call settles, taken verbatim from
+/// trusted `ToolEvidence` or derived conservatively when a receipt carries no evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RemainingEffect {
-    /// No remaining object effect (not started, trusted read-only, or proven no change).
+    /// No residual external effect (not started, trusted read-only/collaboration call, or
+    /// proven settled without remaining effects).
     #[default]
     None,
-    /// The call completed by contract without evidence of specific object changes.
+    /// The call settled without evidence proving the absence of residual effects. Counted in
+    /// `RunFacts::terminated` but not in `RunFacts::unknown`.
     Unverified,
-    /// A write may have happened and the remaining scope is not known.
+    /// Side effects may remain and their outcome is uncertain (for example an interrupted or
+    /// unconfirmed write). Counted in `RunFacts::unknown`.
     Unknown,
 }
 
@@ -793,7 +797,7 @@ pub struct ToolEvidence {
 }
 
 impl ToolEvidence {
-    /// Evidence whose effect is not covered by a trusted receipt.
+    /// Evidence reporting [`RemainingEffect::Unverified`] with no `source` and no `uncertainty_reason`.
     pub fn unverified() -> Self {
         Self {
             remaining_effect: RemainingEffect::Unverified,
