@@ -118,7 +118,6 @@
           },
           "run_facts": {
             "terminated": 2,
-            "verified": 2,
             "unknown": 1,
             "not_executed": 0,
             "overflowed": false,
@@ -143,11 +142,7 @@
         },
         "disposition": "returned_error",
         "source": "agentkit-tools",
-        "verified_refs": [
-          "workspace:/workspace/report.txt@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        ],
         "remaining_effect": "unknown",
-        "unknown_scope": "filesystem writes from bash in /workspace",
         "uncertainty_reason": "the bash command timed out before its effects were confirmed"
       },
       {
@@ -165,9 +160,6 @@
         },
         "disposition": "returned_ok",
         "source": "agentkit-tools",
-        "verified_refs": [
-          "workspace:/workspace/new.txt@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-        ],
         "remaining_effect": "none"
       }
     ],
@@ -178,7 +170,6 @@
         "terminal": true,
         "facts": {
           "terminated": 2,
-          "verified": 2,
           "unknown": 1,
           "not_executed": 0,
           "overflowed": false,
@@ -211,11 +202,7 @@
         },
         "evidence": {
           "source": "agentkit-tools",
-          "verified_refs": [
-            "workspace:/workspace/report.txt@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          ],
           "remaining_effect": "unknown",
-          "unknown_scope": "filesystem writes from bash in /workspace",
           "uncertainty_reason": "the bash command timed out before its effects were confirmed"
         }
       }
@@ -238,9 +225,6 @@
         },
         "evidence": {
           "source": "agentkit-tools",
-          "verified_refs": [
-            "workspace:/workspace/new.txt@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-          ],
           "remaining_effect": "none"
         }
       }

@@ -764,11 +764,12 @@ pub enum RemainingEffect {
     Unknown,
 }
 
-/// Trusted, pure-data evidence supplied by the Host tool adapter for one execution receipt.
+/// Trusted, pure-data side-effect metadata supplied by the Host tool adapter for one execution
+/// receipt.
 ///
-/// The Runtime never derives verified object changes from tool output text, tool names, exit
-/// codes, or model statements. Legacy receipts without evidence remain accepted and are
-/// classified conservatively.
+/// The Runtime never derives side-effect state from tool output text, tool names, exit codes,
+/// or model statements. `remaining_effect` is authoritative on its own; legacy receipts without
+/// evidence remain accepted and are classified conservatively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolEvidence {
@@ -782,30 +783,17 @@ pub struct ToolEvidence {
     /// job's pending notice in the same CommitFrame as this call's settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_background_job_id: Option<String>,
-    /// Opaque references to objects whose change the adapter verified (for example a path plus
-    /// content digest). Non-empty means a `verified` effect exists independently of
-    /// `remaining_effect`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_refs: Vec<String>,
-    /// Effect scope not covered by `verified_refs`.
+    /// Remaining external effect after this receipt, or `unknown` when the adapter cannot prove
+    /// it fully settled.
     #[serde(default)]
     pub remaining_effect: RemainingEffect,
-    /// Description of the scope still unknown, when `remaining_effect` is `unknown`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unknown_scope: Option<String>,
     /// Why the remaining effect is unverified or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertainty_reason: Option<String>,
 }
 
 impl ToolEvidence {
-    pub fn verified(verified_refs: Vec<String>) -> Self {
-        Self {
-            verified_refs,
-            ..Self::default()
-        }
-    }
-
+    /// Evidence whose effect is not covered by a trusted receipt.
     pub fn unverified() -> Self {
         Self {
             remaining_effect: RemainingEffect::Unverified,
@@ -813,6 +801,7 @@ impl ToolEvidence {
         }
     }
 
+    /// Evidence whose remaining effect is explicitly unknown.
     pub fn unknown(reason: impl Into<String>) -> Self {
         Self {
             remaining_effect: RemainingEffect::Unknown,
@@ -838,11 +827,6 @@ impl ToolEvidence {
 
     pub fn with_remaining_effect(mut self, remaining_effect: RemainingEffect) -> Self {
         self.remaining_effect = remaining_effect;
-        self
-    }
-
-    pub fn with_unknown_scope(mut self, unknown_scope: impl Into<String>) -> Self {
-        self.unknown_scope = Some(unknown_scope.into());
         self
     }
 
@@ -872,33 +856,24 @@ pub struct CallFact {
     pub remote_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_background_job_id: Option<String>,
-    /// Verified object references reported by trusted Host evidence.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_refs: Vec<String>,
-    /// Effect scope not covered by verified evidence or a trusted no-effect result.
+    /// Remaining external effect after this first settlement.
     #[serde(default)]
     pub remaining_effect: RemainingEffect,
-    /// Description of the still-unknown scope, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unknown_scope: Option<String>,
-    /// Explanation of why the remaining scope is unverified or unknown.
+    /// Explanation of why the remaining effect is unverified or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertainty_reason: Option<String>,
 }
 
 /// Bounded, fixed-width per-Run summary of first-settled tool-call facts.
 ///
-/// `terminated` counts every finalized tool call; `verified` counts calls with at least one
-/// trusted verified object reference; `unknown` counts calls whose remaining effect is
-/// unknown; `not_executed` counts calls proven not to have started. Verified and unknown may
-/// overlap for one call. Counters saturate at `u32::MAX` and set `overflowed`.
+/// `terminated` counts every finalized tool call; `unknown` counts calls whose remaining
+/// effect is unknown; `not_executed` counts calls proven not to have started. Counters
+/// saturate at `u32::MAX` and set `overflowed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct RunFacts {
     #[serde(default)]
     pub terminated: u32,
-    #[serde(default)]
-    pub verified: u32,
     #[serde(default)]
     pub unknown: u32,
     #[serde(default)]
@@ -937,7 +912,6 @@ impl RunFacts {
     pub const fn complete() -> Self {
         Self {
             terminated: 0,
-            verified: 0,
             unknown: 0,
             not_executed: 0,
             overflowed: false,
@@ -949,7 +923,6 @@ impl RunFacts {
     pub const fn legacy_partial() -> Self {
         Self {
             terminated: 0,
-            verified: 0,
             unknown: 0,
             not_executed: 0,
             overflowed: false,
@@ -961,9 +934,6 @@ impl RunFacts {
     /// double count, so callers must rely on the batch's first-settlement guarantee.
     pub fn record_call_fact(&mut self, fact: &CallFact) {
         saturating_add_counter(&mut self.terminated, &mut self.overflowed, 1);
-        if !fact.verified_refs.is_empty() {
-            saturating_add_counter(&mut self.verified, &mut self.overflowed, 1);
-        }
         if fact.remaining_effect == RemainingEffect::Unknown {
             saturating_add_counter(&mut self.unknown, &mut self.overflowed, 1);
         }
@@ -975,7 +945,6 @@ impl RunFacts {
     /// Merges another bounded summary using saturating counters and legacy-preserving coverage.
     pub fn merge(&mut self, other: &RunFacts) {
         saturating_add_counter(&mut self.terminated, &mut self.overflowed, other.terminated);
-        saturating_add_counter(&mut self.verified, &mut self.overflowed, other.verified);
         saturating_add_counter(&mut self.unknown, &mut self.overflowed, other.unknown);
         saturating_add_counter(
             &mut self.not_executed,

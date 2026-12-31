@@ -114,6 +114,18 @@ _Avoid_: StepResult, Diff, CommitBatch
 The Admitted or Rejected result a Runtime reports for exactly one RuntimeCommand evaluated in a step.
 _Avoid_: Admission, Verdict
 
+**ToolEvidence**:
+Trusted pure-data side-effect metadata supplied by the Host adapter on a tool receipt: source, optional remote/background job identity, `remaining_effect`, and optional `uncertainty_reason`. It carries no verified object references or unknown-scope descriptions; hosts persist it as execution detail and aggregate it behind fixed safe buckets.
+_Avoid_: ReviewProof, VerifiedChangeList, UnknownScope
+
+**CallFact**:
+The first-settled per-call record emitted in `StepOutput.call_facts`, carrying call and operation references, `CallDisposition`, source and background identifiers, `remaining_effect`, and `uncertainty_reason`. Hosts use it for authorization release, background job consumption, and execution detail records.
+_Avoid_: CallFacts, ReviewDecision
+
+**RunFacts**:
+A bounded fixed-width summary of a Run's first-settled calls: `terminated`, `unknown`, `not_executed`, `overflowed`, and `coverage`. It carries no verified-change counter.
+_Avoid_: RunReviewFacts, VerifiedSummary
+
 **CoreCheckpoint**:
 The O(1) serialized state of every durable Runtime field, carrying per-thread window bounds instead of transcript bodies, from which a Runtime is recovered together with the active transcript windows.
 _Avoid_: Snapshot, CommitBatch, CommitFrame

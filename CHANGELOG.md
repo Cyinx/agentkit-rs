@@ -4,6 +4,20 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-31
+
+### Breaking changes
+
+- `ToolEvidence` and `CallFact` no longer carry `verified_refs` or `unknown_scope`; `ToolEvidence::verified` and `ToolEvidence::with_unknown_scope` are removed. `ToolEvidence` remains the pure-data side-effect metadata carrier (`source`, `remote_id`, `consumed_background_job_id`, `remaining_effect`, `uncertainty_reason`) with `unverified`/`unknown` constructors and `with_*` builders. Update struct literals and remove object-level verified/unknown-scope callers.
+- `RunFacts` no longer carries `verified`. Its bounded first-settlement counters are `terminated`, `unknown`, `not_executed`, `overflowed`, and `coverage`. Update struct literals and serialized fixtures that spell out all fields.
+- `remaining_effect` is governed solely by the explicit `ToolEvidence.remaining_effect` value; the implicit promotion to `Unknown` when an `unknown_scope` string was present is removed. Adapters that report an uncertain result set `RemainingEffect::Unknown` explicitly (for example through `ToolEvidence::unknown`).
+
+### Compatibility and recovery notes
+
+- Removed metadata was optional review-only annotation without a runtime consumer: side-effect status on errors, `CallFact` core/background fields, `remaining_effect`, and `uncertainty_reason` remain for host execution details, background job tracking, and safe aggregate statistics.
+- `CoreCheckpointV3` keeps schema version 3 and its envelope. Existing 0.8.0 checkpoints and `RunSettled` events carrying the removed JSON keys decode and recover unchanged because those structs ignore unknown fields; a compatibility fixture and recovery test pin the 0.8.0 checkpoint, event, and evidence shapes.
+- Newly serialized checkpoints, events, call facts, and evidence omit the removed keys; retained fields and all state transitions are unchanged.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

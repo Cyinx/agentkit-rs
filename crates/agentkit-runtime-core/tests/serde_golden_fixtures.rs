@@ -2367,13 +2367,7 @@ fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts()
     );
     assert_eq!(fact0.disposition, CallDisposition::ReturnedError);
     assert_eq!(fact0.source.as_deref(), Some("agentkit-tools"));
-    assert_eq!(fact0.verified_refs.len(), 1);
-    assert!(fact0.verified_refs[0].starts_with("workspace:/workspace/report.txt@sha256:"));
     assert_eq!(fact0.remaining_effect, RemainingEffect::Unknown);
-    assert_eq!(
-        fact0.unknown_scope.as_deref(),
-        Some("filesystem writes from bash in /workspace")
-    );
     assert_eq!(
         fact0.uncertainty_reason.as_deref(),
         Some("the bash command timed out before its effects were confirmed")
@@ -2388,9 +2382,7 @@ fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts()
         fact1.execution.as_ref().map(|op| op.operation_id.as_str()),
         Some("43")
     );
-    assert_eq!(fact1.verified_refs.len(), 1);
     assert_eq!(fact1.remaining_effect, RemainingEffect::None);
-    assert_eq!(fact1.unknown_scope, None);
     assert_eq!(fact1.uncertainty_reason, None);
 
     assert_eq!(step.run_fact_updates.len(), 1);
@@ -2400,7 +2392,6 @@ fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts()
     assert!(update.terminal);
     let expected_facts = RunFacts {
         terminated: 2,
-        verified: 2,
         unknown: 1,
         not_executed: 0,
         overflowed: false,
@@ -2476,21 +2467,14 @@ fn golden_execution_wire_roundtrip_non_empty_facts_refs_evidence_and_run_facts()
     };
     let evidence0 = evidence(0);
     assert_eq!(evidence0.source.as_deref(), Some("agentkit-tools"));
-    assert_eq!(evidence0.verified_refs.len(), 1);
     assert_eq!(evidence0.remaining_effect, RemainingEffect::Unknown);
-    assert_eq!(
-        evidence0.unknown_scope.as_deref(),
-        Some("filesystem writes from bash in /workspace")
-    );
     assert_eq!(
         evidence0.uncertainty_reason.as_deref(),
         Some("the bash command timed out before its effects were confirmed")
     );
     let evidence1 = evidence(1);
     assert_eq!(evidence1.source.as_deref(), Some("agentkit-tools"));
-    assert_eq!(evidence1.verified_refs.len(), 1);
     assert_eq!(evidence1.remaining_effect, RemainingEffect::None);
-    assert_eq!(evidence1.unknown_scope, None);
     assert_eq!(evidence1.uncertainty_reason, None);
 
     let reserialized = serde_json::to_value(&fixture).expect("reserialize execution wire");

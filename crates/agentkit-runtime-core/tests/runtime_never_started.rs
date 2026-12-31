@@ -369,7 +369,6 @@ fn assert_not_started_call_fact(out: &StepOutput, call_ref: &CallRef, op_ref: &O
     assert_eq!(fact.execution.as_ref(), Some(op_ref));
     assert_eq!(fact.disposition, CallDisposition::NotStarted);
     assert_eq!(fact.remaining_effect, RemainingEffect::None);
-    assert!(fact.verified_refs.is_empty());
 }
 
 fn assert_single_not_started_completion(

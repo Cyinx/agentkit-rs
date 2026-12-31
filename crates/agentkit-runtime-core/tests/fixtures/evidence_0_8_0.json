@@ -1,0 +1,41 @@
+{
+  "call_fact": {
+    "call": {
+      "call_index": "0",
+      "run_id": "1",
+      "session_id": "compat-080",
+      "step_id": "1",
+      "thread_id": "root"
+    },
+    "disposition": "returned_ok",
+    "execution": {
+      "operation_id": "5",
+      "runtime_incarnation": "1",
+      "session_id": "compat-080"
+    },
+    "remaining_effect": "unknown",
+    "source": "fs-adapter",
+    "uncertainty_reason": "tail not observed",
+    "unknown_scope": "workspace:/a.txt tail",
+    "verified_refs": [
+      "workspace:/a.txt@sha256:aaa"
+    ]
+  },
+  "run_facts": {
+    "coverage": "complete",
+    "not_executed": 1,
+    "overflowed": false,
+    "terminated": 2,
+    "unknown": 1,
+    "verified": 1
+  },
+  "tool_evidence": {
+    "remaining_effect": "unknown",
+    "source": "fs-adapter",
+    "uncertainty_reason": "tail not observed",
+    "unknown_scope": "workspace:/a.txt tail",
+    "verified_refs": [
+      "workspace:/a.txt@sha256:aaa"
+    ]
+  }
+}

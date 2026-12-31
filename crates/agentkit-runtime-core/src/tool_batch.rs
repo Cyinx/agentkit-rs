@@ -2915,122 +2915,57 @@ fn call_fact_for_item_raw(
     synthetic_reason: Option<String>,
 ) -> CallFact {
     let call = call.expect("settled tool call must carry a CallRef");
-    let (
-        source,
-        remote_id,
-        consumed_background_job_id,
-        verified_refs,
-        remaining_effect,
-        unknown_scope,
-        uncertainty_reason,
-    ) = if let Some(evidence) = evidence {
-        // A Host may describe an unknown remaining scope without also spelling out the
-        // enum; an explicit unknown_scope still means Unknown rather than proven None.
-        let remaining_effect = if evidence.remaining_effect == RemainingEffect::None
-            && evidence.unknown_scope.is_some()
-        {
-            RemainingEffect::Unknown
+    let (source, remote_id, consumed_background_job_id, remaining_effect, uncertainty_reason) =
+        if let Some(evidence) = evidence {
+            let remaining_effect = evidence.remaining_effect;
+            let reason = evidence.uncertainty_reason.clone().or_else(|| {
+                if remaining_effect == RemainingEffect::Unknown {
+                    synthetic_reason.clone()
+                } else {
+                    None
+                }
+            });
+            (
+                evidence.source.clone(),
+                evidence.remote_id.clone(),
+                evidence.consumed_background_job_id.clone(),
+                remaining_effect,
+                reason,
+            )
         } else {
-            evidence.remaining_effect
+            let side_effect_status = outcome
+                .map(|outcome| outcome.side_effect_status)
+                .unwrap_or(SideEffectStatus::None);
+            let error_code = outcome.and_then(|outcome| outcome.error_code.clone());
+            match disposition {
+                CallDisposition::NotStarted => (None, None, None, RemainingEffect::None, None),
+                CallDisposition::ReturnedOk => {
+                    let remaining = if read_only || is_collab {
+                        RemainingEffect::None
+                    } else {
+                        RemainingEffect::Unverified
+                    };
+                    (None, None, None, remaining, None)
+                }
+                CallDisposition::ReturnedError => {
+                    if read_only || is_collab {
+                        (None, None, None, RemainingEffect::None, None)
+                    } else if side_effect_status == SideEffectStatus::Unknown {
+                        let reason = synthetic_reason.or(error_code);
+                        (None, None, None, RemainingEffect::Unknown, reason)
+                    } else {
+                        (None, None, None, RemainingEffect::Unverified, None)
+                    }
+                }
+                CallDisposition::Interrupted => {
+                    if read_only || is_collab {
+                        (None, None, None, RemainingEffect::None, None)
+                    } else {
+                        (None, None, None, RemainingEffect::Unknown, synthetic_reason)
+                    }
+                }
+            }
         };
-        let reason = evidence.uncertainty_reason.clone().or_else(|| {
-            if remaining_effect == RemainingEffect::Unknown {
-                synthetic_reason.clone()
-            } else {
-                None
-            }
-        });
-        (
-            evidence.source.clone(),
-            evidence.remote_id.clone(),
-            evidence.consumed_background_job_id.clone(),
-            evidence.verified_refs.clone(),
-            remaining_effect,
-            evidence.unknown_scope.clone(),
-            reason,
-        )
-    } else {
-        let side_effect_status = outcome
-            .map(|outcome| outcome.side_effect_status)
-            .unwrap_or(SideEffectStatus::None);
-        let error_code = outcome.and_then(|outcome| outcome.error_code.clone());
-        match disposition {
-            CallDisposition::NotStarted => (
-                None,
-                None,
-                None,
-                Vec::new(),
-                RemainingEffect::None,
-                None,
-                None,
-            ),
-            CallDisposition::ReturnedOk => {
-                let remaining = if read_only || is_collab {
-                    RemainingEffect::None
-                } else {
-                    RemainingEffect::Unverified
-                };
-                (None, None, None, Vec::new(), remaining, None, None)
-            }
-            CallDisposition::ReturnedError => {
-                if read_only || is_collab {
-                    (
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        RemainingEffect::None,
-                        None,
-                        None,
-                    )
-                } else if side_effect_status == SideEffectStatus::Unknown {
-                    let reason = synthetic_reason.or(error_code);
-                    (
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        RemainingEffect::Unknown,
-                        None,
-                        reason,
-                    )
-                } else {
-                    (
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        RemainingEffect::Unverified,
-                        None,
-                        None,
-                    )
-                }
-            }
-            CallDisposition::Interrupted => {
-                if read_only || is_collab {
-                    (
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        RemainingEffect::None,
-                        None,
-                        None,
-                    )
-                } else {
-                    (
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        RemainingEffect::Unknown,
-                        None,
-                        synthetic_reason,
-                    )
-                }
-            }
-        }
-    };
     CallFact {
         call,
         execution,
@@ -3038,9 +2973,7 @@ fn call_fact_for_item_raw(
         source,
         remote_id,
         consumed_background_job_id,
-        verified_refs,
         remaining_effect,
-        unknown_scope,
         uncertainty_reason,
     }
 }

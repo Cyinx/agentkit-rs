@@ -146,7 +146,7 @@ fn tool_results(rt: &Runtime, thread: &str) -> Vec<(String, Value, bool, String)
         .collect()
 }
 
-/// Sequential batch: A has completed with a verified write while B is still waiting approval.
+/// Sequential batch: A has completed with a trusted write receipt while B is still waiting approval.
 fn sequential_a_done_b_waiting(
     evidence: Option<ToolEvidence>,
 ) -> (
@@ -275,12 +275,11 @@ fn entries_of(
 
 #[test]
 fn a_success_is_visible_while_b_waits_and_cancel_or_recovery_never_duplicates_it() {
-    let evidence = ToolEvidence::verified(vec!["workspace:/a.txt@sha256:aaa".to_string()])
+    let evidence = ToolEvidence::default()
         .with_source("fs-adapter")
         .with_remaining_effect(RemainingEffect::None);
     let (mut base, cfg, root, a_fact) = sequential_a_done_b_waiting(Some(evidence.clone()));
     assert_eq!(a_fact.disposition, CallDisposition::ReturnedOk);
-    assert_eq!(a_fact.verified_refs, evidence.verified_refs);
     assert_eq!(a_fact.remaining_effect, RemainingEffect::None);
     assert_eq!(a_fact.source.as_deref(), Some("fs-adapter"));
     assert!(a_fact.execution.is_some());
@@ -548,14 +547,12 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
         .collect();
     assert_eq!(runs.len(), 2);
 
-    // Out of order: c1 succeeds first with partial verified + unknown remaining evidence.
+    // Out of order: c1 succeeds first with an unknown remaining effect.
     let c1_evidence = ToolEvidence {
         source: Some("executor-a".to_string()),
         remote_id: None,
         consumed_background_job_id: None,
-        verified_refs: vec!["workspace:/partial.txt@sha256:111".to_string()],
         remaining_effect: RemainingEffect::Unknown,
-        unknown_scope: Some("workspace:/partial.txt tail".to_string()),
         uncertainty_reason: Some("remainder lost".to_string()),
     };
     rt.ingest_result(OperationResult::tool_ok_with_evidence(
@@ -578,15 +575,7 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
         c1_fact.execution.as_ref().unwrap().operation_id,
         runs[1].operation_id.0.to_string()
     );
-    assert_eq!(
-        c1_fact.verified_refs,
-        vec!["workspace:/partial.txt@sha256:111".to_string()]
-    );
     assert_eq!(c1_fact.remaining_effect, RemainingEffect::Unknown);
-    assert_eq!(
-        c1_fact.unknown_scope.as_deref(),
-        Some("workspace:/partial.txt tail")
-    );
     assert_eq!(
         c1_fact.uncertainty_reason.as_deref(),
         Some("remainder lost")
@@ -601,9 +590,7 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
         source: Some("executor-a".to_string()),
         remote_id: None,
         consumed_background_job_id: None,
-        verified_refs: vec!["workspace:/partial.txt@sha256:222".to_string()],
         remaining_effect: RemainingEffect::Unknown,
-        unknown_scope: Some("workspace:/partial.txt rest".to_string()),
         uncertainty_reason: Some("stream broke".to_string()),
     };
     let c0_error = agentkit_runtime_core::OperationError::tool(
@@ -627,15 +614,7 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
     let c0_fact = &s5.call_facts[0];
     assert_eq!(c0_fact.call, call_ref("root", 0));
     assert_eq!(c0_fact.disposition, CallDisposition::ReturnedError);
-    assert_eq!(
-        c0_fact.verified_refs,
-        vec!["workspace:/partial.txt@sha256:222".to_string()]
-    );
     assert_eq!(c0_fact.remaining_effect, RemainingEffect::Unknown);
-    assert_eq!(
-        c0_fact.unknown_scope.as_deref(),
-        Some("workspace:/partial.txt rest")
-    );
     assert_eq!(c0_fact.source.as_deref(), Some("executor-a"));
     assert_eq!(tool_completions(&s5), vec![(0, "c0".to_string())]);
     // Batch closed in original call order, each pair written once.
@@ -680,7 +659,7 @@ fn parallel_out_of_order_evidence_partial_unknown_and_duplicate_receipts() {
 }
 
 #[test]
-fn legacy_receipts_do_not_infer_verified_changes_from_output_text_or_exit_codes() {
+fn legacy_receipts_do_not_infer_side_effects_from_output_text_or_exit_codes() {
     let cfg = config(
         "settle-session",
         vec![
@@ -737,7 +716,8 @@ fn legacy_receipts_do_not_infer_verified_changes_from_output_text_or_exit_codes(
         })
         .collect();
 
-    // Writable success with self-asserting model/tool text but no ToolEvidence stays unverified.
+    // Writable success with self-asserting model/tool text but no ToolEvidence stays unverified;
+    // removed review metadata keys in output are never interpreted as evidence.
     rt.ingest_result(OperationResult::tool_ok(
         runs[0].runtime_incarnation,
         runs[0].operation_id,
@@ -777,7 +757,6 @@ fn legacy_receipts_do_not_infer_verified_changes_from_output_text_or_exit_codes(
         .find(|fact| fact.call == call_ref("root", 0))
         .unwrap();
     assert_eq!(write_fact.disposition, CallDisposition::ReturnedOk);
-    assert!(write_fact.verified_refs.is_empty());
     assert_eq!(write_fact.remaining_effect, RemainingEffect::Unverified);
     assert_eq!(write_fact.source, None);
 
@@ -787,7 +766,6 @@ fn legacy_receipts_do_not_infer_verified_changes_from_output_text_or_exit_codes(
         .find(|fact| fact.call == call_ref("root", 1))
         .unwrap();
     assert_eq!(read_fact.disposition, CallDisposition::ReturnedError);
-    assert!(read_fact.verified_refs.is_empty());
     assert_eq!(read_fact.remaining_effect, RemainingEffect::None);
     assert_eq!(
         read_fact.execution.as_ref().unwrap().operation_id,
@@ -1168,9 +1146,7 @@ fn old_and_new_protocol_shapes_decode_with_optional_evidence_and_call_facts() {
         source: Some("fs-adapter".to_string()),
         remote_id: None,
         consumed_background_job_id: None,
-        verified_refs: vec!["workspace:/a.txt@sha256:1".to_string()],
         remaining_effect: RemainingEffect::Unknown,
-        unknown_scope: Some("workspace:/b.txt".to_string()),
         uncertainty_reason: Some("disconnected".to_string()),
     };
     let json_value = serde_json::to_value(&evidence).unwrap();

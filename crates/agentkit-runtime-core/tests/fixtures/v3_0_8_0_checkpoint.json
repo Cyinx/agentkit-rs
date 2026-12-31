@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "session_id": "compat-080",
+  "runtime_incarnation": 1,
+  "last_logical_time": 140,
+  "counters": {
+    "next_operation_id": 6,
+    "next_run_id": 2,
+    "next_step_id": 2,
+    "next_entry_id": 3,
+    "next_thread_seq": 1
+  },
+  "known_thread_ids": [
+    "root"
+  ],
+  "threads": [
+    {
+      "thread_id": "root",
+      "depth": 0,
+      "created_at": 100,
+      "leaf_id": 2,
+      "status": "waiting_approval",
+      "last_run_id": 1,
+      "active_run": {
+        "run_id": 1,
+        "step_id": 1,
+        "trigger_command_id": "p1",
+        "phase": "await_authorize",
+        "attempt": 1,
+        "overflow_compactions": 0,
+        "run_timeout": {
+          "state": "none"
+        },
+        "tool_batch": {
+          "mode": "sequential",
+          "items": [
+            {
+              "call_index": 0,
+              "call_id": "a",
+              "tool_name": "write_seq",
+              "raw_arguments": {
+                "target": "a.txt"
+              },
+              "read_only": false,
+              "interrupts_run": false,
+              "schema_version": "1.0",
+              "state": {
+                "state": "completed",
+                "content": {
+                  "stdout": "a done"
+                },
+                "is_error": false,
+                "side_effect_status": "committed",
+                "event_emitted": true
+              }
+            },
+            {
+              "call_index": 1,
+              "call_id": "b",
+              "tool_name": "write_seq",
+              "raw_arguments": {
+                "target": "b.txt"
+              },
+              "read_only": false,
+              "interrupts_run": false,
+              "schema_version": "1.0",
+              "state": {
+                "state": "awaiting_approval",
+                "operation_id": 5,
+                "spec": {
+                  "canonical_arguments": {
+                    "target": "b.txt"
+                  },
+                  "args_hash": "20e26aabfb7e5492816406d18535139743fa6ecadda62891da9b27a0874e00a1",
+                  "policy_version": "pol-1",
+                  "approval_deadline": 300140,
+                  "on_reject": "return_to_model"
+                }
+              }
+            }
+          ],
+          "assistant_entry_id": 2
+        }
+      }
+    }
+  ],
+  "coverage": "complete",
+  "execution_facts": [
+    {
+      "thread_id": "root",
+      "run_id": 1,
+      "step_id": 1,
+      "call_index": 0,
+      "execution_id": 3
+    }
+  ],
+  "run_facts": [
+    {
+      "thread_id": "root",
+      "run_id": 1,
+      "scope": "active",
+      "facts": {
+        "terminated": 1,
+        "verified": 1,
+        "unknown": 1,
+        "not_executed": 0,
+        "overflowed": false,
+        "coverage": "complete"
+      }
+    }
+  ]
+}

@@ -152,9 +152,7 @@ fn fact(call_ref: CallRef, disposition: CallDisposition) -> CallFact {
         source: Some("test".to_string()),
         remote_id: None,
         consumed_background_job_id: None,
-        verified_refs: Vec::new(),
         remaining_effect: RemainingEffect::None,
-        unknown_scope: None,
         uncertainty_reason: None,
     }
 }
@@ -229,7 +227,7 @@ fn sample_v2_config() -> RuntimeConfig {
     cfg
 }
 
-/// Sequential batch: A has completed with verified+unknown evidence while B is still waiting
+/// Sequential batch: A has completed with an unknown remaining effect while B is still waiting
 /// for approval.
 fn a_done_b_waiting() -> (
     Runtime,
@@ -281,9 +279,7 @@ fn a_done_b_waiting() -> (
         source: Some("fs-adapter".to_string()),
         remote_id: None,
         consumed_background_job_id: None,
-        verified_refs: vec!["workspace:/a.txt@sha256:aaa".to_string()],
         remaining_effect: RemainingEffect::Unknown,
-        unknown_scope: Some("workspace:/a.txt tail".to_string()),
         uncertainty_reason: Some("tail not observed".to_string()),
     };
     rt.ingest_result(OperationResult::tool_ok_with_evidence(
@@ -303,16 +299,11 @@ fn a_done_b_waiting() -> (
     assert_eq!(s4.call_facts.len(), 1);
     let expected_a = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 1,
         not_executed: 0,
         overflowed: false,
         coverage: CheckpointCoverage::Complete,
     };
-    assert_eq!(
-        s4.call_facts[0].verified_refs,
-        vec!["workspace:/a.txt@sha256:aaa"]
-    );
     assert_eq!(s4.call_facts[0].remaining_effect, RemainingEffect::Unknown);
     let a_update = update_for(&s4, m1.run_id);
     assert_eq!(a_update.thread_id, root);
@@ -405,7 +396,6 @@ fn run_facts_accumulate_before_batch_close_and_match_views_checkpoint_and_events
 
     let expected_total = RunFacts {
         terminated: 2,
-        verified: 1,
         unknown: 1,
         not_executed: 1,
         overflowed: false,
@@ -485,7 +475,7 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
         tool_op.step_id,
         tool_op.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/a.txt@sha256:aaa".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let after_tool = rt.step(ms(120)).unwrap();
@@ -495,7 +485,6 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
         update_for(&after_tool, m1.run_id).facts,
         RunFacts {
             terminated: 1,
-            verified: 1,
             unknown: 0,
             not_executed: 0,
             overflowed: false,
@@ -516,7 +505,6 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
     let settled = rt.step(ms(130)).unwrap();
     let expected = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -554,7 +542,7 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
         tool_op.step_id,
         tool_op.call_id.clone(),
         json!({"late": true}),
-        ToolEvidence::verified(vec!["workspace:/late.txt@sha256:late".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let late = rt.step(ms(140)).unwrap();
@@ -604,13 +592,12 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
         ask_tool.step_id,
         ask_tool.call_id.clone(),
         json!({"status": "prompted"}),
-        ToolEvidence::verified(vec!["workspace:/ask@sha256:bbb".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let input_required = rt.step(ms(120)).unwrap();
     let expected = RunFacts {
         terminated: 2,
-        verified: 1,
         unknown: 0,
         not_executed: 1,
         overflowed: false,
@@ -639,7 +626,7 @@ fn settled_and_input_required_runs_carry_identical_facts_to_output_event_view_an
     assert_eq!(decoded.readout.run_facts, cp.run_facts);
 }
 
-fn runtime_with_verified_call_before_next_model(
+fn runtime_with_returned_call_before_next_model(
     session: &str,
 ) -> (
     Runtime,
@@ -674,14 +661,13 @@ fn runtime_with_verified_call_before_next_model(
         tool_op.step_id,
         tool_op.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/a.txt@sha256:aaa".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let s = rt.step(ms(120)).unwrap();
     let m2 = model_op(&s);
     let facts = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -695,7 +681,7 @@ fn runtime_with_verified_call_before_next_model(
 fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
     // --- Aborted ---
     let (mut rt, root, _m2, expected) =
-        runtime_with_verified_call_before_next_model("run-facts-terminal-aborted");
+        runtime_with_returned_call_before_next_model("run-facts-terminal-aborted");
     rt.ingest_command(RuntimeCommand::Abort(AbortCommand {
         command_id: CommandId::new("abort"),
         thread_id: root.clone(),
@@ -727,7 +713,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
 
     // --- Failed ---
     let (mut rt, root, m2, expected) =
-        runtime_with_verified_call_before_next_model("run-facts-terminal-failed");
+        runtime_with_returned_call_before_next_model("run-facts-terminal-failed");
     rt.ingest_result(OperationResult::model_err(
         m2.runtime_incarnation,
         m2.operation_id,
@@ -763,7 +749,7 @@ fn aborted_failed_and_interrupted_runs_share_the_same_final_facts() {
 
     // --- Interrupted (through v3 recovery, repeated without double counting) ---
     let (rt, root, _m2, expected) =
-        runtime_with_verified_call_before_next_model("run-facts-terminal-interrupted");
+        runtime_with_returned_call_before_next_model("run-facts-terminal-interrupted");
     let run_id = agentkit_runtime_core::RunId(1);
     let cp = rt.checkpoint_v3();
     assert_eq!(
@@ -900,7 +886,6 @@ fn active_and_compaction_suspended_runs_keep_facts_across_checkpoint_and_resume(
     let denied = recovered.step(ms(200)).unwrap();
     let expected_total = RunFacts {
         terminated: 2,
-        verified: 1,
         unknown: 1,
         not_executed: 1,
         overflowed: false,
@@ -946,14 +931,13 @@ fn active_and_compaction_suspended_runs_keep_facts_across_checkpoint_and_resume(
         run_a.step_id,
         run_a.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/a.txt@sha256:aaa".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let after_tool = rt.step(ms(120)).unwrap();
     let m2 = model_op(&after_tool);
     let expected_one = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1082,13 +1066,12 @@ fn active_and_compaction_suspended_runs_keep_facts_across_checkpoint_and_resume(
         run_b.step_id,
         run_b.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/b.txt@sha256:bbb".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let after_b = rt.step(ms(160)).unwrap();
     let expected_two = RunFacts {
         terminated: 2,
-        verified: 2,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1143,14 +1126,13 @@ fn fork_children_do_not_inherit_parent_run_facts() {
         w1.step_id,
         w1.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/parent.txt@sha256:ppp".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let after_parent_tool = rt.step(ms(120)).unwrap();
     let parent_model = model_op(&after_parent_tool);
     let parent_one = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1191,7 +1173,6 @@ fn fork_children_do_not_inherit_parent_run_facts() {
 
     let parent_two = RunFacts {
         terminated: 2,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1244,13 +1225,12 @@ fn fork_children_do_not_inherit_parent_run_facts() {
         child_tool.step_id,
         child_tool.call_id.clone(),
         json!({"ok": true}),
-        ToolEvidence::verified(vec!["workspace:/child.txt@sha256:ccc".to_string()]),
+        ToolEvidence::default(),
     ))
     .unwrap();
     let after_child_tool = rt.step(ms(150)).unwrap();
     let child_one = RunFacts {
         terminated: 1,
-        verified: 1,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1288,26 +1268,23 @@ fn fork_children_do_not_inherit_parent_run_facts() {
 fn fixed_width_overflow_is_marked_legacy_coverage_survives_and_old_events_decode() {
     let mut facts = RunFacts {
         terminated: u32::MAX,
-        verified: u32::MAX,
         unknown: u32::MAX,
         not_executed: u32::MAX - 1,
         overflowed: false,
         coverage: CheckpointCoverage::Complete,
     };
-    let mut verified_unknown = fact(
+    let mut unknown_fact = fact(
         CallRef::new("s", "t", "1", "1", "0"),
         CallDisposition::ReturnedError,
     );
-    verified_unknown.verified_refs = vec!["workspace:/partial@sha256:111".to_string()];
-    verified_unknown.remaining_effect = RemainingEffect::Unknown;
-    facts.record_call_fact(&verified_unknown);
+    unknown_fact.remaining_effect = RemainingEffect::Unknown;
+    facts.record_call_fact(&unknown_fact);
     facts.record_call_fact(&fact(
         CallRef::new("s", "t", "1", "1", "1"),
         CallDisposition::NotStarted,
     ));
 
     assert_eq!(facts.terminated, u32::MAX);
-    assert_eq!(facts.verified, u32::MAX);
     assert_eq!(facts.unknown, u32::MAX);
     assert_eq!(facts.not_executed, u32::MAX);
     assert!(facts.overflowed, "saturation must be explicit");
@@ -1316,7 +1293,6 @@ fn fixed_width_overflow_is_marked_legacy_coverage_survives_and_old_events_decode
     let legacy = RunFacts::legacy_partial();
     assert_eq!(legacy.coverage, CheckpointCoverage::LegacyPartial);
     assert_eq!(legacy.terminated, 0);
-    assert_eq!(legacy.verified, 0);
     assert_eq!(legacy.unknown, 0);
     assert_eq!(legacy.not_executed, 0);
     assert!(!legacy.overflowed);
@@ -1452,10 +1428,7 @@ fn run_with_tool_rounds(rounds: usize) -> (String, Runtime) {
             tool.step_id,
             tool.call_id.clone(),
             json!({"marker": format!("result-marker-{index}")}),
-            ToolEvidence::verified(vec![format!(
-                "workspace:/marker-{index}.txt@sha256:{}",
-                "a".repeat(64)
-            )]),
+            ToolEvidence::default(),
         ))
         .unwrap();
         let s = rt.step(ms(now)).unwrap();
@@ -1510,7 +1483,6 @@ fn checkpoint_size_is_bounded_and_replay_and_cold_hot_reads_agree() {
     let view = rt_three.inspect_thread(&root).unwrap();
     let expected = RunFacts {
         terminated: 3,
-        verified: 3,
         unknown: 0,
         not_executed: 0,
         overflowed: false,
@@ -1540,7 +1512,6 @@ fn checkpoint_size_is_bounded_and_replay_and_cold_hot_reads_agree() {
         rt_one.inspect_thread(&root).unwrap().last_run_facts,
         Some(RunFacts {
             terminated: 1,
-            verified: 1,
             unknown: 0,
             not_executed: 0,
             overflowed: false,

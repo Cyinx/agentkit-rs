@@ -652,7 +652,7 @@ fn in_flight_write_settles_by_real_receipt_then_blocked_run_ends() {
         ThreadStatus::Running
     );
 
-    let evidence = ToolEvidence::verified(vec!["workspace:/b.txt@sha256:bbb".to_string()]);
+    let evidence = ToolEvidence::default();
     shared
         .runtime
         .ingest_result(OperationResult::tool_ok_with_evidence(
@@ -672,7 +672,6 @@ fn in_flight_write_settles_by_real_receipt_then_blocked_run_ends() {
     assert_eq!(fact_c1.call, shared.call_refs[1]);
     assert_eq!(fact_c1.disposition, CallDisposition::ReturnedOk);
     assert_eq!(fact_c1.execution.as_ref(), Some(&shared.op_refs[1]));
-    assert_eq!(fact_c1.verified_refs, evidence.verified_refs);
     assert_eq!(fact_c1.remaining_effect, RemainingEffect::None);
     match run_outcome(&s2).expect("blocked RunSettled") {
         RunOutcome::Failed { error } => {

@@ -1,0 +1,26 @@
+{
+  "runtime_incarnation": 1,
+  "logical_time": 200,
+  "durability": "durable",
+  "thread_id": "root",
+  "command_id": "p1",
+  "run_id": 1,
+  "step_id": 1,
+  "payload": {
+    "event_type": "run_settled",
+    "outcome": {
+      "status": "aborted",
+      "reason": "user stop",
+      "side_effect_status": "committed"
+    },
+    "run_facts": {
+      "terminated": 2,
+      "verified": 1,
+      "unknown": 1,
+      "not_executed": 1,
+      "overflowed": false,
+      "coverage": "complete"
+    },
+    "abort_origin": "command"
+  }
+}
