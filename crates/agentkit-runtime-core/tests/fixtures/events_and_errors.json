@@ -136,6 +136,18 @@
         "result_incarnation": 1,
         "reason": "stale_incarnation"
       }
+    },
+    {
+      "runtime_incarnation": 1,
+      "logical_time": 180,
+      "durability": "durable",
+      "thread_id": "root",
+      "command_id": "cmd-surface-1",
+      "payload": {
+        "event_type": "session_surface_updated",
+        "signature": "31fc104a2d3a38cf00373eaf1bacfbffb6d292396b93f8ba27d63a1885156acd",
+        "tool_count": 1
+      }
     }
   ],
   "run_outcomes": [

@@ -78,7 +78,7 @@ pub use protocol::{
     RunModelOperation, RunOutcome, RunToolOperation, RuntimeCommand, RuntimeEvent,
     RuntimeEventPayload, SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta,
     ThreadHeader, ToolAuthorizationDecision, ToolAuthorizationOutcome, ToolEvidence,
-    ToolOperationResult, WaitCommand,
+    ToolOperationResult, UpdateSessionSurfaceCommand, WaitCommand,
 };
 pub use runtime::{Runtime, StepMode};
 pub use types::{

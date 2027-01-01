@@ -323,6 +323,40 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) fn handle_update_session_surface(
+        &mut self,
+        cmd: UpdateSessionSurfaceCommand,
+        now: LogicalTime,
+        output: &mut StepOutput,
+    ) -> Result<(), CoreError> {
+        let Some(thread) = self.threads.get(&cmd.thread_id) else {
+            return Err(CoreError::ThreadNotFound {
+                thread_id: cmd.thread_id.clone(),
+            });
+        };
+        if thread.status == ThreadStatus::Closed {
+            return Err(CoreError::ThreadClosed {
+                thread_id: cmd.thread_id.clone(),
+                status: ThreadStatus::Closed,
+            });
+        }
+        let tool_count = cmd.tools.len();
+        self.config.tools = cmd.tools;
+        self.config.default_system_prompt = cmd.default_system_prompt;
+        output.events.push(self.durable_event(
+            cmd.thread_id,
+            Some(cmd.command_id),
+            None,
+            None,
+            now,
+            RuntimeEventPayload::SessionSurfaceUpdated {
+                signature: cmd.signature,
+                tool_count,
+            },
+        ));
+        Ok(())
+    }
+
     pub(super) fn handle_prompt(
         &mut self,
         cmd: PromptCommand,

@@ -12,7 +12,7 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md).
 
 Every interaction with `Runtime` uses four directional pure-data concepts:
 
-- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `ContinueRun`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `Compact`, `Wait`, `CloseThread`).
+- **`RuntimeCommand`** (caller → `Runtime`): external intent (`Prompt`, `ContinueRun`, `Steer`, `FollowUp`, `Abort`, `ResolveApproval`, `SetSystemPrompt`, `UpdateSessionSurface`, `Compact`, `Wait`, `CloseThread`).
 - **`Operation`** (`Runtime` → caller): pure-data request for external work, in exactly six variants: `RunModel`, `AuthorizeTool`, `RequestApproval`, `RunTool`, `CompactContext`, `Cancel`.
 - **`OperationResult`** (caller → `Runtime`): authoritative completion receipt for the operations that have one — `RunModel`, `AuthorizeTool`, `RunTool`, and `CompactContext`. `RequestApproval` resolves exclusively via `RuntimeCommand::ResolveApproval` (see [ADR-0003](adr/0003-first-class-approval-and-command-seam.md)), and `Cancel` is fire-and-forget with no result variant.
 - **`RuntimeEvent`** (`Runtime` → observers): authoritative state fact tagged with `DurabilityClass`.
@@ -42,6 +42,8 @@ Every interaction with `Runtime` uses four directional pure-data concepts:
 ### Admission: eager rejection vs. step outcomes
 
 `ingest_command` validates against the current state of the thread. An `Err` is an **eager rejection**: nothing was buffered, and the caller can report it immediately. An accepted command is buffered and **re-validated** when `step()` evaluates it, because something earlier in the same step — an `Abort`, a `CloseThread`, an expired deadline — may have invalidated it. Re-validation yields `CommandOutcome::Rejected { command_id, error }` in `command_outcomes`; a command is never dropped silently.
+
+`SetSystemPrompt` and `UpdateSessionSurface` are admitted on every non-`Closed` thread status. `UpdateSessionSurface` replaces the in-memory `RuntimeConfig::tools` and `RuntimeConfig::default_system_prompt`, emits a durable `SessionSurfaceUpdated { signature, tool_count }` event, and leaves threads, transcripts, and checkpoint state untouched. The Host applies it at a safe boundary and persists the matching summary snapshot in the same commit frame.
 
 Two commands decide their own fate inside their handlers instead of the generic re-validation:
 

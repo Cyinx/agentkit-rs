@@ -77,6 +77,29 @@
     "content": "Be concise and deterministic."
   },
   {
+    "kind": "update_session_surface",
+    "command_id": "cmd-surface-1",
+    "thread_id": "root",
+    "tools": [
+      {
+        "name": "read_file",
+        "read_only": true,
+        "sequential": false,
+        "interrupts_run": false,
+        "schema_version": "1.0",
+        "metadata": {
+          "category": "filesystem"
+        }
+      }
+    ],
+    "default_system_prompt": {
+      "content": "You are a careful coding agent.",
+      "version": 1,
+      "content_hash": "481ace4539d8c8dd2105d3192f3379cc2a9358a3734268efd34fc639b2a7817b"
+    },
+    "signature": "31fc104a2d3a38cf00373eaf1bacfbffb6d292396b93f8ba27d63a1885156acd"
+  },
+  {
     "kind": "resolve_approval",
     "command_id": "cmd-approve-1",
     "thread_id": "root",

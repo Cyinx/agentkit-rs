@@ -33,7 +33,7 @@ use crate::protocol::{
     PromptCommand, ResolveApprovalCommand, RunAbortOrigin, RunFactUpdate, RunFacts,
     RunModelOperation, RunOutcome, RuntimeCommand, RuntimeEvent, RuntimeEventPayload,
     SetSystemPromptCommand, SteerCommand, StepOutput, ThreadEntryDelta, ThreadHeader,
-    ToolOperationResult, WaitCommand,
+    ToolOperationResult, UpdateSessionSurfaceCommand, WaitCommand,
 };
 use crate::tool_batch::{FrozenApprovalSpec, NeverStartedProofs, PendingCollabAction, ToolBatch};
 use crate::types::{
@@ -481,7 +481,7 @@ impl Runtime {
         // (AuthorizeTool / Compaction), then mid-run Steer/FollowUp commands (so same-tick
         // Steer/FollowUp is queued before ModelResult decides whether to settle or dispatch tools),
         // then ModelResult, then remaining commands (Prompt / ContinueRun / SetSystemPrompt /
-        // Compact / Wait) in arrival order.
+        // UpdateSessionSurface / Compact / Wait) in arrival order.
         let mut abort_close_commands = Vec::new();
         let mut resolve_approval_commands = Vec::new();
         let mut mid_run_commands = Vec::new();

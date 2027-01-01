@@ -187,6 +187,23 @@ impl SetSystemPromptCommand {
     }
 }
 
+/// Replaces the in-memory session surface (`RuntimeConfig::tools` and
+/// `RuntimeConfig::default_system_prompt`) at a Host-chosen safe boundary.
+///
+/// `thread_id` is the session root thread used only for `RuntimeCommand` routing. The command
+/// leaves every thread's transcript and pinned `SystemPrompt` untouched, and emits a durable
+/// `SessionSurfaceUpdated` event so the Host can commit its summary and audit in the same frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct UpdateSessionSurfaceCommand {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub tools: Vec<ToolSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_system_prompt: Option<SystemPrompt>,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -261,6 +278,7 @@ pub enum RuntimeCommand {
     FollowUp(FollowUpCommand),
     Abort(AbortCommand),
     SetSystemPrompt(SetSystemPromptCommand),
+    UpdateSessionSurface(UpdateSessionSurfaceCommand),
     ResolveApproval(ResolveApprovalCommand),
     CloseThread(CloseThreadCommand),
     Compact(CompactCommand),
@@ -278,6 +296,7 @@ impl RuntimeCommand {
             | Self::BackgroundNotice(_)
             | Self::ContinueRun(_)
             | Self::SetSystemPrompt(_)
+            | Self::UpdateSessionSurface(_)
             | Self::ResolveApproval(_)
             | Self::CloseThread(_)
             | Self::Compact(_)
@@ -294,6 +313,7 @@ impl RuntimeCommand {
             Self::FollowUp(c) => &c.command_id,
             Self::Abort(c) => &c.command_id,
             Self::SetSystemPrompt(c) => &c.command_id,
+            Self::UpdateSessionSurface(c) => &c.command_id,
             Self::ResolveApproval(c) => &c.command_id,
             Self::CloseThread(c) => &c.command_id,
             Self::Compact(c) => &c.command_id,
@@ -310,6 +330,7 @@ impl RuntimeCommand {
             Self::FollowUp(c) => &c.thread_id,
             Self::Abort(c) => &c.thread_id,
             Self::SetSystemPrompt(c) => &c.thread_id,
+            Self::UpdateSessionSurface(c) => &c.thread_id,
             Self::ResolveApproval(c) => &c.thread_id,
             Self::CloseThread(c) => &c.thread_id,
             Self::Compact(c) => &c.thread_id,
@@ -326,6 +347,7 @@ impl RuntimeCommand {
             Self::FollowUp(_) => "follow_up",
             Self::Abort(_) => "abort",
             Self::SetSystemPrompt(_) => "set_system_prompt",
+            Self::UpdateSessionSurface(_) => "update_session_surface",
             Self::ResolveApproval(_) => "resolve_approval",
             Self::CloseThread(_) => "close_thread",
             Self::Compact(_) => "compact",
@@ -1444,6 +1466,10 @@ pub enum RuntimeEventPayload {
         version: u64,
         content_hash: String,
         entry_id: EntryId,
+    },
+    SessionSurfaceUpdated {
+        signature: String,
+        tool_count: usize,
     },
     RunStarted {
         prompt_entry_id: EntryId,

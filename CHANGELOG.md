@@ -4,6 +4,23 @@ All notable changes to `agentkit-runtime` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2027-01-02
+
+### Breaking changes
+
+- `RuntimeCommand` adds `UpdateSessionSurface(UpdateSessionSurfaceCommand)` and `RuntimeEventPayload` adds `SessionSurfaceUpdated { signature, tool_count }`. Update exhaustive matches (both enums are `#[non_exhaustive]`).
+
+### Added
+
+- `UpdateSessionSurfaceCommand { command_id, thread_id, tools, default_system_prompt, signature }`: at a Host-chosen safe boundary it replaces the in-memory `RuntimeConfig::tools` and `RuntimeConfig::default_system_prompt` (an omitted/`None` default prompt clears the inherited default). `thread_id` routes the command to the session root thread; admission rejects only a `Closed` thread with `ThreadClosed`, while unknown threads remain `ThreadNotFound`. The command never mutates thread transcripts, pinned `SystemPrompt`s, tool authorization/permission fields, or checkpoint state.
+- Each admitted `UpdateSessionSurface` emits one durable `RuntimeEventPayload::SessionSurfaceUpdated { signature, tool_count }` correlated by `command_id` and `thread_id` with `run_id`/`step_id` `None`, so `StepOutput::state_changed` is `true` and the Host can commit its summary and audit in the same commit frame.
+- New `tests/runtime_surface.rs` coverage for admission, same-step `CloseThread` preemption, command-id correlation/replay, serde round-trip, checkpoint/config separation, fresh child default prompt propagation, and recovery with updated config. Golden command and event fixtures include the new wire shapes.
+
+### Compatibility and recovery notes
+
+- Zero checkpoint schema changes: `RuntimeConfig` is still not persisted in `CoreCheckpoint`/`CoreCheckpointV3`. Existing 0.8.0/0.9.0 checkpoints decode and recover unchanged; `recover_v3` with an updated `RuntimeConfig` makes the next `RunModelOperation.tools` and `context_estimate_tokens` use the supplied tools/default prompt, while existing threads keep their pinned `SystemPrompt` until the Host applies `SetSystemPrompt`.
+- `Runtime` still performs no internal command-id deduplication; `CommandId` is correlation metadata and idempotency remains the Host's responsibility. `UpdateSessionSurface` and `SetSystemPrompt` compose in one step/commit frame.
+
 ## [0.9.0] - 2026-12-31
 
 ### Breaking changes

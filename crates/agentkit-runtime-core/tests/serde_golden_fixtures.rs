@@ -22,8 +22,8 @@ use agentkit_runtime_core::{
     ThreadCheckpoint, ThreadEntryDelta, ThreadHeader, ThreadId, ThreadStatus, ThreadSummary,
     ThreadView, TokenUsage, ToolAuthorizationDecision, ToolAuthorizationMode,
     ToolAuthorizationOutcome, ToolCall, ToolCallId, ToolFailureKind, ToolSpec, TranscriptEntry,
-    TranscriptEntryKind, WaitAgentsArgs, WaitMode, WaitOutcomeStatus, WaitResult,
-    WaitTargetSnapshot, WaitView, jcs_canonicalize,
+    TranscriptEntryKind, UpdateSessionSurfaceCommand, WaitAgentsArgs, WaitMode, WaitOutcomeStatus,
+    WaitResult, WaitTargetSnapshot, WaitView, jcs_canonicalize,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -156,7 +156,7 @@ fn golden_commands_roundtrip_and_uniform_snake_case() {
     let expected_json: Value = serde_json::from_str(COMMANDS_GOLDEN).expect("valid fixture");
     let commands: Vec<RuntimeCommand> =
         serde_json::from_str(COMMANDS_GOLDEN).expect("deserialize RuntimeCommand golden");
-    assert_eq!(commands.len(), 10);
+    assert_eq!(commands.len(), 11);
     for (command, wire) in commands.iter().zip(expected_json.as_array().unwrap()) {
         assert_eq!(command.kind_name(), wire["kind"]);
         assert_eq!(
@@ -180,6 +180,124 @@ fn golden_commands_roundtrip_and_uniform_snake_case() {
     let ack_val = serde_json::to_value(&ack).unwrap();
     assert_eq!(ack_val, json!({"command_id": "cmd-1", "thread_id": "root"}));
     assert_eq!(serde_json::from_value::<CommandAck>(ack_val).unwrap(), ack);
+}
+
+#[test]
+fn update_session_surface_command_roundtrips_and_omits_none_default_prompt() {
+    let fixture: Value = serde_json::from_str(COMMANDS_GOLDEN).unwrap();
+    let golden_wire = fixture
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["kind"] == "update_session_surface")
+        .expect("commands golden carries update_session_surface")
+        .clone();
+    let golden_command: RuntimeCommand = serde_json::from_value(golden_wire.clone()).unwrap();
+    assert_eq!(
+        golden_command,
+        RuntimeCommand::UpdateSessionSurface(UpdateSessionSurfaceCommand {
+            command_id: CommandId::new("cmd-surface-1"),
+            thread_id: ThreadId::new("root"),
+            tools: vec![ToolSpec {
+                name: "read_file".to_string(),
+                read_only: true,
+                sequential: false,
+                interrupts_run: false,
+                schema_version: Some("1.0".to_string()),
+                metadata: BTreeMap::from([("category".to_string(), json!("filesystem"))]),
+            }],
+            default_system_prompt: Some(SystemPrompt {
+                content: "You are a careful coding agent.".to_string(),
+                version: 1,
+                content_hash: "481ace4539d8c8dd2105d3192f3379cc2a9358a3734268efd34fc639b2a7817b"
+                    .to_string(),
+            }),
+            signature: "31fc104a2d3a38cf00373eaf1bacfbffb6d292396b93f8ba27d63a1885156acd"
+                .to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&golden_command).unwrap(),
+        golden_wire,
+        "golden update_session_surface must round-trip losslessly"
+    );
+
+    let tools = vec![ToolSpec {
+        name: "read_file".to_string(),
+        read_only: true,
+        sequential: false,
+        interrupts_run: false,
+        schema_version: None,
+        metadata: BTreeMap::new(),
+    }];
+    let command = UpdateSessionSurfaceCommand {
+        command_id: CommandId::new("cmd-surface-none"),
+        thread_id: ThreadId::new("root"),
+        tools: tools.clone(),
+        default_system_prompt: None,
+        signature: "sig-none".to_string(),
+    };
+    let wire = serde_json::to_value(&command).unwrap();
+    assert!(
+        wire.get("default_system_prompt").is_none(),
+        "None default_system_prompt must be omitted from the wire"
+    );
+    assert_eq!(wire["command_id"], "cmd-surface-none");
+    assert_eq!(wire["thread_id"], "root");
+    assert_eq!(wire["tools"], serde_json::to_value(&tools).unwrap());
+    assert_eq!(wire["signature"], "sig-none");
+    assert_schema_keys_snake_case(&wire, "update_session_surface_command");
+    assert_eq!(
+        serde_json::from_value::<UpdateSessionSurfaceCommand>(wire.clone()).unwrap(),
+        command
+    );
+
+    // Explicit null for the optional field decodes as None, matching missing.
+    let mut with_null = wire.clone();
+    with_null["default_system_prompt"] = Value::Null;
+    assert_eq!(
+        serde_json::from_value::<UpdateSessionSurfaceCommand>(with_null).unwrap(),
+        command
+    );
+
+    // Required fields and strict unknown-field rejection.
+    for required in ["command_id", "thread_id", "tools", "signature"] {
+        let mut missing = wire.clone();
+        missing.as_object_mut().unwrap().remove(required);
+        assert!(
+            serde_json::from_value::<UpdateSessionSurfaceCommand>(missing).is_err(),
+            "missing required field `{required}` must fail"
+        );
+    }
+    let mut unknown = wire.clone();
+    unknown["unexpected"] = json!(true);
+    assert!(
+        serde_json::from_value::<UpdateSessionSurfaceCommand>(unknown).is_err(),
+        "unknown command field must be rejected"
+    );
+    let mut malformed_tools = wire.clone();
+    malformed_tools["tools"] = json!("not-an-array");
+    assert!(serde_json::from_value::<UpdateSessionSurfaceCommand>(malformed_tools).is_err());
+
+    // The durable event payload carries a JSON number tool_count and round-trips.
+    let payload = RuntimeEventPayload::SessionSurfaceUpdated {
+        signature: "sig-none".to_string(),
+        tool_count: 1,
+    };
+    let payload_wire = serde_json::to_value(&payload).unwrap();
+    assert_eq!(
+        payload_wire,
+        json!({
+            "event_type": "session_surface_updated",
+            "signature": "sig-none",
+            "tool_count": 1
+        })
+    );
+    assert!(payload_wire["tool_count"].is_u64());
+    assert_eq!(
+        serde_json::from_value::<RuntimeEventPayload>(payload_wire).unwrap(),
+        payload
+    );
 }
 
 #[test]
@@ -335,7 +453,7 @@ fn golden_events_outcomes_and_core_errors_roundtrip_and_code_matches_wire_tag() 
     let parsed: EventsAndErrorsFixture =
         serde_json::from_str(EVENTS_AND_ERRORS_GOLDEN).expect("deserialize events & errors");
 
-    assert_eq!(parsed.events.len(), 10);
+    assert_eq!(parsed.events.len(), 11);
     assert_eq!(parsed.run_outcomes.len(), 5);
     assert_eq!(parsed.core_errors.len(), 30);
 

@@ -113,10 +113,12 @@ impl Runtime {
                     }),
                 }
             }
-            RuntimeCommand::SetSystemPrompt(_) => match thread.status {
-                ThreadStatus::Closed => Err(closed()),
-                _ => Ok(()),
-            },
+            RuntimeCommand::SetSystemPrompt(_) | RuntimeCommand::UpdateSessionSurface(_) => {
+                match thread.status {
+                    ThreadStatus::Closed => Err(closed()),
+                    _ => Ok(()),
+                }
+            }
             // Abort can address any matching target, but a suspended Run or standalone
             // operation cannot receive new user input.
             RuntimeCommand::Abort(_) => Ok(()),
@@ -361,6 +363,9 @@ impl Runtime {
                 RuntimeCommand::FollowUp(cmd) => self.handle_follow_up(cmd, now, output).err(),
                 RuntimeCommand::SetSystemPrompt(cmd) => {
                     self.handle_set_system_prompt(cmd, now, output).err()
+                }
+                RuntimeCommand::UpdateSessionSurface(cmd) => {
+                    self.handle_update_session_surface(cmd, now, output).err()
                 }
                 RuntimeCommand::Abort(cmd) => self.handle_abort(cmd, now, proofs, output).err(),
                 RuntimeCommand::CloseThread(cmd) => {
